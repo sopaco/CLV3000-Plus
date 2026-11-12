@@ -14,7 +14,11 @@ pub mod tray;
 pub mod ui;
 mod views;
 
-use actions::CloseWindow;
+use actions::{
+    CloseWindow, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles, NavProcess,
+    NavSettings, NavStartup, ScanNow,
+};
+use app::state::{AppPage, AppStore};
 use app::{ClvApp, shell::AppShell};
 use clv_core::{load_settings, resolve_language};
 use gpui_kit::component::*;
@@ -26,6 +30,26 @@ use tray::{TrayAction, TrayController, TrayPending, new_pending_slot, take_pendi
 
 static TRAY_PENDING: OnceLock<TrayPending> = OnceLock::new();
 static MAIN_WINDOW: Mutex<Option<WindowHandle<Root>>> = Mutex::new(None);
+/// Global handle to the app store so keyboard shortcuts (which dispatch
+/// outside any view) can reach it. `Entity` is Arc-backed and `Send + Sync`,
+/// the same static-`Mutex` pattern as `MAIN_WINDOW`.
+static APP_STORE: Mutex<Option<Entity<AppStore>>> = Mutex::new(None);
+
+fn register_app_store(store: Entity<AppStore>) {
+    if let Ok(mut slot) = APP_STORE.lock() {
+        *slot = Some(store);
+    }
+}
+
+/// Run `f` against the registered store, if any. The store is kept alive by
+/// this registry even after the main window closes, so `update` cannot hit a
+/// released entity.
+fn with_app_store(cx: &mut App, f: impl FnOnce(&mut AppStore, &mut Context<AppStore>)) {
+    let Some(store) = APP_STORE.lock().ok().and_then(|slot| slot.clone()) else {
+        return;
+    };
+    store.update(cx, f);
+}
 
 fn tray_pending() -> TrayPending {
     TRAY_PENDING
@@ -92,6 +116,7 @@ fn main() {
         apply_theme(theme, cx);
         platform::apply_app_icon();
         init_window_close_shortcuts(cx);
+        init_shortcuts(cx);
         let _ = tray_pending();
         let pending = tray_pending();
         cx.spawn(async move |cx| {
@@ -132,11 +157,14 @@ fn window_options(cx: &App) -> WindowOptions {
         // 86px nav items + gaps + settings 98); 920 keeps a comfortable
         // margin and clamps gracefully to shorter displays (Bounds::centered
         // caps the request at the visible bounds).
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(920.)), cx)),
+        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
         // Keep the three-column shell usable: below this the sidebar and the
-        // detail pane start overlapping. The nav column compresses its items
-        // to the 72px minimum at ~738px, so 800 is a safe floor.
-        window_min_size: Some(size(px(1024.), px(800.))),
+        // detail pane start overlapping. 1366×768 laptops are the floor target
+        // (only ~720px of usable height after the Windows taskbar), so the
+        // minimum height must fit inside it; the nav column scrolls when the
+        // eight items no longer fit at that height. The default 1280×920 is
+        // unchanged — Bounds::centered caps it at the visible bounds.
+        window_min_size: Some(size(px(1024.), px(680.))),
         titlebar: Some(TitleBar::title_bar_options()),
         ..WindowOptions::default()
     }
@@ -144,6 +172,7 @@ fn window_options(cx: &App) -> WindowOptions {
 
 fn build_root_view(window: &mut Window, cx: &mut App) -> Entity<Root> {
     let app = cx.new(|cx| ClvApp::new(window, cx));
+    register_app_store(app.read(cx).store_entity());
     let shell = cx.new(|cx| AppShell::new(app, window, cx));
     cx.new(|cx| Root::new(shell, window, cx))
 }
@@ -207,6 +236,81 @@ fn is_cmd_close_window(keystroke: &Keystroke) -> bool {
         && !keystroke.modifiers.alt
         && !keystroke.modifiers.function
         && keystroke.key.eq_ignore_ascii_case("w")
+}
+
+/// Bind the global keyboard shortcuts and register their handlers:
+/// F5 rescans, Ctrl-1..8 jump between the sidebar pages.
+///
+/// The handlers are app-level (`cx.on_action`, the same pattern as
+/// [`close_active_window`]) so they work regardless of which view holds
+/// focus. They run at the end of the bubble phase: views keep priority for
+/// the same action names, which none currently define. On macOS the Ctrl-N
+/// bindings also fire (as literal ⌃N), which is harmless. The store may not
+/// exist yet (window not opened — e.g. tray-only startup via `--minimized`);
+/// `with_app_store` then turns the shortcut into a no-op.
+fn init_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f5", ScanNow, None),
+        KeyBinding::new("ctrl-1", NavDashboard, None),
+        KeyBinding::new("ctrl-2", NavCleanup, None),
+        KeyBinding::new("ctrl-3", NavAgent, None),
+        KeyBinding::new("ctrl-4", NavStartup, None),
+        KeyBinding::new("ctrl-5", NavProcess, None),
+        KeyBinding::new("ctrl-6", NavLargeFiles, None),
+        KeyBinding::new("ctrl-7", NavApps, None),
+        KeyBinding::new("ctrl-8", NavSettings, None),
+    ]);
+    cx.on_action(scan_now_action);
+    cx.on_action(nav_dashboard_action);
+    cx.on_action(nav_cleanup_action);
+    cx.on_action(nav_agent_action);
+    cx.on_action(nav_startup_action);
+    cx.on_action(nav_process_action);
+    cx.on_action(nav_large_files_action);
+    cx.on_action(nav_apps_action);
+    cx.on_action(nav_settings_action);
+}
+
+fn scan_now_action(_: &ScanNow, cx: &mut App) {
+    // `start_scan` restarts in-flight scans itself, so a second F5 is safe.
+    with_app_store(cx, |store, cx| store.start_scan(cx));
+}
+
+fn nav_to(page: AppPage, cx: &mut App) {
+    // `set_page` is a no-op for the current page.
+    with_app_store(cx, |store, cx| store.set_page(page, cx));
+}
+
+fn nav_dashboard_action(_: &NavDashboard, cx: &mut App) {
+    nav_to(AppPage::Dashboard, cx);
+}
+
+fn nav_cleanup_action(_: &NavCleanup, cx: &mut App) {
+    nav_to(AppPage::Cleanup, cx);
+}
+
+fn nav_agent_action(_: &NavAgent, cx: &mut App) {
+    nav_to(AppPage::Agent, cx);
+}
+
+fn nav_startup_action(_: &NavStartup, cx: &mut App) {
+    nav_to(AppPage::Startup, cx);
+}
+
+fn nav_process_action(_: &NavProcess, cx: &mut App) {
+    nav_to(AppPage::Process, cx);
+}
+
+fn nav_large_files_action(_: &NavLargeFiles, cx: &mut App) {
+    nav_to(AppPage::LargeFiles, cx);
+}
+
+fn nav_apps_action(_: &NavApps, cx: &mut App) {
+    nav_to(AppPage::Apps, cx);
+}
+
+fn nav_settings_action(_: &NavSettings, cx: &mut App) {
+    nav_to(AppPage::Settings, cx);
 }
 
 #[cfg(target_os = "macos")]

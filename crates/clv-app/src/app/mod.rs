@@ -197,6 +197,12 @@ impl ClvApp {
         self.store.read(cx).page
     }
 
+    /// Strong handle to the app store, for registering global action
+    /// handlers that outlive any single view.
+    pub fn store_entity(&self) -> Entity<AppStore> {
+        self.store.clone()
+    }
+
     pub fn i18n(&self, cx: &App) -> I18n {
         self.store.read(cx).i18n()
     }
@@ -259,6 +265,11 @@ impl Render for ClvApp {
                             .flex_1()
                             .w_full()
                             .min_h_0()
+                            // The nav column can exceed short windows (logo
+                            // 88 + 7×86 + settings 98 ≈ 700px+); let it scroll
+                            // instead of clipping. Matches the hover-only
+                            // scrollbar mode used elsewhere.
+                            .overflow_y_scrollbar()
                             .flex()
                             .flex_col()
                             .items_center()

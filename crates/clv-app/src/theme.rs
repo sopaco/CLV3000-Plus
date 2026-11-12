@@ -49,6 +49,8 @@ pub struct ThemePalette {
     pub risk_caution_fg: u32,
     pub corner_control: f32,
     pub corner_md: f32,
+    pub corner_card: f32,
+    pub font_base: f32,
     pub is_light: bool,
     pub ring_center_bg: u32,
 }
@@ -94,6 +96,8 @@ impl ThemePalette {
             risk_caution_fg: 0xf59e0b,
             corner_control: 6.,
             corner_md: 8.,
+            corner_card: 0.,
+            font_base: 16.,
             is_light: false,
             ring_center_bg: 0x0a2540,
         }
@@ -140,6 +144,8 @@ impl ThemePalette {
             risk_caution_fg: 0xd97706,
             corner_control: 8.,
             corner_md: 12.,
+            corner_card: 0.,
+            font_base: 16.,
             is_light: true,
             ring_center_bg: 0xffffff,
         }
@@ -186,6 +192,8 @@ impl ThemePalette {
             risk_caution_fg: 0xfbbf24,
             corner_control: 4.,
             corner_md: 6.,
+            corner_card: 0.,
+            font_base: 16.,
             is_light: false,
             ring_center_bg: 0x0a2540,
         }
@@ -232,6 +240,8 @@ impl ThemePalette {
             risk_caution_fg: 0xd97706,
             corner_control: 8.,
             corner_md: 10.,
+            corner_card: 0.,
+            font_base: 16.,
             is_light: true,
             ring_center_bg: 0xffffff,
         }
@@ -282,6 +292,8 @@ impl ThemePalette {
             risk_caution_fg: 0x8a5a00,
             corner_control: 4.,
             corner_md: 8.,
+            corner_card: 8.,
+            font_base: 14.,
             is_light: true,
             ring_center_bg: 0xffffff,
         }
@@ -315,9 +327,9 @@ fn hex(v: u32) -> Hsla {
     rgb(v).into()
 }
 
-/// Square corners for cards, panels, and primary buttons.
+/// Card / panel corner radius — palette driven (Fluent uses Win11's 8px).
 pub fn corner() -> Pixels {
-    px(0.)
+    px(palette().corner_card)
 }
 
 /// Subtle radius for tags, badges, and labels.
@@ -335,9 +347,9 @@ pub fn corner_control() -> Pixels {
     px(palette().corner_control)
 }
 
-/// Base UI font size (desktop-friendly on Windows / macOS).
+/// Base UI font size — palette driven (Fluent uses WinUI's 14px body).
 pub fn font_base() -> Pixels {
-    px(16.)
+    px(palette().font_base)
 }
 
 /// Design token colors — read from the active theme palette.
@@ -818,6 +830,8 @@ mod tests {
             risk_caution_fg: 0x8a5a00,
             corner_control: 4.,
             corner_md: 8.,
+            corner_card: 8.,
+            font_base: 14.,
             is_light: true,
             ring_center_bg: 0xffffff,
         };
@@ -826,5 +840,38 @@ mod tests {
             spec,
             "Fluent 色板必须与产品规格 docs/design/fluent-theme-spec.md §3 一致"
         );
+    }
+
+    /// `corner()` / `font_base()` 曾是硬编码常量（直角 + 16px），改为 palette
+    /// 驱动后必须锁住取值：Fluent 采用 Win11 的 8px 卡片圆角与 WinUI 的
+    /// 14px 正文字号，而其余四个皮肤的现状（直角 + 16px）是零视觉回归的
+    /// 验收基线，任何漂移都会改变既有皮肤的观感。
+    #[test]
+    fn corner_and_font_base_tokens_follow_the_palette() {
+        for pref in ALL {
+            let p = ThemePalette::for_preference(pref);
+            match pref {
+                ThemePreference::Fluent => {
+                    assert_eq!(
+                        p.corner_card, 8.,
+                        "Fluent 卡片圆角必须是 Win11 标准的 8px"
+                    );
+                    assert_eq!(
+                        p.font_base, 14.,
+                        "Fluent 基础字号必须是 WinUI 标准的 14px"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        p.corner_card, 0.,
+                        "{pref:?}: 其余皮肤必须保持直角卡片（0px）零回归"
+                    );
+                    assert_eq!(
+                        p.font_base, 16.,
+                        "{pref:?}: 其余皮肤必须保持 16px 基础字号零回归"
+                    );
+                }
+            }
+        }
     }
 }
