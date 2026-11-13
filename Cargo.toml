@@ -30,7 +30,7 @@ rfd = "0.15"
 tray-icon = "0.19"
 muda = "0.15"
 
-gpui-kit = "0.6"
+gpui-kit = "0.9"
 
 [profile.release]
 lto = "fat"

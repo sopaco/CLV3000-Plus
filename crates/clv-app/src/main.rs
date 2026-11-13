@@ -214,10 +214,18 @@ fn close_active_window(_: &CloseWindow, cx: &mut App) {
 /// always hands interceptors `action: None`, so the guard below only skips the
 /// work when a future version starts populating it.
 fn init_window_close_shortcuts(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("secondary-w", CloseWindow, None),
-    ]);
+    // gpui-pre 0.3.12 (gpui-kit 0.9) resolves `secondary-` only through
+    // `Keystroke::parse_with_os`; `KeyBinding::new` uses the static parser and
+    // panics at startup on it. Spell out the equivalent explicitly instead:
+    // ⌘W on macOS, Ctrl+W on Windows/Linux. The `cmd-w` binding stays
+    // unconditional because macOS menus read their key equivalent from it.
+    // `cfg!` (rather than `#[cfg]`) keeps the Windows binding type-checked in
+    // macOS builds too — cross-compiling this target needs `llvm-rc`.
+    let mut bindings = vec![KeyBinding::new("cmd-w", CloseWindow, None)];
+    if !cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
+    }
+    cx.bind_keys(bindings);
     cx.on_action(close_active_window);
     let _ = cx.intercept_keystrokes(|event, _window, cx| {
         if event.action.is_some() {
