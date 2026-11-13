@@ -64,6 +64,10 @@ pub enum CleanupFilter {
     SharedToolCache,
     DevEnvironment,
     AiGenerated,
+    /// Conservative orphan residue from `clv_core::orphans`.
+    OrphanResidue,
+    /// App caches, browser caches and expensive-to-rebuild caches.
+    SystemCache,
 }
 
 pub struct AppStore {
@@ -400,13 +404,14 @@ impl AppStore {
         }
     }
 
-    /// All / Safe / Project / Shared / DevEnv / Ai counts (ignores search).
-    pub fn cleanup_filter_counts(&self) -> [usize; 6] {
+    /// All / Safe / Project / Shared / DevEnv / Ai / Orphan / SystemCache
+    /// counts (ignores search).
+    pub fn cleanup_filter_counts(&self) -> [usize; 8] {
         let Some(report) = &self.last_report else {
-            return [0; 6];
+            return [0; 8];
         };
         let expert = self.settings.expert_mode;
-        let mut counts = [0usize; 6];
+        let mut counts = [0usize; 8];
         for item in &report.items {
             if !expert && item.risk == RiskLevel::Protected {
                 continue;
@@ -420,6 +425,8 @@ impl AppStore {
                 CleanupBucket::SharedToolCache => counts[3] += 1,
                 CleanupBucket::DevEnvironment => counts[4] += 1,
                 CleanupBucket::AiGenerated => counts[5] += 1,
+                CleanupBucket::OrphanResidue => counts[6] += 1,
+                CleanupBucket::SystemCache => counts[7] += 1,
                 // App-residue items live in the apps view's own report and
                 // never appear in `last_report.items`.
                 CleanupBucket::AppResidue => {}
@@ -457,6 +464,12 @@ impl AppStore {
                     }
                     CleanupFilter::AiGenerated => {
                         item_cleanup_bucket(item) == CleanupBucket::AiGenerated
+                    }
+                    CleanupFilter::OrphanResidue => {
+                        item_cleanup_bucket(item) == CleanupBucket::OrphanResidue
+                    }
+                    CleanupFilter::SystemCache => {
+                        item_cleanup_bucket(item) == CleanupBucket::SystemCache
                     }
                 };
                 if !bucket_ok {

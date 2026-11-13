@@ -1215,7 +1215,7 @@ fn entry_match_names(entry_name: &str) -> [&str; 2] {
 }
 
 /// Lowercased alphanumeric-only form for name comparisons.
-fn normalized(s: &str) -> String {
+pub(crate) fn normalized(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .collect::<String>()
@@ -1567,6 +1567,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn broken_symlinks_in_bin_dirs_are_listed() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");

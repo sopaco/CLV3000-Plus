@@ -274,6 +274,22 @@ impl Render for CleanupView {
                         &store,
                         &self.scroll_handle,
                         cx,
+                    ))
+                    .child(filter_btn(
+                        "filter-orphan",
+                        i18n.filter_with_count(i18n.filter_orphan(), counts[6]),
+                        CleanupFilter::OrphanResidue,
+                        &store,
+                        &self.scroll_handle,
+                        cx,
+                    ))
+                    .child(filter_btn(
+                        "filter-system-cache",
+                        i18n.filter_with_count(i18n.filter_system_cache(), counts[7]),
+                        CleanupFilter::SystemCache,
+                        &store,
+                        &self.scroll_handle,
+                        cx,
                     )),
             )
             .child(ui::panel_divider().h_full().w(px(1.)))

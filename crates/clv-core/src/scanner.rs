@@ -1,6 +1,7 @@
 use crate::locale::{
-    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_preparing,
-    scan_phase_scanning_path, scan_phase_scanning_projects,
+    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_orphan_residue,
+    scan_phase_preparing, scan_phase_scanning_path, scan_phase_scanning_projects,
+    scan_phase_system_caches,
 };
 use crate::messages::AgentReasonPart;
 use crate::models::{RiskLevel, ScanItem, ScanProgress, ScanReport, TechStack};
@@ -45,11 +46,29 @@ impl<F: FnMut(ScanProgress)> ProgressThrottle<F> {
 
 pub struct Scanner {
     settings: AppSettings,
+    /// Windows registry / AppData inputs collected by `clv-platform` and
+    /// injected by the app layer. Only the Windows branch of the orphan scan
+    /// reads it; on other hosts `collect_windows_scan_inputs()` returns an
+    /// empty value.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    windows_inputs: crate::apps::WindowsScanInputs,
 }
 
 impl Scanner {
     pub fn new(settings: AppSettings) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            windows_inputs: crate::apps::WindowsScanInputs::default(),
+        }
+    }
+
+    /// Supplies OS-specific inputs for the Windows orphan-residue source.
+    /// Keeping platform data out of the core keeps the dependency one-way
+    /// (`clv-platform` → `clv-core`) and makes the decision chain testable
+    /// with synthetic inputs on any host.
+    pub fn with_windows_inputs(mut self, inputs: crate::apps::WindowsScanInputs) -> Self {
+        self.windows_inputs = inputs;
+        self
     }
 
     pub fn scan<F>(&self, on_progress: F) -> ScanReport
@@ -106,6 +125,42 @@ impl Scanner {
                 &mut on_progress,
                 cancel,
             );
+        }
+
+        // System-level caches and orphan residue (Clean page). Running after
+        // the fixed rules means `seen_paths` lets the rule table win whenever
+        // a path is named by both sources; `drop_nested_items` then prunes any
+        // remaining parent/child overlaps.
+        if !cancelled && self.settings.include_system_cleanup {
+            if let Some(home) = crate::paths::user_home_dir() {
+                let caches =
+                    crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
+                self.add_discovered_items(
+                    caches,
+                    scan_phase_system_caches(lang),
+                    &mut items,
+                    &mut seen_paths,
+                    &mut bytes_found,
+                    &mut on_progress,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                }
+            }
+        }
+        if !cancelled && self.settings.include_system_cleanup {
+            let orphans = self.orphan_residue_items(cancel);
+            self.add_discovered_items(
+                orphans,
+                scan_phase_orphan_residue(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
         }
 
         if !cancelled && self.settings.include_agent_heuristics {
@@ -186,6 +241,62 @@ impl Scanner {
         }
 
         report
+    }
+
+    /// Merge a system-level scan source into the main report. A path already
+    /// claimed by a fixed rule is left to that rule; the rest become ordinary
+    /// `ScanItem`s so the existing cleanup executor needs no changes.
+    /// Orphan residue is the one Clean-page source with genuinely different
+    /// evidence per platform: bundle ids under `~/Library` on macOS, uninstall
+    /// keys and AppData folders on Windows. Both produce the same `ScanItem`
+    /// shape, so de-duplication, progress and cleanup stay shared.
+    fn orphan_residue_items(&self, cancel: &AtomicBool) -> Vec<ScanItem> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::orphans_windows::discover_windows_orphan_residue(
+                &self.windows_inputs,
+                cancel,
+                Utc::now(),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Some(home) = crate::paths::user_home_dir() else {
+                return Vec::new();
+            };
+            let roots = crate::orphans::default_app_roots(&home);
+            crate::orphans::discover_orphan_residue(&home, &roots, cancel, Utc::now())
+        }
+    }
+
+    fn add_discovered_items<F>(
+        &self,
+        discovered: Vec<ScanItem>,
+        phase: String,
+        items: &mut Vec<ScanItem>,
+        seen: &mut HashSet<PathBuf>,
+        bytes_found: &mut u64,
+        on_progress: &mut ProgressThrottle<F>,
+    ) where
+        F: FnMut(ScanProgress),
+    {
+        for item in discovered {
+            if is_protected_system_path(&item.path) || !seen.insert(item.path.clone()) {
+                continue;
+            }
+            *bytes_found += item.size_bytes;
+            let current_path = item.path.clone();
+            items.push(item);
+            on_progress.emit(
+                ScanProgress {
+                    phase: phase.clone(),
+                    current_path: Some(current_path),
+                    items_found: items.len(),
+                    bytes_found: *bytes_found,
+                },
+                false,
+            );
+        }
     }
 
     fn tag_agent_items(&self, report: &mut ScanReport) {
@@ -568,6 +679,53 @@ pub fn rule_matches_marker(project_root: Option<&Path>, rule: &CleanupRule) -> b
     } else {
         root.join(marker).exists()
     }
+}
+
+/// Fail-closed symlink check shared by the system-level scan sources
+/// (`orphans`, `system_caches`). An unreadable path counts as a link so a
+/// scan location is never followed into somewhere else on disk.
+pub(crate) fn is_symlink_or_unreadable(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+}
+
+/// Newest modification time inside `root`, bounded in depth and entry count.
+/// `None` means "unknown", which callers must treat as "do not pre-select",
+/// never as "old" (same rule as rind's `Size::Unknown`).
+pub(crate) fn latest_change_bounded(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Option<DateTime<Utc>> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    let mut latest: Option<DateTime<Utc>> = None;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for entry in read.filter_map(|e| e.ok()) {
+            seen += 1;
+            if seen > max_entries {
+                return None;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return None;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(modified) = meta.modified() {
+                let at = DateTime::<Utc>::from(modified);
+                latest = Some(latest.map_or(at, |l| l.max(at)));
+            }
+            if meta.is_dir() && depth + 1 < max_depth {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    latest
 }
 
 fn last_modified(path: &Path) -> Option<DateTime<Utc>> {

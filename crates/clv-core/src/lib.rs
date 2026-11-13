@@ -7,9 +7,12 @@ pub mod large_files;
 pub mod locale;
 pub mod messages;
 pub mod models;
+pub mod orphans;
+pub mod orphans_windows;
 pub mod paths;
 pub mod scanner;
 pub mod settings;
+pub mod system_caches;
 
 pub use agent::detect_agent_projects;
 pub use apps::{
@@ -59,6 +62,8 @@ mod tests {
         .unwrap();
 
         let mut settings = AppSettings::default();
+        // Rule tests target temp directories; never read the real ~/Library.
+        settings.include_system_cleanup = false;
         settings.scan_paths = vec![project.clone()];
         let report = Scanner::new(settings).scan(|_| {});
         assert!(
@@ -81,6 +86,8 @@ mod tests {
         .unwrap();
 
         let mut settings = AppSettings::default();
+        // Rule tests target temp directories; never read the real ~/Library.
+        settings.include_system_cleanup = false;
         settings.scan_paths = vec![project.clone()];
         let report = Scanner::new(settings).scan(|_| {});
 
@@ -130,6 +137,8 @@ mod tests {
         .unwrap();
 
         let mut settings = AppSettings::default();
+        // Rule tests target temp directories; never read the real ~/Library.
+        settings.include_system_cleanup = false;
         settings.scan_paths = vec![project.clone()];
         let report = Scanner::new(settings).scan(|_| {});
 
@@ -392,11 +401,40 @@ mod tests {
         assert_eq!(projects[0].path, project);
     }
 
+    /// Manual smoke test against the real home directory. Unit tests above
+    /// use temp dirs, so this is the only check that the system-level sources
+    /// actually find something on a real machine.
+    /// Run with: `cargo test -p clv-core real_home_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the real user Library; run manually"]
+    fn real_home_smoke() {
+        use std::sync::atomic::AtomicBool;
+
+        let Some(home) = crate::paths::user_home_dir() else {
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        let now = chrono::Utc::now();
+        let caches = crate::system_caches::discover_system_caches(&home, &cancel, now);
+        let roots = crate::orphans::default_app_roots(&home);
+        let orphans = crate::orphans::discover_orphan_residue(&home, &roots, &cancel, now);
+        println!(
+            "system caches: {} items / {} bytes",
+            caches.len(),
+            caches.iter().map(|i| i.size_bytes).sum::<u64>()
+        );
+        println!("orphan residue: {} items", orphans.len());
+        assert!(caches.iter().all(|i| i.risk != RiskLevel::Protected));
+        assert!(orphans.iter().all(|i| i.risk == RiskLevel::Caution));
+    }
+
     #[test]
     fn scan_cancellable_stops_when_flag_set() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancel = AtomicBool::new(true);
         let mut settings = AppSettings::default();
+        // Rule tests target temp directories; never read the real ~/Library.
+        settings.include_system_cleanup = false;
         settings.scan_paths = vec![PathBuf::from("/tmp")];
         let report = Scanner::new(settings).scan_cancellable(|_| {}, &cancel);
         assert!(report.cancelled || cancel.load(Ordering::Relaxed));

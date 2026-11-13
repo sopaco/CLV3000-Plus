@@ -128,6 +128,19 @@ pub fn scan_category_label(lang: Language, category: CleanupCategory) -> &'stati
             "Provider Cache",
             "Provider キャッシュ",
         ),
+        SystemAppCache => tr(
+            lang,
+            "应用缓存（系统级）",
+            "App Cache (System)",
+            "アプリキャッシュ（システム）",
+        ),
+        BrowserCache => tr(lang, "浏览器缓存", "Browser Cache", "ブラウザキャッシュ"),
+        ExpensiveCache => tr(
+            lang,
+            "重建代价高",
+            "Costly to Rebuild",
+            "再構築に時間がかかる",
+        ),
         AppBinary => tr(lang, "应用本体", "App Bundle", "アプリ本体"),
         AppSupport => tr(lang, "配置与数据", "App Data", "設定とデータ"),
         AppCache => tr(lang, "应用缓存", "App Cache", "アプリキャッシュ"),
@@ -165,6 +178,13 @@ pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static s
         ),
         CleanupBucket::DevEnvironment => tr(lang, "环境与依赖", "Dev Environment", "環境と依存"),
         CleanupBucket::AiGenerated => tr(lang, "AI 工具数据", "AI Tool Data", "AI ツールデータ"),
+        CleanupBucket::SystemCache => tr(
+            lang,
+            "缓存清理",
+            "Cache Cleanup",
+            "キャッシュクリーンアップ",
+        ),
+        CleanupBucket::OrphanResidue => tr(lang, "游离残留", "Orphan Residue", "孤立残留"),
         CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
     }
 }

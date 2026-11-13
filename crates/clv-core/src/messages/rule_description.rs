@@ -161,6 +161,11 @@ pub enum RuleDescription {
     R152,
     R153,
     R154,
+    R155,
+    R156,
+    R157,
+    R158,
+    R159,
 }
 
 impl RuleDescription {
@@ -319,6 +324,11 @@ impl RuleDescription {
         Self::R152,
         Self::R153,
         Self::R154,
+        Self::R155,
+        Self::R156,
+        Self::R157,
+        Self::R158,
+        Self::R159,
     ];
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -1217,6 +1227,36 @@ impl RuleDescription {
                 "应用快捷方式（开始菜单/桌面），删除后可由应用重新创建",
                 "App shortcut (Start Menu/Desktop); the app can recreate it after deletion",
                 "アプリのショートカット（スタートメニュー/デスクトップ）。削除後もアプリが再作成できます",
+            ),
+            R155 => tr(
+                lang,
+                "应用缓存目录，删除后应用会自动重建，最近写入的条目不默认勾选",
+                "Per-app cache directory; the app rebuilds it automatically. Recently written entries are not pre-selected",
+                "アプリ単位のキャッシュディレクトリ。アプリが自動的に再構築します。最近書き込まれた項目は既定で選択されません",
+            ),
+            R156 => tr(
+                lang,
+                "浏览器缓存目录，仅清理白名单缓存，不触碰书签、Cookie 与登录状态",
+                "Browser cache directory; only allow-listed cache folders are cleaned, bookmarks, cookies and sign-in state are untouched",
+                "ブラウザキャッシュディレクトリ。許可リストのキャッシュのみを削除し、ブックマーク・Cookie・ログイン状態には触れません",
+            ),
+            R157 => tr(
+                lang,
+                "重建代价较高的缓存与 Xcode 归档，列出但不默认勾选",
+                "Expensive-to-rebuild caches and Xcode archives; listed for review but never pre-selected",
+                "再構築に時間がかかるキャッシュと Xcode アーカイブ。一覧に表示しますが既定で選択されません",
+            ),
+            R158 => tr(
+                lang,
+                "无主应用残留：名称是 Bundle ID 且对应厂商已无已安装应用，建议确认后清理",
+                "Orphaned app residue: the name is a bundle ID and no installed app from that vendor remains; review before cleaning",
+                "孤立したアプリ残留。名前が Bundle ID で、同じベンダーのインストール済みアプリがありません。確認してから削除してください",
+            ),
+            R159 => tr(
+                lang,
+                "无主应用残留：注册表已无对应安装记录，AppData 中的同名目录长期未写入，建议确认后清理",
+                "Orphaned app residue: no matching installed-app record remains in the registry and the same-named AppData folder has not been written for a long time; review before cleaning",
+                "孤立したアプリ残留。レジストリに対応するインストール情報がなく、AppData 内の同名フォルダも長期間更新されていません。確認してから削除してください",
             ),
         }
     }

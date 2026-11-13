@@ -44,12 +44,30 @@ pub enum CleanupBucket {
     DevEnvironment,
     /// Cursor / Claude 等 AI 工具的会话、缓存与试验项目相关文件。
     AiGenerated,
+    /// 系统级缓存清理：逐应用缓存、浏览器白名单缓存、重建代价高的缓存与归档。
+    SystemCache,
+    /// 孤儿残留：应用中已不存在、但 ~/Library 下仍留有数据的条目。
+    /// 由 `orphans` 扫描源产出，进入主清理视图；与 apps 页的 AppEntry 报告相互独立。
+    OrphanResidue,
     /// 应用清理页专属：以应用为中心识别的本体与 Library 关联残留。
     /// 不进入主清理视图的过滤器，只在应用清理页展示。
     AppResidue,
 }
 
 pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
+    // The system-level scan sources own their bucket by category. Keeping this
+    // ahead of the path heuristic makes Clean-page filter counts stable even
+    // when a cache or residue path happens to contain an AI-tool marker.
+    if matches!(
+        item.category,
+        CleanupCategory::SystemAppCache
+            | CleanupCategory::BrowserCache
+            | CleanupCategory::ExpensiveCache
+            | CleanupCategory::OrphanResidue
+    ) {
+        return item.category.cleanup_bucket();
+    }
+
     if item.stack == TechStack::Agent {
         return CleanupBucket::AiGenerated;
     }

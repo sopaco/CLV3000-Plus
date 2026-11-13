@@ -824,6 +824,14 @@ impl I18n {
         labels::cleanup_bucket_label(self.lang, CleanupBucket::AiGenerated)
     }
 
+    pub fn filter_orphan(&self) -> &'static str {
+        labels::cleanup_bucket_label(self.lang, CleanupBucket::OrphanResidue)
+    }
+
+    pub fn filter_system_cache(&self) -> &'static str {
+        labels::cleanup_bucket_label(self.lang, CleanupBucket::SystemCache)
+    }
+
     pub fn items_selected_summary(&self, total: usize, selected: usize) -> String {
         match self.lang {
             Language::Zh => format!("{total} 项 · 已选 {selected} 项"),

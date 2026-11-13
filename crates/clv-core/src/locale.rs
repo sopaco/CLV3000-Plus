@@ -121,6 +121,26 @@ pub(crate) fn scan_phase_discovering(lang: Language) -> String {
     .to_string()
 }
 
+pub(crate) fn scan_phase_system_caches(lang: Language) -> String {
+    tr(
+        lang,
+        "发现系统与应用缓存",
+        "Discovering system caches",
+        "システムキャッシュを検出中",
+    )
+    .to_string()
+}
+
+pub(crate) fn scan_phase_orphan_residue(lang: Language) -> String {
+    tr(
+        lang,
+        "发现无主应用残留",
+        "Discovering orphaned app residue",
+        "孤立したアプリ残留を検出中",
+    )
+    .to_string()
+}
+
 pub fn tr<'a>(lang: Language, zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
     match lang {
         Language::Zh => zh,

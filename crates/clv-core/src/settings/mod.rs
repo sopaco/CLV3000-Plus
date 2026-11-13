@@ -21,12 +21,20 @@ pub struct AppSettings {
     pub soft_delete: bool,
     pub soft_delete_days: u32,
     pub include_agent_heuristics: bool,
+    /// Clean page: system-level cache and orphan-residue discovery. Reads the
+    /// user's `~/Library` and standard app roots; disable for very slow volumes.
+    #[serde(default = "default_include_system_cleanup")]
+    pub include_system_cleanup: bool,
     pub auto_scan_weekly: bool,
     pub onboarding_done: bool,
     #[serde(default)]
     pub language: LanguagePreference,
     #[serde(default)]
     pub theme: ThemePreference,
+}
+
+fn default_include_system_cleanup() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -37,6 +45,7 @@ impl Default for AppSettings {
             soft_delete: true,
             soft_delete_days: 7,
             include_agent_heuristics: true,
+            include_system_cleanup: true,
             auto_scan_weekly: false,
             onboarding_done: false,
             language: LanguagePreference::default(),
