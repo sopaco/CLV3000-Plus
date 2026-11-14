@@ -15,8 +15,8 @@ pub mod ui;
 mod views;
 
 use actions::{
-    CloseWindow, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles, NavProcess,
-    NavSettings, NavStartup, ScanNow,
+    CloseWindow, ExportReport, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles,
+    NavProcess, NavSettings, NavStartup, OpenDiagnostics, ScanNow, UndoCleanup,
 };
 use app::state::{AppPage, AppStore};
 use app::{ClvApp, shell::AppShell};
@@ -99,6 +99,7 @@ fn ensure_main_window(cx: &mut App) {
 
 fn main() {
     init_tracing();
+    install_panic_hook();
 
     let settings = load_settings();
     let theme = settings.theme;
@@ -277,6 +278,24 @@ fn init_shortcuts(cx: &mut App) {
     cx.on_action(nav_large_files_action);
     cx.on_action(nav_apps_action);
     cx.on_action(nav_settings_action);
+    cx.on_action(undo_cleanup_action);
+    cx.on_action(export_report_action);
+    cx.on_action(open_diagnostics_action);
+}
+
+fn undo_cleanup_action(_: &UndoCleanup, cx: &mut App) {
+    with_app_store(cx, |store, cx| store.undo_last_cleanup(cx));
+}
+
+fn export_report_action(_: &ExportReport, cx: &mut App) {
+    with_app_store(cx, |store, cx| store.export_scan_report(cx));
+}
+
+fn open_diagnostics_action(_: &OpenDiagnostics, _: &mut App) {
+    if let Some(dir) = clv_core::diagnostics_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = open::that(dir);
+    }
 }
 
 fn scan_now_action(_: &ScanNow, cx: &mut App) {
@@ -324,20 +343,106 @@ fn nav_settings_action(_: &NavSettings, cx: &mut App) {
 #[cfg(target_os = "macos")]
 fn init_macos_menus(cx: &mut App) {
     cx.set_menus(vec![
+        Menu::new("File").items(vec![
+            MenuItem::action("Export Scan Report…", ExportReport),
+            MenuItem::action("Restore Last Cleanup", UndoCleanup),
+            MenuItem::action("Open Diagnostics Folder", OpenDiagnostics),
+        ]),
         Menu::new("Window").items(vec![MenuItem::action("Close Window", CloseWindow)]),
     ]);
 }
 
-#[cfg(debug_assertions)]
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive("clv_app=info".parse().unwrap()),
-        )
-        .init();
+    let filter = EnvFilter::from_default_env()
+        .add_directive("clv_app=info".parse().unwrap())
+        .add_directive("clv_core=info".parse().unwrap())
+        .add_directive("clv_platform=info".parse().unwrap());
+
+    #[cfg(debug_assertions)]
+    {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        use std::fs::OpenOptions;
+
+        // Release builds used to have an empty `init_tracing`, so every
+        // warn/error from cleanup, startup and the platform layer was silently
+        // discarded. Write them to a bounded rotating file instead.
+        if let Some(dir) = clv_core::diagnostics_dir() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let path = dir.join("clv3000-plus.log");
+                rotate_log_if_needed(&path);
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+                    tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(file))
+                        .init();
+                    tracing::info!(
+                        "CLV3000 Plus {} started ({} {})",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    );
+                    return;
+                }
+            }
+        }
+        // Last resort: keep warnings on stderr rather than dropping them.
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 }
 
 #[cfg(not(debug_assertions))]
-fn init_tracing() {}
+fn rotate_log_if_needed(path: &std::path::Path) {
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+        let backup = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
+    }
+}
+
+/// `panic = "abort"` means there is no unwinding and no stack to recover, so
+/// at least leave a machine-readable crash summary next to the release log.
+/// Panic hooks still run before abort.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = if let Some(text) = payload.downcast_ref::<&str>() {
+            *text
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.as_str()
+        } else {
+            "unknown panic"
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let summary = format!(
+            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            location,
+            message
+        );
+        eprintln!("{summary}");
+        if let Some(dir) = clv_core::diagnostics_dir() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0);
+                let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
+            }
+        }
+        default_hook(info);
+    }));
+}

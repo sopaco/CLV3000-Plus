@@ -166,25 +166,69 @@ pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static s
     match bucket {
         CleanupBucket::ProjectBuildCache => tr(
             lang,
-            "项目临时产物",
+            "项目构建缓存",
             "Project Build Cache",
-            "プロジェクト一時ファイル",
+            "ビルドキャッシュ",
+        ),
+        CleanupBucket::SharedToolCache => {
+            tr(lang, "共享下载缓存", "Shared Downloads", "共有ダウンロード")
+        }
+        CleanupBucket::DevEnvironment => tr(lang, "开发环境", "Dev Environment", "開発環境"),
+        CleanupBucket::AiGenerated => tr(lang, "AI 工具数据", "AI Tool Data", "AI ツールデータ"),
+        CleanupBucket::SystemCache => tr(lang, "系统缓存", "System Caches", "システムキャッシュ"),
+        CleanupBucket::OrphanResidue => {
+            tr(lang, "卸载残留", "App Leftovers", "アンインストール残骸")
+        }
+        CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
+    }
+}
+
+/// One-line "what happens if I clean this" hint shown above the list when a
+/// source scope is active. Category names alone cannot tell a C-end user
+/// whether a cleanup is cheap to reverse.
+pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str {
+    match bucket {
+        CleanupBucket::ProjectBuildCache => tr(
+            lang,
+            "项目内的编译与构建中间文件，下次构建会自动重新生成",
+            "Build artifacts inside your projects — regenerated on the next build",
+            "プロジェクト内のビルド成果物。次回ビルドで再生成されます",
         ),
         CleanupBucket::SharedToolCache => tr(
             lang,
-            "构建下载缓存",
-            "Shared Tool Cache",
-            "共有ツールキャッシュ",
+            "npm / Cargo 等工具的共享下载缓存，清理后需要重新下载",
+            "Shared npm / Cargo download caches — re-downloaded when needed",
+            "npm / Cargo などの共有キャッシュ。削除後は再ダウンロードが必要です",
         ),
-        CleanupBucket::DevEnvironment => tr(lang, "环境与依赖", "Dev Environment", "環境と依存"),
-        CleanupBucket::AiGenerated => tr(lang, "AI 工具数据", "AI Tool Data", "AI ツールデータ"),
+        CleanupBucket::DevEnvironment => tr(
+            lang,
+            "虚拟环境与工具链，清理后需要重新安装或重新配置",
+            "Virtual environments and toolchains — reinstall or reconfigure after cleanup",
+            "仮想環境・ツールチェーン。削除後は再インストール・再設定が必要です",
+        ),
+        CleanupBucket::AiGenerated => tr(
+            lang,
+            "AI 编码工具的会话与缓存，清理后历史记录可能无法恢复",
+            "AI coding tool sessions and caches — history may not be recoverable",
+            "AI ツールのセッションとキャッシュ。履歴は復元できない場合があります",
+        ),
         CleanupBucket::SystemCache => tr(
             lang,
-            "缓存清理",
-            "Cache Cleanup",
-            "キャッシュクリーンアップ",
+            "应用与浏览器的缓存目录，部分缓存重建耗时较长",
+            "App and browser cache folders — some are expensive to rebuild",
+            "アプリ／ブラウザのキャッシュ。再構築に時間がかかるものがあります",
         ),
-        CleanupBucket::OrphanResidue => tr(lang, "游离残留", "Orphan Residue", "孤立残留"),
-        CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
+        CleanupBucket::OrphanResidue => tr(
+            lang,
+            "应用卸载后遗留的数据目录，确认不再需要即可清理",
+            "Data left behind by uninstalled apps — clean once you no longer need it",
+            "アンインストール済みアプリの残存データ。不要なら削除できます",
+        ),
+        CleanupBucket::AppResidue => tr(
+            lang,
+            "以应用为中心识别的本体与关联残留",
+            "App-centric bundles and related residue",
+            "アプリ単位で検出した本体と関連残留",
+        ),
     }
 }

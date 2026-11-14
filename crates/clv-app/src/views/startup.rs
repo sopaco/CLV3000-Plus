@@ -2,7 +2,8 @@ use crate::app::state::{AppPage, AppStore};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
 use crate::theme::{colors, corner_sm};
-use clv_platform::{list_startup_items, set_startup_enabled, StartupImpact};
+use clv_platform::{StartupImpact, list_startup_items, set_startup_enabled};
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::{Subscription, UniformListScrollHandle};
 
 const STARTUP_ROW_H: f32 = 92.;
@@ -50,9 +51,7 @@ impl StartupView {
     /// 重新枚举启动项，保持开关与系统真实状态一致
     fn reload_items(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
-            let items = cx
-                .background_spawn(async { list_startup_items() })
-                .await;
+            let items = cx.background_spawn(async { list_startup_items() }).await;
             weak.update(cx, |view, cx| {
                 view.items = items;
                 view.loaded = true;
@@ -73,13 +72,24 @@ impl StartupView {
             Ok(()) => self.last_error = None,
             Err(e) => {
                 tracing::warn!("startup toggle: {e}");
-                self.last_error = Some(self.store.read(cx).i18n().startup_toggle_failed(&e.to_string()));
+                self.last_error = Some(
+                    self.store
+                        .read(cx)
+                        .i18n()
+                        .startup_toggle_failed(&e.to_string()),
+                );
             }
         }
         self.reload_items(cx);
     }
 
-    fn render_row(&self, ix: usize, i18n: &I18n, lang: clv_core::Language, cx: &mut Context<Self>) -> Div {
+    fn render_row(
+        &self,
+        ix: usize,
+        i18n: &I18n,
+        lang: clv_core::Language,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(item) = self.items.get(ix) else {
             return div().h(px(STARTUP_ROW_H));
         };
@@ -90,76 +100,101 @@ impl StartupView {
         let kind = i18n::startup_kind_label(lang, &item.kind);
         let description = item.description.clone();
         let name = item.name.clone();
+        let confirm_name = name.clone();
         let sw_id = eid(format!("sw-{id}"));
+        // Disabling writes a LaunchAgent / registry entry: ask first. Enabling
+        // is harmless and stays a single click.
         let impact_color = match item.impact {
             StartupImpact::High => colors::red(),
             StartupImpact::Medium => colors::from_hex(0xf59e0b),
             StartupImpact::Low => colors::text_muted(),
         };
 
-        ui::soft_card()
-            .h(px(STARTUP_ROW_H))
-            .px_4()
-            .child(
-                h_flex()
-                    .size_full()
-                    .justify_between()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::text_primary())
-                                    .truncate()
-                                    .child(name),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(colors::text_muted())
-                                            .child(kind),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .px(px(8.))
-                                            .py(px(2.))
-                                            .rounded(corner_sm())
-                                            .bg(impact_color.opacity(0.15))
-                                            .text_color(impact_color)
-                                            .child(i18n.startup_impact(impact)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors::text_secondary())
-                                    .truncate()
-                                    .child(description),
-                            ),
-                    )
-                    .child(
-                        Switch::new(sw_id)
-                            .checked(enabled)
-                            .cursor_pointer()
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, checked, _, cx| {
-                                    this.toggle_item(&id, *checked, cx);
+        ui::soft_card().h(px(STARTUP_ROW_H)).px_4().child(
+            h_flex()
+                .size_full()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::text_primary())
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_sm().text_color(colors::text_muted()).child(kind))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(corner_sm())
+                                        .bg(impact_color.opacity(0.15))
+                                        .text_color(impact_color)
+                                        .child(i18n.startup_impact(impact)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors::text_secondary())
+                                .truncate()
+                                .child(description),
+                        ),
+                )
+                .child(
+                    Switch::new(sw_id)
+                        .checked(enabled)
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, checked, window, cx| {
+                                let enabled = *checked;
+                                if enabled {
+                                    this.toggle_item(&id, true, cx);
+                                    return;
                                 }
-                            })),
-                    ),
-            )
+                                let i18n = this.store.read(cx).i18n();
+                                let title = i18n.startup_disable_confirm_title();
+                                let body = i18n.startup_disable_confirm_body(&confirm_name);
+                                let ok_text = i18n.dialog_ok();
+                                let cancel_text = i18n.dialog_cancel();
+                                let view_entity = cx.entity();
+                                let id_ok = id.clone();
+                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                    let id_ok = id_ok.clone();
+                                    let view_entity = view_entity.clone();
+                                    alert
+                                        .title(title)
+                                        .child(body.clone())
+                                        .button_props(
+                                            DialogButtonProps::default()
+                                                .ok_text(ok_text)
+                                                .cancel_text(cancel_text)
+                                                .show_cancel(true),
+                                        )
+                                        .on_ok(move |_, _, cx| {
+                                            view_entity.update(cx, |view, cx| {
+                                                view.toggle_item(&id_ok, false, cx);
+                                            });
+                                            true
+                                        })
+                                });
+                            }
+                        })),
+                ),
+        )
     }
 }
 
@@ -187,26 +222,21 @@ impl Render for StartupView {
             .min_h_0()
             .overflow_hidden()
             .child(
-                div()
-                    .flex_shrink_0()
-                    .px_6()
-                    .pt_6()
-                    .pb_4()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(ui::page_header(
-                                i18n.startup_page_title(),
-                                i18n.startup_page_subtitle(count, high_impact),
-                            ))
-                            .child(
-                                ui::action_button("startup-refresh", i18n.refresh(), None, false, cx)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh(cx);
-                                    })),
-                            ),
-                    ),
+                div().flex_shrink_0().px_6().pt_6().pb_4().child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(ui::page_header(
+                            i18n.startup_page_title(),
+                            i18n.startup_page_subtitle(count, high_impact),
+                        ))
+                        .child(
+                            ui::action_button("startup-refresh", i18n.refresh(), None, false, cx)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh(cx);
+                                })),
+                        ),
+                ),
             )
             .when_some(self.last_error.clone(), |this, error| {
                 this.child(
@@ -223,50 +253,45 @@ impl Render for StartupView {
                         .child(error),
                 )
             })
-            .child(
-                ui::list_body(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .px_6()
-                        .pb_6()
-                        .when(!self.loaded, |this| {
-                            this.flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .text_color(colors::text_muted())
-                                        .child(i18n.loading_startup_items()),
-                                )
-                        })
-                        .when(self.loaded && count == 0, |this| {
-                            this.flex()
-                                .items_center()
-                                .justify_center()
-                                .child(ui::empty_state(
-                                    ui::EMPTY_STARTUP,
-                                    i18n.startup_empty_title(),
-                                    i18n.startup_empty_hint(),
-                                ))
-                        })
-                        .when(self.loaded && count > 0, |this| {
-                            this.child(ui::uniform_list_pane(
-                                "startup-rows",
-                                count,
-                                scroll_handle,
-                                cx,
-                                move |this, visible_range, _window, cx| {
-                                    visible_range
-                                        .map(|ix| this.render_row(ix, &i18n, lang, cx))
-                                        .collect()
-                                },
+            .child(ui::list_body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .px_6()
+                    .pb_6()
+                    .when(!self.loaded, |this| {
+                        this.flex().items_center().justify_center().child(
+                            div()
+                                .text_base()
+                                .text_color(colors::text_muted())
+                                .child(i18n.loading_startup_items()),
+                        )
+                    })
+                    .when(self.loaded && count == 0, |this| {
+                        this.flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::empty_state(
+                                ui::EMPTY_STARTUP,
+                                i18n.startup_empty_title(),
+                                i18n.startup_empty_hint(),
                             ))
-                        }),
-                ),
-            )
+                    })
+                    .when(self.loaded && count > 0, |this| {
+                        this.child(ui::uniform_list_pane(
+                            "startup-rows",
+                            count,
+                            scroll_handle,
+                            cx,
+                            move |this, visible_range, _window, cx| {
+                                visible_range
+                                    .map(|ix| this.render_row(ix, &i18n, lang, cx))
+                                    .collect()
+                            },
+                        ))
+                    }),
+            ))
     }
 }

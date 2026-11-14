@@ -23,8 +23,8 @@ pub use apps::{
 pub use category::CleanupCategory;
 pub use cleanup::{
     CleanupExecutor, CleanupHistory, CleanupHistoryRecord, CleanupProgress, CleanupReport,
-    FailedCleanupItem, TrashedEntry, TrashedEntryKind, cross_volume_bytes, purge_all_trash,
-    purge_old_trash, restore_trashed, trash_usage,
+    FailedCleanupItem, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots, cross_volume_bytes,
+    persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed, trash_usage,
 };
 pub use large_files::{LARGE_FILE_THRESHOLD_BYTES, LargeFileEntry};
 pub use locale::{
@@ -38,9 +38,10 @@ pub use messages::{
 pub use models::*;
 pub use scanner::Scanner;
 pub use settings::{
-    AppSettings, format_scan_paths, load_last_app_scan, load_last_scan, load_settings,
-    parse_scan_paths, save_last_app_scan, save_last_scan, save_settings, scan_reminder_days,
-    trash_dir,
+    AppSettings, CustomRule, SETTINGS_SCHEMA_VERSION, UiSession, diagnostics_dir,
+    format_scan_paths, load_last_app_scan, load_last_scan, load_settings, load_ui_session,
+    parse_custom_rules, parse_scan_paths, save_last_app_scan, save_last_scan, save_settings,
+    save_ui_session, scan_reminder_days, trash_dir,
 };
 
 #[cfg(test)]

@@ -4,9 +4,7 @@ mod labels;
 
 pub use labels::*;
 
-use clv_core::{
-    AppSettings, CleanupBucket, CleanupReport, Language, format_bytes, resolve_language, tr,
-};
+use clv_core::{AppSettings, CleanupReport, Language, format_bytes, resolve_language, tr};
 
 use crate::app::state::AppPage;
 
@@ -354,7 +352,11 @@ impl I18n {
     }
 
     pub fn supported_stacks_list(&self) -> &'static str {
-        "Rust · Node.js/Web · Android · iOS · Flutter · KMP · Java · Python · .NET · C/C++ · Go · Ruby · PHP · Unity · Terraform"
+        self.t(
+            "Rust · Node.js/Web · Android · iOS · Flutter · KMP · Java · Python · .NET · C/C++ · Go · Ruby · PHP · Unity · Terraform（含项目构建缓存、依赖包、Agent 会话与系统缓存等常见目录）",
+            "Rust · Node.js/Web · Android · iOS · Flutter · KMP · Java · Python · .NET · C/C++ · Go · Ruby · PHP · Unity · Terraform — including project build caches, dependency folders, Agent sessions and common system caches",
+            "Rust · Node.js/Web · Android · iOS · Flutter · KMP · Java · Python · .NET · C/C++ · Go · Ruby · PHP · Unity · Terraform（プロジェクトのビルドキャッシュ、依存パッケージ、Agent セッション、一般的なシステムキャッシュなどを含む）",
+        )
     }
 
     pub fn app_version(&self) -> String {
@@ -801,42 +803,78 @@ impl I18n {
     }
 
     pub fn filter_all(&self) -> &'static str {
-        self.t("全部", "All", "すべて")
+        self.t("全部项目", "All items", "すべて")
     }
 
-    pub fn filter_safe(&self) -> &'static str {
-        self.t("仅安全清理项", "Safe Only", "安全な項目のみ")
+    pub fn filter_scope_label(&self) -> &'static str {
+        self.t("按来源", "By source", "種類")
     }
 
-    pub fn filter_project(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::ProjectBuildCache)
+    pub fn filter_safety_label(&self) -> &'static str {
+        self.t("安全", "Safety", "安全性")
     }
 
-    pub fn filter_shared(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::SharedToolCache)
+    pub fn filter_safe_only(&self) -> &'static str {
+        self.t("仅看安全项目", "Safe items only", "安全な項目のみ")
     }
 
-    pub fn filter_dev_env(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::DevEnvironment)
+    pub fn filter_safe_only_hint(&self) -> &'static str {
+        self.t(
+            "只显示可自动重建、无需确认的项目",
+            "Only items that rebuild automatically",
+            "自動的に再生成される項目のみ",
+        )
     }
 
-    pub fn filter_ai(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::AiGenerated)
+    pub fn filter_reset(&self) -> &'static str {
+        self.t("重置", "Reset", "リセット")
     }
 
-    pub fn filter_orphan(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::OrphanResidue)
+    pub fn filter_reset_filters(&self) -> &'static str {
+        self.t("清除筛选条件", "Clear filters", "フィルターを解除")
     }
 
-    pub fn filter_system_cache(&self) -> &'static str {
-        labels::cleanup_bucket_label(self.lang, CleanupBucket::SystemCache)
+    pub fn filter_protected_hidden(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {count} 项受保护内容已隐藏"),
+            Language::En => format!("{count} protected item(s) hidden"),
+            Language::Ja => format!("保護された {count} 件は非表示"),
+        }
+    }
+
+    pub fn filter_protected_hint(&self) -> &'static str {
+        self.t(
+            "可在「设置」开启专家模式查看",
+            "Enable Expert Mode in Settings to see them",
+            "設定のエキスパートモードで表示できます",
+        )
+    }
+
+    pub fn hidden_selection_hint(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {count} 项在其他分类中已勾选，本次不清理"),
+            Language::En => format!("{count} checked item(s) outside this view won't be cleaned"),
+            Language::Ja => format!("他に選択済みの {count} 件は今回削除しません"),
+        }
+    }
+
+    pub fn clean_all_selected(&self) -> &'static str {
+        self.t("清理全部已选", "Clean all selected", "選択中をすべて削除")
+    }
+
+    pub fn select_all_visible(&self) -> &'static str {
+        self.t("全选本页", "Select this view", "この画面を全選択")
+    }
+
+    pub fn deselect_all_visible(&self) -> &'static str {
+        self.t("取消本页全选", "Clear this view", "この画面を選択解除")
     }
 
     pub fn items_selected_summary(&self, total: usize, selected: usize) -> String {
         match self.lang {
-            Language::Zh => format!("{total} 项 · 已选 {selected} 项"),
-            Language::En => format!("{total} item(s) · {selected} selected"),
-            Language::Ja => format!("{total} 件 · {selected} 件選択"),
+            Language::Zh => format!("本页 {total} 项 · 已选 {selected} 项"),
+            Language::En => format!("{total} in view · {selected} selected"),
+            Language::Ja => format!("表示中 {total} 件 · {selected} 件選択"),
         }
     }
 
@@ -871,17 +909,33 @@ impl I18n {
 
     pub fn empty_filter_title(&self) -> &'static str {
         self.t(
-            "当前筛选下暂无项目",
-            "No items in this filter",
-            "このフィルターに該当なし",
+            "这里暂时没有可清理项",
+            "Nothing to clean here",
+            "削除できる項目はありません",
         )
     }
 
     pub fn empty_filter_hint(&self) -> &'static str {
         self.t(
-            "尝试切换左侧筛选条件，或重新扫描",
-            "Try another filter or rescan",
-            "フィルターを変更するか再スキャンしてください",
+            "试试切换来源分类或关闭安全筛选，也可以重新扫描",
+            "Try another source, turn off the safety filter, or rescan",
+            "種類を変えるか安全フィルターを解除し、再スキャンしてください",
+        )
+    }
+
+    pub fn empty_search_title(&self) -> &'static str {
+        self.t(
+            "没有找到匹配的项目",
+            "No matching items",
+            "一致する項目がありません",
+        )
+    }
+
+    pub fn empty_search_hint(&self) -> &'static str {
+        self.t(
+            "换个关键词，或清除当前筛选条件",
+            "Try a different keyword or clear the filters",
+            "別のキーワードを試すか、フィルターを解除してください",
         )
     }
 
@@ -928,9 +982,9 @@ impl I18n {
     pub fn selected_summary(&self, count: usize, bytes: u64) -> String {
         let size = format_bytes(bytes);
         match self.lang {
-            Language::Zh => format!("已选 {count} 项 · 预计释放 {size}"),
-            Language::En => format!("{count} selected · ~{size} to free"),
-            Language::Ja => format!("{count} 件選択 · 約 {size} を解放"),
+            Language::Zh => format!("本页已选 {count} 项 · 预计释放 {size}"),
+            Language::En => format!("{count} selected in view · ~{size} to free"),
+            Language::Ja => format!("表示中の {count} 件を選択 · 約 {size} を解放"),
         }
     }
 
@@ -1235,7 +1289,11 @@ impl I18n {
     }
 
     pub fn default_scan_dirs(&self) -> &'static str {
-        "~/Projects · ~/Documents · ~/Desktop · ~/Developer etc."
+        self.t(
+            "~/Projects · ~/Documents · ~/Desktop · ~/Developer 等常见目录",
+            "Common folders such as ~/Projects, ~/Documents, ~/Desktop and ~/Developer",
+            "~/Projects・~/Documents・~/Desktop・~/Developer などの一般的なディレクトリ",
+        )
     }
 
     pub fn start_health_scan(&self) -> &'static str {
@@ -1319,6 +1377,81 @@ impl I18n {
             "Cleaning, please wait…",
             "削除中、お待ちください…",
         )
+    }
+
+    pub fn busy_please_wait(&self) -> &'static str {
+        self.t(
+            "另一项任务正在进行，请等待完成后再试…",
+            "Another task is running. Please wait for it to finish…",
+            "別のタスクが実行中です。完了してからお試しください…",
+        )
+    }
+
+    pub fn settings_save_failed(&self, reason: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("设置保存失败：{reason}"),
+            Language::En => format!("Could not save settings: {reason}"),
+            Language::Ja => format!("設定を保存できませんでした：{reason}"),
+        }
+    }
+
+    pub fn export_no_report(&self) -> &'static str {
+        self.t(
+            "还没有扫描结果可导出",
+            "No scan report to export yet",
+            "エクスポートできるスキャン結果がありません",
+        )
+    }
+
+    pub fn export_ok(&self, path: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("扫描报告已导出：{path}"),
+            Language::En => format!("Scan report exported: {path}"),
+            Language::Ja => format!("スキャン結果をエクスポートしました：{path}"),
+        }
+    }
+
+    pub fn export_failed(&self, reason: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("导出失败：{reason}"),
+            Language::En => format!("Export failed: {reason}"),
+            Language::Ja => format!("エクスポートに失敗しました：{reason}"),
+        }
+    }
+
+    pub fn undo_nothing(&self) -> &'static str {
+        self.t(
+            "没有可恢复的清理记录",
+            "Nothing to restore",
+            "復元できるクリーン履歴がありません",
+        )
+    }
+
+    pub fn undo_last_cleanup(&self) -> &'static str {
+        self.t("撤销上次清理", "Restore last cleanup", "前回の削除を復元")
+    }
+
+    pub fn undo_summary(&self, restored: usize, failed: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("已恢复 {restored} 项，失败 {failed} 项"),
+            Language::En => format!("Restored {restored} item(s), {failed} failed"),
+            Language::Ja => format!("{restored} 件を復元、{failed} 件失敗"),
+        }
+    }
+
+    pub fn cleanup_dry_run_summary(&self, count: usize, bytes: u64) -> String {
+        let size = format_bytes(bytes);
+        match self.lang {
+            Language::Zh => {
+                format!("试运行：将清理 {count} 项，预计释放 {size}（未做任何改动）")
+            }
+            Language::En => {
+                format!("Dry run: {count} item(s), {size} would be freed — nothing was changed")
+            }
+            Language::Ja => {
+                format!("ドライラン：{count} 件、{size} を解放予定（変更はありません）")
+            }
+        }
     }
 
     pub fn cleanup_progress_title(&self) -> &'static str {
@@ -2031,6 +2164,432 @@ impl I18n {
             Language::Ja => {
                 format!("{count} 件（{bytes}）をゴミ箱へ移動します。設定から復元できます。")
             }
+        }
+    }
+
+    // ── Settings: advanced scan / cleanup options ────────────────────────
+
+    pub fn settings_advanced_title(&self) -> &'static str {
+        self.t("高级设置", "Advanced Settings", "詳細設定")
+    }
+
+    pub fn settings_system_cleanup_label(&self) -> &'static str {
+        self.t(
+            "扫描系统级缓存",
+            "Scan system caches",
+            "システムキャッシュをスキャン",
+        )
+    }
+
+    pub fn settings_system_cleanup_desc(&self) -> &'static str {
+        self.t(
+            "读取 ~/Library 等系统缓存目录；在较慢的磁盘上可关闭以缩短扫描时间",
+            "Read ~/Library and other system cache folders; disable on slow volumes to speed up scans",
+            "~/Library などのシステムキャッシュを読み込みます。低速なディスクではオフにすると高速化できます",
+        )
+    }
+
+    pub fn settings_soft_delete_days_label(&self) -> &'static str {
+        self.t(
+            "回收区保留天数",
+            "Recycle retention (days)",
+            "ゴミ箱の保持日数",
+        )
+    }
+
+    pub fn settings_soft_delete_days_desc(&self) -> &'static str {
+        self.t(
+            "超过该天数的回收项会自动清除（1–365）",
+            "Recycle items older than this are purged automatically (1–365)",
+            "この日数を超えたゴミ箱の項目は自動削除されます（1–365）",
+        )
+    }
+
+    pub fn settings_scan_budget_label(&self) -> &'static str {
+        self.t(
+            "扫描预算（毫秒）",
+            "Scan budget (ms)",
+            "スキャン予算（ミリ秒）",
+        )
+    }
+
+    pub fn settings_scan_budget_desc(&self) -> &'static str {
+        self.t(
+            "单次扫描的时间上限，超时后停止遍历",
+            "Time limit for one scan; traversal stops when exceeded",
+            "1 回のスキャンの時間上限。超過すると走査を停止します",
+        )
+    }
+
+    pub fn settings_max_depth_label(&self) -> &'static str {
+        self.t("最大扫描深度", "Max scan depth", "最大スキャン深度")
+    }
+
+    pub fn settings_max_depth_desc(&self) -> &'static str {
+        self.t(
+            "向下遍历的目录层级上限（1–32）",
+            "Directory levels to descend (1–32)",
+            "走査するディレクトリ階層の上限（1–32）",
+        )
+    }
+
+    pub fn settings_dry_run_label(&self) -> &'static str {
+        self.t(
+            "试运行（不删除）",
+            "Dry run (no deletion)",
+            "ドライラン（削除しない）",
+        )
+    }
+
+    pub fn settings_dry_run_desc(&self) -> &'static str {
+        self.t(
+            "只报告将要清理的内容，不改动文件系统",
+            "Report what a cleanup would remove without touching the filesystem",
+            "削除せず、清理予定の内容のみを報告します",
+        )
+    }
+
+    pub fn settings_save_advanced(&self) -> &'static str {
+        self.t("保存高级设置", "Save advanced settings", "詳細設定を保存")
+    }
+
+    pub fn settings_advanced_saved(&self) -> &'static str {
+        self.t(
+            "高级设置已保存",
+            "Advanced settings saved",
+            "詳細設定を保存しました",
+        )
+    }
+
+    pub fn settings_number_invalid(&self) -> &'static str {
+        self.t(
+            "输入无效，已恢复为有效范围内的值",
+            "Invalid input; reverted to a value within range",
+            "入力が無効なため、有効範囲内の値に戻しました",
+        )
+    }
+
+    pub fn settings_exclude_paths_title(&self) -> &'static str {
+        self.t("排除目录", "Excluded directories", "除外ディレクトリ")
+    }
+
+    pub fn settings_exclude_paths_desc(&self) -> &'static str {
+        self.t(
+            "一行一个绝对路径，扫描时永不进入。排除目录优先于扫描根。",
+            "One absolute path per line; the scanner never descends into them. Exclusions take priority over scan roots.",
+            "1 行に 1 つの絶対パス。スキャン時に一切進入しません。除外はスキャンルートより優先されます。",
+        )
+    }
+
+    pub fn settings_custom_rules_title(&self) -> &'static str {
+        self.t(
+            "自定义清理目录名",
+            "Custom cleanup folder names",
+            "カスタム清理フォルダ名",
+        )
+    }
+
+    pub fn settings_custom_rules_desc(&self) -> &'static str {
+        self.t(
+            "一行一个目录名（不支持路径分隔符）。自定义规则只匹配目录名、默认不预勾选。",
+            "One folder name per line (no path separators). Custom rules match folder names only and are not pre-selected by default.",
+            "1 行に 1 つのフォルダ名（パス区切り不可）。カスタム規則はフォルダ名のみに一致し、既定では事前選択されません。",
+        )
+    }
+
+    pub fn settings_disabled_rules_title(&self) -> &'static str {
+        self.t("已禁用规则", "Disabled rules", "無効化した規則")
+    }
+
+    pub fn settings_disabled_rules_desc(&self) -> &'static str {
+        self.t(
+            "一行一个规则编号（如 R016），这些规则将不再命中。",
+            "One rule id per line (e.g. R016); these rules will no longer match.",
+            "1 行に 1 つの規則 ID（例：R016）。これらの規則は一致しなくなります。",
+        )
+    }
+
+    pub fn settings_exclude_paths_placeholder(&self) -> &'static str {
+        self.t(
+            "一行一个绝对路径…",
+            "One absolute path per line…",
+            "1 行に 1 つの絶対パス…",
+        )
+    }
+
+    pub fn settings_custom_rules_placeholder(&self) -> &'static str {
+        self.t(
+            "一行一个目录名…",
+            "One folder name per line…",
+            "1 行に 1 つのフォルダ名…",
+        )
+    }
+
+    pub fn settings_disabled_rules_placeholder(&self) -> &'static str {
+        self.t(
+            "一行一个规则编号，如 R016…",
+            "One rule id per line, e.g. R016…",
+            "1 行に 1 つの規則 ID（例：R016）…",
+        )
+    }
+
+    pub fn settings_scan_paths_empty_hint(&self) -> &'static str {
+        self.t(
+            "清空列表并保存后，将不扫描任何自定义目录（留空即无自定义扫描根）。",
+            "Saving an empty list scans no custom directories (empty means no custom scan roots).",
+            "空欄で保存するとカスタムディレクトリを一切スキャンしません（空＝カスタムスキャンルートなし）。",
+        )
+    }
+
+    pub fn settings_scan_paths_clear(&self) -> &'static str {
+        self.t("清空全部", "Clear all", "すべてクリア")
+    }
+
+    pub fn settings_scan_paths_clear_confirm_title(&self) -> &'static str {
+        self.t(
+            "清空扫描路径？",
+            "Clear all scan paths?",
+            "スキャンパスをすべてクリアしますか？",
+        )
+    }
+
+    pub fn settings_scan_paths_clear_confirm_body(&self) -> &'static str {
+        self.t(
+            "将移除全部自定义扫描目录，保存后不再扫描这些目录。",
+            "All custom scan directories will be removed and no longer scanned after saving.",
+            "カスタムスキャンディレクトリをすべて削除し、保存後はスキャンされなくなります。",
+        )
+    }
+
+    pub fn settings_scan_paths_delete_line(&self) -> &'static str {
+        self.t("删除", "Remove", "削除")
+    }
+
+    pub fn export_scan_report(&self) -> &'static str {
+        self.t(
+            "导出扫描报告",
+            "Export scan report",
+            "スキャン結果をエクスポート",
+        )
+    }
+
+    pub fn open_diagnostics_dir(&self) -> &'static str {
+        self.t(
+            "打开诊断目录",
+            "Open diagnostics folder",
+            "診断フォルダを開く",
+        )
+    }
+
+    pub fn diagnostics_dir_missing(&self) -> &'static str {
+        self.t(
+            "无法定位诊断目录",
+            "Could not resolve the diagnostics folder",
+            "診断フォルダを特定できませんでした",
+        )
+    }
+
+    // ── Apps view: scan cancel & clean-all ───────────────────────────────
+
+    pub fn app_bundle_id_label(&self) -> &'static str {
+        self.t("包标识", "Bundle ID", "バンドル ID")
+    }
+
+    pub fn app_cancel_scan(&self) -> &'static str {
+        self.t("取消扫描", "Cancel scan", "スキャンを中止")
+    }
+
+    pub fn app_clean_all_selected(&self) -> &'static str {
+        self.t(
+            "清理全部已勾选残留",
+            "Clean all checked residue",
+            "選択済みの残留をすべて削除",
+        )
+    }
+
+    pub fn app_confirm_clean_all_title(&self) -> &'static str {
+        self.t(
+            "清理全部已勾选残留？",
+            "Clean all checked residue?",
+            "選択済みの残留をすべて削除しますか？",
+        )
+    }
+
+    pub fn app_confirm_clean_all_body(&self, count: usize, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("将把所有已勾选的 {count} 项残留（{bytes}）移入回收区，可在设置中恢复。")
+            }
+            Language::En => format!(
+                "Move all {count} checked residue items ({bytes}) to the recycle area. You can restore them in Settings."
+            ),
+            Language::Ja => format!(
+                "選択済みの残留 {count} 件（{bytes}）をすべてゴミ箱へ移動します。設定から復元できます。"
+            ),
+        }
+    }
+
+    pub fn app_scan_progress_detail(&self, found: usize, path: Option<&str>) -> String {
+        match (self.lang, path) {
+            (Language::Zh, Some(p)) => format!("正在扫描应用… 已发现 {found} 个 · {p}"),
+            (Language::Zh, None) => format!("正在扫描应用… 已发现 {found} 个"),
+            (Language::En, Some(p)) => format!("Scanning apps… {found} found · {p}"),
+            (Language::En, None) => format!("Scanning apps… {found} found"),
+            (Language::Ja, Some(p)) => format!("アプリをスキャン中… {found} 件検出 · {p}"),
+            (Language::Ja, None) => format!("アプリをスキャン中… {found} 件検出"),
+        }
+    }
+
+    // ── HUD / startup / cleanup / large files / process ──────────────────
+
+    pub fn startup_disable_confirm_title(&self) -> &'static str {
+        self.t(
+            "禁用系统启动项？",
+            "Disable system startup item?",
+            "システム起動項目を無効化しますか？",
+        )
+    }
+
+    pub fn startup_disable_confirm_body(&self, name: &str) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "将禁用「{name}」的系统级启动配置（LaunchAgent / 注册表等）。这会影响开机自启，确认继续？"
+            ),
+            Language::En => format!(
+                "Disable the system-level startup entry for “{name}” (LaunchAgent / registry, etc.). This affects auto-start at login. Continue?"
+            ),
+            Language::Ja => format!(
+                "「{name}」のシステムレベルの起動設定（LaunchAgent / レジストリ等）を無効化します。ログイン時の自動起動に影響します。続けますか？"
+            ),
+        }
+    }
+
+    pub fn view_failed_details(&self) -> &'static str {
+        self.t("查看失败明细", "View failure details", "失敗の詳細を表示")
+    }
+
+    pub fn cleanup_failed_details_title(&self) -> &'static str {
+        self.t(
+            "最近一次清理的失败明细",
+            "Last cleanup failure details",
+            "前回クリーンの失敗詳細",
+        )
+    }
+
+    pub fn cleanup_failed_section(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("清理失败 {count} 项"),
+            Language::En => format!("{count} item(s) failed to clean"),
+            Language::Ja => format!("削除に失敗 {count} 件"),
+        }
+    }
+
+    pub fn cleanup_protected_section(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("受系统保护而跳过 {count} 项"),
+            Language::En => format!("{count} item(s) skipped (OS-protected)"),
+            Language::Ja => format!("OS 保護のためスキップ {count} 件"),
+        }
+    }
+
+    pub fn cleanup_no_failures(&self) -> &'static str {
+        self.t(
+            "本次清理没有失败或被跳过的项目。",
+            "No failed or skipped items in this cleanup.",
+            "今回のクリーンで失敗・スキップされた項目はありません。",
+        )
+    }
+
+    pub fn confirm_cleanup_all_body(&self, count: usize, bytes: u64) -> String {
+        let size = format_bytes(bytes);
+        match self.lang {
+            Language::Zh => {
+                format!("即将清理全部已选的 {count} 项（含其他分类中的已选项），预计释放 {size}")
+            }
+            Language::En => format!(
+                "Clean all {count} checked item(s), including ones outside this view — ~{size} to free"
+            ),
+            Language::Ja => {
+                format!("選択済みの全 {count} 件（この画面外の項目を含む）を削除、約 {size} を解放")
+            }
+        }
+    }
+
+    pub fn large_files_select_all(&self) -> &'static str {
+        self.t("全选", "Select all", "すべて選択")
+    }
+
+    pub fn large_files_selected(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("已选 {count} 个文件"),
+            Language::En => format!("{count} file(s) selected"),
+            Language::Ja => format!("{count} 件選択"),
+        }
+    }
+
+    pub fn large_files_delete_selected(&self) -> &'static str {
+        self.t("删除所选", "Delete selected", "選択項目を削除")
+    }
+
+    pub fn confirm_delete_files_title(&self) -> &'static str {
+        self.t(
+            "删除所选文件？",
+            "Delete selected files?",
+            "選択したファイルを削除しますか？",
+        )
+    }
+
+    pub fn confirm_delete_files_body(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("即将删除 {count} 个文件。默认移入应用回收区，可在设置中恢复。")
+            }
+            Language::En => format!(
+                "Delete {count} file(s). They move to the in-app recovery area by default and can be restored in Settings."
+            ),
+            Language::Ja => format!(
+                "{count} 件のファイルを削除します。既定ではアプリ内復元エリアへ移動し、設定から復元できます。"
+            ),
+        }
+    }
+
+    pub fn process_select_all(&self) -> &'static str {
+        self.t("全选本页", "Select this view", "この画面を全選択")
+    }
+
+    pub fn process_kill_selected(&self) -> &'static str {
+        self.t(
+            "结束所选进程",
+            "End selected processes",
+            "選択したプロセスを終了",
+        )
+    }
+
+    pub fn process_selected_count(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("已选 {count} 个进程"),
+            Language::En => format!("{count} process(es) selected"),
+            Language::Ja => format!("{count} 個のプロセスを選択"),
+        }
+    }
+
+    pub fn confirm_kill_selected_title(&self) -> &'static str {
+        self.t(
+            "批量结束进程？",
+            "End selected processes?",
+            "選択したプロセスを終了しますか？",
+        )
+    }
+
+    pub fn confirm_kill_selected_body(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("将向 {count} 个进程发送结束信号。未保存的工作可能丢失。"),
+            Language::En => {
+                format!("Send a terminate signal to {count} process(es). Unsaved work may be lost.")
+            }
+            Language::Ja => format!(
+                "{count} 個のプロセスに終了信号を送ります。未保存の作業は失われる可能性があります。"
+            ),
         }
     }
 }

@@ -8,13 +8,14 @@ use crate::app::state::AppStore;
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
 use crate::theme::{colors, corner};
+use crate::ui::SearchInput;
 use clv_core::{
     AppEntry, AppScanReport, AppSource, CleanupCategory, MatchQuality, RelatedItem, RiskLevel,
     ScanItem, format_bytes,
 };
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::{AnyElement, ScrollStrategy, Stateful, Subscription, UniformListScrollHandle};
+use gpui_kit::{AnyElement, ScrollStrategy, Stateful, UniformListScrollHandle};
 use std::path::Path;
 
 const APP_ROW_H: f32 = 76.;
@@ -30,8 +31,7 @@ enum RowKey {
 pub struct AppsView {
     store: Entity<AppStore>,
     search_query: String,
-    search_input: Option<Entity<InputState>>,
-    _search_subscription: Option<Subscription>,
+    search_input: Option<SearchInput>,
     scroll_handle: UniformListScrollHandle,
 }
 
@@ -41,7 +41,6 @@ impl AppsView {
             store,
             search_query: String::new(),
             search_input: None,
-            _search_subscription: None,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }
@@ -51,11 +50,13 @@ impl AppsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let placeholder = self.store.read(cx).i18n().apps_search_placeholder();
+        let i18n = self.store.read(cx).i18n();
+        let placeholder = i18n.apps_search_placeholder();
+        let lang = i18n.lang;
         ui::ensure_search_input(
             &mut self.search_input,
-            &mut self._search_subscription,
             placeholder,
+            lang,
             window,
             cx,
             |view, value, _cx| {
@@ -110,6 +111,11 @@ impl Render for AppsView {
         let app_scan_apps_found = store_ref.app_scan_apps_found;
         let show_stray_links = store_ref.show_stray_links;
         let selected_app_id = store_ref.selected_app_id.clone();
+        let cleaning = store_ref.cleaning;
+        // Global apps-view selection (all apps + stray links), used by the
+        // "clean all checked residue" CTA and its size/count label.
+        let app_selected_count = store_ref.app_selected_count();
+        let app_selected_bytes = store_ref.app_selected_bytes();
 
         let rows = self.visible_rows(report.as_ref(), lang);
         let has_content = report
@@ -205,24 +211,73 @@ impl Render for AppsView {
                                     ),
                             )
                             .child(
-                                ui::action_button(
-                                    "apps-scan",
-                                    if scanning {
-                                        i18n.app_scanning_status(app_scan_apps_found)
-                                    } else {
-                                        i18n.apps_rescan().to_string()
-                                    },
-                                    Some(ui::ACTION_SCAN),
-                                    true,
-                                    cx,
-                                )
-                                .disabled(scanning)
-                                .on_click({
-                                    let store = store.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| s.start_app_scan(cx));
-                                    }
-                                }),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when(scanning, |row| {
+                                        row.child(
+                                            ui::std_button(
+                                                Button::new("apps-cancel-scan")
+                                                    .label(i18n.app_cancel_scan())
+                                                    .danger(),
+                                            )
+                                            .on_click(
+                                                {
+                                                    let store = store.clone();
+                                                    move |_, _, cx| {
+                                                        store.update(cx, |s, cx| {
+                                                            s.cancel_app_scan(cx);
+                                                        });
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        div().text_sm().text_color(colors::text_secondary()).child(
+                                            i18n.app_selected_summary(
+                                                app_selected_count,
+                                                &format_bytes(app_selected_bytes),
+                                            ),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::std_button(
+                                            Button::new("apps-clean-all")
+                                                .label(i18n.app_clean_all_selected())
+                                                .danger(),
+                                        )
+                                        .disabled(app_selected_count == 0 || scanning || cleaning)
+                                        .on_click({
+                                            let store = store.clone();
+                                            move |_, window, cx| {
+                                                confirm_clean_all_selected(
+                                                    &i18n, window, cx, &store,
+                                                );
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        ui::action_button(
+                                            "apps-scan",
+                                            if scanning {
+                                                i18n.app_scanning_status(app_scan_apps_found)
+                                            } else {
+                                                i18n.apps_rescan().to_string()
+                                            },
+                                            Some(ui::ACTION_SCAN),
+                                            true,
+                                            cx,
+                                        )
+                                        .disabled(scanning)
+                                        .on_click({
+                                            let store = store.clone();
+                                            move |_, _, cx| {
+                                                store.update(cx, |s, cx| s.start_app_scan(cx));
+                                            }
+                                        }),
+                                    ),
                             ),
                     ),
             )
@@ -486,7 +541,7 @@ impl AppsView {
         // Bundle id and the full path are expert-only fields (PRD §5.4).
         if expert {
             if let Some(bundle_id) = &app.bundle_id {
-                rows = rows.child(info_line("Bundle ID", bundle_id.clone()));
+                rows = rows.child(info_line(i18n.app_bundle_id_label(), bundle_id.clone()));
             }
             if let Some(path) = &app.app_path {
                 rows = rows.child(
@@ -620,12 +675,12 @@ impl AppsView {
                     .pt_3()
                     .border_t_1()
                     .border_color(colors::panel_divider())
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors::text_secondary())
-                            .child(i18n.app_selected_summary(selected.len(), &format_bytes(0))),
-                    )
+                    .child(div().text_sm().text_color(colors::text_secondary()).child(
+                        i18n.app_selected_summary(
+                            selected.len(),
+                            &format_bytes(store.read(cx).app_selected_bytes()),
+                        ),
+                    ))
                     .child(
                         ui::action_button(
                             "stray-links-cta",
@@ -1194,6 +1249,50 @@ fn confirm_items_cleanup(
             .on_ok(move |_, _, cx| {
                 store_confirm.update(cx, |s, cx| {
                     s.cleanup_paths(items.clone(), cx);
+                });
+                true
+            })
+    });
+}
+
+/// Confirm cleaning *every* checked residue / stray link in the apps view,
+/// not just the currently shown app. Wired to `cleanup_all_selected_app_items`.
+fn confirm_clean_all_selected(
+    i18n: &I18n,
+    window: &mut Window,
+    cx: &mut App,
+    store: &Entity<AppStore>,
+) {
+    let count = store.read(cx).app_selected_count();
+    let bytes = store.read(cx).app_selected_bytes();
+    if count == 0 {
+        return;
+    }
+    let title = i18n.app_confirm_clean_all_title();
+    let body = i18n.app_confirm_clean_all_body(count, &format_bytes(bytes));
+    let ok_text = i18n.dialog_ok();
+    let cancel_text = i18n.dialog_cancel();
+    let store_confirm = store.clone();
+
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let store_confirm = store_confirm.clone();
+        alert
+            .title(title)
+            .child(
+                div()
+                    .text_base()
+                    .text_color(colors::text_secondary())
+                    .child(body.clone()),
+            )
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(ok_text)
+                    .cancel_text(cancel_text)
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, _, cx| {
+                store_confirm.update(cx, |s, cx| {
+                    s.cleanup_all_selected_app_items(cx);
                 });
                 true
             })

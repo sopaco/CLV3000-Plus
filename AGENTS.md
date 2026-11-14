@@ -4,11 +4,11 @@ This file guides AI coding agents working in this repository.
 
 ## UI 依赖（gpui-kit）
 
-本项目 UI 基于 **`gpui-kit` 0.6**（Longbridge GPUI 工具箱）。**只声明 `gpui-kit` 一个依赖**，不要另行引入上游子 crate。
+本项目 UI 基于 **`gpui-kit` 0.9**（Longbridge GPUI 工具箱）。**只声明 `gpui-kit` 一个依赖**，不要另行引入上游子 crate。
 
 ```toml
 # Cargo.toml（workspace）
-gpui-kit = "0.6"
+gpui-kit = "0.9"
 ```
 
 ### 门面路径
@@ -40,7 +40,7 @@ gpui-kit = "0.6"
 
 1. `button_props(..)` 会整体替换按钮属性，必须在 `.on_ok(..)` **之前**调用，否则回调被静默重置。
 2. `open_window` 失败在 `cx.spawn` 里会被静默吞掉 —— 改 UI 后除了 `cargo build`，还要实跑二进制 10s 以上确认进程存活。
-3. **确认框必须用 `window.open_alert_dialog(..)`，不要用 `window.open_dialog(..)`**。gpui-kit 0.6 里
+3. **确认框必须用 `window.open_alert_dialog(..)`，不要用 `window.open_dialog(..)`**。当前 gpui-kit 的对话框实现里
    只有 `AlertDialog::build_surface`（`gpui-component/src/dialog/alert_dialog.rs`）会把 `button_props`
    渲染成底部 `DialogFooter`；裸 `Dialog::render` 只渲染 `self.footer`，`button_props` 仅作为回调来源，
    因此"`open_dialog` + `.button_props(show_cancel(true))`"的弹窗**只有标题、正文和右上角 ×，
@@ -84,7 +84,7 @@ gpui-kit = "0.6"
 | 概念 | 位置 | 说明 |
 |------|------|------|
 | `CleanupCategory` | `crates/clv-core/src/category.rs` | 规则分类枚举，驱动 `CleanupBucket` 分桶 |
-| `RuleDescription` | `crates/clv-core/src/messages/rule_description.rs` | 规则/会话描述 ID（`R001`…`R133`），**自动生成** |
+| `RuleDescription` | `crates/clv-core/src/messages/rule_description.rs` | 规则/会话描述 ID（`R001` 起递增，**以上述自动生成文件为准**，不要手改编号），**自动生成** |
 | 三语翻译表 | `scripts/rule-description-translations.json` | 中文 → `[English, 日本語]`，**人工维护** |
 | 生成脚本 | `scripts/generate-rule-descriptions.py` | 由翻译表生成 `RuleDescription` 枚举 |
 | 规则表 | `crates/clv-core/src/settings/project_rules.rs`、`global_rules.rs` | 项目级清理规则 |

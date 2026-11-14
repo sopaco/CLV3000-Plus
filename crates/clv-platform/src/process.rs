@@ -123,7 +123,14 @@ fn kill_process_unix(pid: u32) -> anyhow::Result<()> {
     unsafe {
         let pid_i32 = pid as i32;
         let pgid = libc::getpgid(pid_i32);
-        if pgid > 0 {
+        // 只有确认目标进程本身就是进程组 leader 时才允许组杀：
+        // `kill(-pgid, SIGKILL)` 作用于整个进程组，若目标只是组内成员，
+        // 会连带杀掉同一 shell / 会话里启动的无关进程（例如并行构建任务）。
+        let is_group_leader = pgid > 0 && pgid == pid_i32;
+        if is_group_leader {
+            tracing::warn!(
+                "进程 {pid} 是进程组 leader（pgid={pgid}），将对整个进程组发送 TERM/KILL"
+            );
             let _ = libc::kill(-pgid, libc::SIGTERM);
             std::thread::sleep(std::time::Duration::from_millis(200));
             let _ = libc::kill(-pgid, libc::SIGKILL);
@@ -135,7 +142,13 @@ fn kill_process_unix(pid: u32) -> anyhow::Result<()> {
         if err.raw_os_error() == Some(libc::ESRCH) {
             return Ok(());
         }
-        anyhow::bail!("无法结束进程 {pid}：{err}");
+        // 在错误信息里标注是否发生过组杀，便于排查误杀/权限问题。
+        let group_note = if is_group_leader {
+            "（已确认为进程组 leader，曾尝试整组终止）"
+        } else {
+            "（非进程组 leader，未做整组终止，避免误杀同组进程）"
+        };
+        anyhow::bail!("无法结束进程 {pid}{group_note}：{err}");
     }
 }
 
@@ -208,13 +221,13 @@ fn kill_process_windows(pid: u32) -> anyhow::Result<()> {
 
 fn categorize_process(name: &str) -> ProcessCategory {
     let lower = name.to_lowercase();
-    let agent_keywords = [
-        "cursor",
-        "claude",
-        "codex",
-        "copilot",
-        "windsurf",
-        "aider",
+
+    // AI 编码 Agent / 助手是独立的 Agent 进程，归 `ProcessCategory::Agent`。
+    // 旧实现把它们和构建工具混在一个名为 `agent_keywords` 的数组里，却统一
+    // 返回 `Dev`，语义上是错的：名字里带 agent 关键字的进程被静默归到 Dev。
+    const AGENT_KEYWORDS: &[&str] = &["cursor", "claude", "codex", "copilot", "windsurf", "aider"];
+    // 语言运行时与构建工具属于开发类，不是 Agent。
+    const DEV_KEYWORDS: &[&str] = &[
         "node",
         "cargo",
         "gradle",
@@ -225,13 +238,16 @@ fn categorize_process(name: &str) -> ProcessCategory {
         "dart",
         "xcodebuild",
     ];
-    let system_keywords = ["kernel", "launchd", "systemd", "svchost", "windowserver"];
+    const SYSTEM_KEYWORDS: &[&str] = &["kernel", "launchd", "systemd", "svchost", "windowserver"];
 
-    if agent_keywords.iter().any(|k| lower.contains(k)) {
-        ProcessCategory::Dev
-    } else if lower.contains("agent") || lower.contains("workbuddy") {
+    if AGENT_KEYWORDS.iter().any(|k| lower.contains(k))
+        || lower.contains("agent")
+        || lower.contains("workbuddy")
+    {
         ProcessCategory::Agent
-    } else if system_keywords.iter().any(|k| lower.contains(k)) {
+    } else if DEV_KEYWORDS.iter().any(|k| lower.contains(k)) {
+        ProcessCategory::Dev
+    } else if SYSTEM_KEYWORDS.iter().any(|k| lower.contains(k)) {
         ProcessCategory::System
     } else {
         ProcessCategory::User

@@ -1,4 +1,5 @@
 use crate::models::{RiskLevel, ScanItem};
+use crate::paths::{is_destructive_system_path, user_home_dir};
 use crate::settings::{AppSettings, trash_dir};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,11 @@ pub struct CleanupReport {
     pub protected: Vec<(PathBuf, String)>,
     pub trashed: Vec<PathBuf>,
     pub trashed_entries: Vec<TrashedEntry>,
+    /// True when the executor only reported what it would remove. In that
+    /// case `success_count` is 0 and `successful_paths` is empty, so the UI
+    /// keeps the report intact; `preview` carries the would-be removals.
+    pub dry_run: bool,
+    pub preview: Vec<(PathBuf, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,12 +114,8 @@ impl CleanupHistory {
         let Some(path) = cleanup_history_path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        atomic_write(&path, &json)
     }
 
     pub fn append(&mut self, record: CleanupHistoryRecord) {
@@ -123,7 +125,11 @@ impl CleanupHistory {
 
     fn prune_old(&mut self) {
         let cutoff = Utc::now() - Duration::days(90);
-        self.records.retain(|r| r.timestamp >= cutoff);
+        // A record is the only provenance for its trashed files. Dropping it
+        // while those files still exist would orphan them and make an
+        // age-based purge unable to tell how old they are.
+        self.records
+            .retain(|r| r.timestamp >= cutoff || r.trashed.iter().any(|e| e.trash_path.exists()));
     }
 
     pub fn freed_in_days(&self, days: i64) -> u64 {
@@ -193,11 +199,145 @@ fn cleanup_history_path() -> Option<PathBuf> {
         .map(|d| d.config_dir().join("cleanup_history.json"))
 }
 
+/// Provenance for recycle-area entries. Kept OUTSIDE the recycle area so it
+/// is never counted as a trashed item and never swept up by a purge.
+///
+/// The age of an entry must come from here (or from [`CleanupHistory`]), never
+/// from the file mtime: `fs::rename` preserves the source mtime, so a
+/// two-year-old `target/` moved into the recycle area today would otherwise
+/// look instantly expired and be permanently deleted on the next launch.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TrashIndex {
+    #[serde(default)]
+    pub entries: HashMap<PathBuf, TrashIndexEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashIndexEntry {
+    pub timestamp: DateTime<Utc>,
+    pub original: PathBuf,
+    pub size_bytes: u64,
+}
+
+fn trash_index_path(trash: &Path) -> PathBuf {
+    trash
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("clv_trash_index.json")
+}
+
+fn load_trash_index(trash: &Path) -> TrashIndex {
+    fs::read_to_string(trash_index_path(trash))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_trash_index(trash: &Path, index: &TrashIndex) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(index)?;
+    atomic_write(&trash_index_path(trash), &json)
+}
+
+fn record_trash_entry(trash: &Path, dest: &Path, original: &Path, size: u64) -> anyhow::Result<()> {
+    let mut index = load_trash_index(trash);
+    index.entries.insert(
+        dest.to_path_buf(),
+        TrashIndexEntry {
+            timestamp: Utc::now(),
+            original: original.to_path_buf(),
+            size_bytes: size,
+        },
+    );
+    save_trash_index(trash, &index)
+}
+
+fn forget_trash_entries(trash: &Path, removed: &[PathBuf]) {
+    let mut index = load_trash_index(trash);
+    let before = index.entries.len();
+    for path in removed {
+        index.entries.remove(path);
+    }
+    if index.entries.len() != before {
+        if let Err(e) = save_trash_index(trash, &index) {
+            tracing::warn!("trash index cleanup failed: {e}");
+        }
+    }
+}
+
+/// Write JSON via a sibling temp file + rename so an interrupted write never
+/// leaves a truncated config / history file behind.
+pub(crate) fn atomic_write(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, contents)?;
+    #[cfg(target_os = "windows")]
+    {
+        // Windows `rename` cannot replace an existing target.
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Roots a cleanup item is allowed to live under. Production combines the
+/// user-configured scan roots with the per-user root (global tool caches and
+/// residue live under it) and, on macOS, `/Applications` for app bundles.
+/// Keeping this in core means the worker thread and the UI cannot disagree
+/// about what is in scope.
+pub fn cleanup_allowed_roots(settings: &AppSettings) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = settings
+        .scan_paths
+        .iter()
+        .filter(|path| path.is_absolute())
+        .cloned()
+        .collect();
+    if let Some(home) = user_home_dir() {
+        roots.push(home);
+    }
+    #[cfg(not(target_os = "windows"))]
+    roots.push(PathBuf::from("/Applications"));
+    roots
+}
+
+/// Persist a cleanup result from the worker thread, not from a UI callback.
+/// If the window dies before it can render the completion event, the undo
+/// information is still on disk.
+pub fn persist_cleanup_history(report: &CleanupReport) -> anyhow::Result<()> {
+    if report.dry_run {
+        return Ok(());
+    }
+    let record = CleanupHistoryRecord {
+        timestamp: Utc::now(),
+        freed_bytes: report.freed_bytes,
+        success_count: report.success_count,
+        failed_count: report.failed.len(),
+        trashed: report.trashed_entries.clone(),
+        failed: report
+            .failed
+            .iter()
+            .map(|(path, reason)| FailedCleanupItem {
+                path: path.clone(),
+                reason: reason.clone(),
+            })
+            .collect(),
+        protected_count: report.protected.len(),
+    };
+    let mut history = CleanupHistory::load();
+    history.append(record);
+    history.save()
+}
+
 pub struct CleanupExecutor {
     settings: AppSettings,
     /// Recycle-area root override. `None` falls back to [`trash_dir`]; tests
     /// inject a temp directory so they never touch real application data.
     trash_root: Option<PathBuf>,
+    /// When non-empty, a path may only be deleted if it lives under one of
+    /// these roots. Production passes the configured scan roots plus the
+    /// per-user roots that global and app-residue rules legitimately target.
+    allowed_roots: Vec<PathBuf>,
 }
 
 impl CleanupExecutor {
@@ -205,6 +345,7 @@ impl CleanupExecutor {
         Self {
             settings,
             trash_root: None,
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -215,8 +356,89 @@ impl CleanupExecutor {
         self
     }
 
+    /// Fail-closed allow-list for deletion. Production passes the configured
+    /// scan roots plus the per-user roots that global rules and the apps view
+    /// legitimately target. An empty list keeps the executor usable in unit
+    /// tests without weakening the production path.
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_roots = roots
+            .into_iter()
+            .filter(|root| root.is_absolute() && root.components().count() >= 2)
+            .collect();
+        self
+    }
+
     fn trash_root(&self) -> Option<PathBuf> {
         self.trash_root.clone().or_else(trash_dir)
+    }
+
+    /// Last line of defence before any destructive operation. A stale cached
+    /// report, a swapped symlink or a cross-view selection must not be able to
+    /// turn a "delete build cache" action into deleting an arbitrary path.
+    fn validate_item(&self, item: &ScanItem) -> Result<(), String> {
+        use std::path::Component;
+
+        let path = &item.path;
+        if !path.is_absolute() {
+            return Err("relative paths are refused".into());
+        }
+        if path.components().count() < 3 {
+            return Err("path is too close to a filesystem root".into());
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err("path contains traversal components".into());
+        }
+        if item.id.trim().is_empty() {
+            return Err("scan item has no stable id".into());
+        }
+        if is_destructive_system_path(path) {
+            return Err("path belongs to the operating system".into());
+        }
+        if let Some(home) = user_home_dir() {
+            if *path == home {
+                return Err("refusing to delete the home directory".into());
+            }
+        }
+        if let Some(trash) = self.trash_root() {
+            if path.starts_with(&trash) {
+                return Err("path is inside the recycle area".into());
+            }
+        }
+        if !self.allowed_roots.is_empty()
+            && !self.allowed_roots.iter().any(|root| path.starts_with(root))
+        {
+            return Err("path is outside the configured scan roots".into());
+        }
+        let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot stat path: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("symbolic links are never deleted".into());
+        }
+        Ok(())
+    }
+
+    /// Re-check the path immediately before touching disk. The scan may be
+    /// minutes old; between validation and removal the entry can be replaced
+    /// by a symlink or re-pointed at a system location.
+    fn revalidate_before_remove(&self, path: &Path) -> anyhow::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("path turned into a symbolic link after validation");
+        }
+        if is_destructive_system_path(path) {
+            anyhow::bail!("path now resolves to a system location");
+        }
+        // Only a handful of selected items reach here, so resolving is cheap;
+        // the scanner deliberately avoids it because it walks millions of
+        // entries and iCloud paths can block.
+        if let Ok(resolved) = fs::canonicalize(path) {
+            if is_destructive_system_path(&resolved) {
+                anyhow::bail!("resolved path escapes into a system location");
+            }
+        }
+        Ok(())
     }
 
     pub fn execute<F>(&self, items: &[ScanItem], on_progress: F) -> CleanupReport
@@ -243,6 +465,8 @@ impl CleanupExecutor {
             protected: Vec::new(),
             trashed: Vec::new(),
             trashed_entries: Vec::new(),
+            dry_run: self.settings.dry_run,
+            preview: Vec::new(),
         };
 
         let runnable: Vec<&ScanItem> = items
@@ -262,8 +486,6 @@ impl CleanupExecutor {
                 freed_bytes: report.freed_bytes,
             });
 
-            let size = item.size_bytes;
-
             // The path may have disappeared since the scan (typically the app
             // bundle, deleted in an earlier pass). Counting its stale size as
             // "freed" would overstate the result, so only drop it from the UI.
@@ -278,7 +500,57 @@ impl CleanupExecutor {
                 continue;
             }
 
-            match self.remove_path(&item.path) {
+            if let Err(reason) = self.validate_item(item) {
+                tracing::warn!("cleanup: refused {} ({reason})", item.path.display());
+                report.protected.push((
+                    item.path.clone(),
+                    format!("pre-delete validation: {reason}"),
+                ));
+                on_progress(CleanupProgress {
+                    completed: index + 1,
+                    total,
+                    current_path: item.path.clone(),
+                    freed_bytes: report.freed_bytes,
+                });
+                continue;
+            }
+
+            // Measure the bytes actually on disk instead of trusting a
+            // scan-time snapshot, which can be truncated for very large trees.
+            let size = actual_on_disk_size(&item.path);
+
+            if let Err(e) = self.revalidate_before_remove(&item.path) {
+                tracing::warn!(
+                    "cleanup: refused {} after revalidation: {e}",
+                    item.path.display()
+                );
+                report
+                    .protected
+                    .push((item.path.clone(), format!("pre-delete revalidation: {e}")));
+                on_progress(CleanupProgress {
+                    completed: index + 1,
+                    total,
+                    current_path: item.path.clone(),
+                    freed_bytes: report.freed_bytes,
+                });
+                continue;
+            }
+
+            // Dry run still runs every safety check, but never touches the
+            // filesystem or writes cleanup history.
+            if self.settings.dry_run {
+                report.preview.push((item.path.clone(), size));
+                report.freed_bytes += size;
+                on_progress(CleanupProgress {
+                    completed: index + 1,
+                    total,
+                    current_path: item.path.clone(),
+                    freed_bytes: report.freed_bytes,
+                });
+                continue;
+            }
+
+            match self.remove_path(&item.path, size) {
                 Ok(trash_path) => {
                     report.freed_bytes += size;
                     report.success_count += 1;
@@ -323,7 +595,7 @@ impl CleanupExecutor {
         report
     }
 
-    fn remove_path(&self, path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    fn remove_path(&self, path: &Path, size: u64) -> anyhow::Result<Option<PathBuf>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -340,6 +612,15 @@ impl CleanupExecutor {
                 .unwrap_or_else(|| "item".into());
             let dest = trash.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
             move_entry(path, &dest)?;
+            // Provenance is written after a successful move. If it fails, the
+            // entry is still restorable through CleanupHistory, and the
+            // age-based purge will keep it rather than guessing from mtime.
+            if let Err(e) = record_trash_entry(&trash, &dest, path, size) {
+                tracing::warn!(
+                    "trash provenance for {} could not be written: {e}",
+                    dest.display()
+                );
+            }
             Ok(Some(dest))
         } else {
             force_remove(path)?;
@@ -372,10 +653,15 @@ fn move_entry(src: &Path, dest: &Path) -> io::Result<()> {
         Err(e) if is_cross_device_error(&e) => {
             if src.is_dir() {
                 copy_dir_all(src, dest)?;
-                force_remove(src)?;
             } else {
                 fs::copy(src, dest)?;
-                force_remove(src)?;
+            }
+            // The copy is now a full duplicate. If removing the source fails,
+            // roll the copy back: otherwise the recycle area would contain an
+            // untracked orphan while the original is still on disk.
+            if let Err(remove_error) = force_remove(src) {
+                let _ = force_remove(dest);
+                return Err(remove_error);
             }
             Ok(())
         }
@@ -455,11 +741,28 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
             copy_dir_all(&entry.path(), &target)?;
+        } else if file_type.is_symlink() {
+            copy_symlink(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
+}
+
+/// `fs::copy` follows symbolic links and would silently copy the *target*
+/// into the recycle area. Preserve the link itself on Unix; on Windows, where
+/// creating a link usually needs elevation, copy the content rather than
+/// dropping the entry.
+#[cfg(unix)]
+fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    symlink(fs::read_link(src)?, dst)
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::copy(src, dst).map(|_| ())
 }
 
 /// Actual bytes and entry count currently in the recycle area.
@@ -500,10 +803,12 @@ pub fn purge_old_trash(days: u32) -> anyhow::Result<u64> {
 
 /// Age-based purge.
 ///
-/// A trashed entry's age comes from the history record that moved it, not from
-/// the file's mtime: copy+delete moves and restores can refresh mtime, which
-/// would otherwise make old entries immortal. Only orphan entries (no record,
-/// e.g. after history pruning) fall back to mtime.
+/// An entry's age comes ONLY from provenance: its [`CleanupHistory`] record or
+/// the trash index written when the entry was moved. File mtime is never used
+/// as a fallback — `fs::rename` preserves the source mtime, so a two-year-old
+/// build directory moved into the recycle area today would otherwise be
+/// permanently deleted on the next launch. Entries with no provenance are
+/// kept and logged instead of being guessed at.
 fn purge_old_trash_at(
     days: u32,
     now: DateTime<Utc>,
@@ -524,7 +829,10 @@ fn purge_old_trash_in(
     if !trash.exists() {
         return Ok(0);
     }
+    // A corrupted setting of 0 must not wipe the recycle area on startup.
+    let days = days.max(1);
     let cutoff = now - Duration::days(days as i64);
+    let index = load_trash_index(trash);
     let mut recorded: HashMap<&Path, DateTime<Utc>> = HashMap::new();
     for record in &history.records {
         for entry in &record.trashed {
@@ -540,6 +848,7 @@ fn purge_old_trash_in(
     }
 
     let mut freed = 0u64;
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(trash)?.flatten() {
         let path = entry.path();
         let meta = match entry.metadata() {
@@ -549,12 +858,15 @@ fn purge_old_trash_in(
                 continue;
             }
         };
-        let created_at = recorded.get(path.as_path()).copied().or_else(|| {
-            meta.modified()
-                .ok()
-                .map(|modified| DateTime::<Utc>::from(modified))
-        });
+        let created_at = recorded
+            .get(path.as_path())
+            .copied()
+            .or_else(|| index.entries.get(path.as_path()).map(|e| e.timestamp));
         let Some(created_at) = created_at else {
+            tracing::warn!(
+                "purge old trash: no provenance for {}, keeping it",
+                path.display()
+            );
             continue;
         };
         if created_at < cutoff {
@@ -567,11 +879,15 @@ fn purge_old_trash_in(
             // policy as `purge_trash_dir`. Skipped entries stay in the recycle
             // area and remain counted/purgeable.
             match force_remove(&path) {
-                Ok(()) => freed += size,
+                Ok(()) => {
+                    freed += size;
+                    removed_paths.push(path.clone());
+                }
                 Err(e) => tracing::warn!("purge old trash remove {}: {e}", path.display()),
             }
         }
     }
+    forget_trash_entries(trash, &removed_paths);
     Ok(freed)
 }
 
@@ -597,6 +913,7 @@ fn purge_trash_dir(trash: &Path) -> anyhow::Result<(u64, usize, usize)> {
     let mut freed = 0u64;
     let mut removed = 0usize;
     let mut total = 0usize;
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(trash)?.flatten() {
         total += 1;
         let path = entry.path();
@@ -612,10 +929,12 @@ fn purge_trash_dir(trash: &Path) -> anyhow::Result<(u64, usize, usize)> {
             Ok(()) => {
                 freed += size;
                 removed += 1;
+                removed_paths.push(path.clone());
             }
             Err(e) => tracing::warn!("purge trash remove {}: {e}", path.display()),
         }
     }
+    forget_trash_entries(trash, &removed_paths);
     Ok((freed, removed, total - removed))
 }
 
@@ -629,10 +948,26 @@ pub fn restore_trashed(entry: &TrashedEntry) -> anyhow::Result<()> {
     if entry.original.exists() {
         anyhow::bail!("original path already exists");
     }
+    // The restore target comes from a JSON file on disk. Never let a stale or
+    // hand-edited record write into an OS location or a filesystem root.
+    if !entry.original.is_absolute() || entry.original.components().count() < 3 {
+        anyhow::bail!("restore target is not a concrete absolute path");
+    }
+    if is_destructive_system_path(&entry.original) {
+        anyhow::bail!("restore target is an operating-system path");
+    }
+    if let Some(home) = user_home_dir() {
+        if entry.original == home {
+            anyhow::bail!("refusing to restore over the home directory");
+        }
+    }
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
     }
     move_entry(&entry.trash_path, &entry.original)?;
+    if let Some(trash) = entry.trash_path.parent() {
+        forget_trash_entries(trash, &[entry.trash_path.clone()]);
+    }
     Ok(())
 }
 
@@ -659,6 +994,16 @@ fn dir_size_on_disk(path: &Path) -> u64 {
         .filter_map(|e| e.metadata().ok())
         .map(|m| on_disk_size(&m))
         .sum()
+}
+
+/// Bytes a cleanup actually returns to the filesystem, measured at deletion
+/// time rather than taken from the scan snapshot.
+fn actual_on_disk_size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => dir_size_on_disk(path),
+        Ok(meta) => on_disk_size(&meta),
+        Err(_) => 0,
+    }
 }
 
 #[cfg(test)]
@@ -908,20 +1253,114 @@ mod tests {
     }
 
     #[test]
-    fn orphan_entries_fall_back_to_mtime() {
+    fn orphan_entries_without_provenance_are_kept() {
         let temp = tempfile::tempdir().unwrap();
         let trash = temp.path().join("trash");
         fs::create_dir_all(&trash).unwrap();
         let path = trash.join("orphan");
         fs::write(&path, "x".repeat(512)).unwrap();
-        // No record and a fresh mtime: keep it rather than guessing from the
-        // name.
+        // No history record and no index entry: guessing from mtime could
+        // permanently delete a build tree that was moved in seconds ago, so
+        // the entry is kept and logged instead.
         let now = Utc::now();
         assert_eq!(
             purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap(),
             0
         );
         assert!(path.exists());
+    }
+
+    #[test]
+    fn trash_index_provenance_is_used_when_history_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        let path = trash.join("20260827-old-target");
+        fs::write(&path, "x".repeat(1024)).unwrap();
+        let now = Utc::now();
+        let mut index = TrashIndex::default();
+        index.entries.insert(
+            path.clone(),
+            TrashIndexEntry {
+                timestamp: now - Duration::days(8),
+                original: PathBuf::from("/original"),
+                size_bytes: 1024,
+            },
+        );
+        save_trash_index(&trash, &index).unwrap();
+
+        let freed = purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap();
+        assert!(freed > 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn zero_retention_days_never_wipes_the_recycle_area() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        let path = trash.join("recent-target");
+        fs::write(&path, "x".repeat(512)).unwrap();
+        let now = Utc::now();
+        let history = history_with_trashed_at(&path, now - Duration::hours(12));
+
+        assert_eq!(purge_old_trash_in(&trash, 0, now, &history).unwrap(), 0);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn symbolic_links_are_never_deleted() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let temp = tempfile::tempdir().unwrap();
+            let real = temp.path().join("real");
+            fs::create_dir_all(&real).unwrap();
+            let link = temp.path().join("node_modules");
+            symlink(&real, &link).unwrap();
+
+            let mut settings = AppSettings::default();
+            settings.soft_delete = false;
+            let report = CleanupExecutor::new(settings).execute(&[scan_item(link)], |_| {});
+
+            assert_eq!(report.success_count, 0);
+            assert!(real.exists());
+            assert_eq!(report.protected.len(), 1);
+        }
+    }
+
+    #[test]
+    fn paths_outside_allowed_roots_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("target");
+        fs::create_dir_all(&src).unwrap();
+        let other = tempfile::tempdir().unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.soft_delete = false;
+        let report = CleanupExecutor::new(settings)
+            .with_allowed_roots(vec![other.path().to_path_buf()])
+            .execute(&[scan_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert!(src.exists());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn restore_rejects_system_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash_item = temp.path().join("trashed");
+        fs::write(&trash_item, "payload").unwrap();
+        let entry = TrashedEntry {
+            original: PathBuf::from("/etc/clv-should-not-be-written"),
+            trash_path: trash_item,
+            size_bytes: 8,
+            name: "item".into(),
+            kind: TrashedEntryKind::File,
+        };
+        assert!(restore_trashed(&entry).is_err());
+        assert!(!Path::new("/etc/clv-should-not-be-written").exists());
     }
 
     #[test]

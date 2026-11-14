@@ -2,10 +2,10 @@ use crate::app::state::{AppPage, AppStore};
 use crate::i18n::I18n;
 use crate::prelude::*;
 use crate::theme::{colors, corner};
-use clv_core::{format_bytes, CleanupHistory};
-use clv_platform::{list_disk_volumes, DiskVolume};
-use gpui_kit::component::dialog::DialogButtonProps;
+use clv_core::{CleanupHistory, format_bytes};
+use clv_platform::{DiskVolume, list_disk_volumes};
 use gpui_kit::Hsla;
+use gpui_kit::component::dialog::DialogButtonProps;
 
 enum VolumesDialogState {
     Loading,
@@ -20,9 +20,7 @@ struct DiskVolumesDialog {
 impl DiskVolumesDialog {
     fn new(i18n: I18n, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |weak, cx| {
-            let volumes = cx
-                .background_spawn(async { list_disk_volumes() })
-                .await;
+            let volumes = cx.background_spawn(async { list_disk_volumes() }).await;
             weak.update(cx, |this, cx| {
                 this.state = VolumesDialogState::Ready(volumes);
                 cx.notify();
@@ -117,14 +115,7 @@ impl Render for DashboardView {
         let agent_bytes = store
             .last_report
             .as_ref()
-            .map(|r| {
-                format_bytes(
-                    r.agent_projects
-                        .iter()
-                        .map(|p| p.total_bytes)
-                        .sum::<u64>(),
-                )
-            })
+            .map(|r| format_bytes(r.agent_projects.iter().map(|p| p.total_bytes).sum::<u64>()))
             .unwrap_or_else(|| "—".into());
         let large_file_count = store
             .last_report
@@ -203,6 +194,35 @@ impl Render for DashboardView {
                         &i18n,
                         cx,
                     ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                ui::std_button(
+                                    Button::new("dashboard-undo-cleanup")
+                                        .label(i18n.undo_last_cleanup()),
+                                )
+                                .on_click({
+                                    let store = store_entity.clone();
+                                    move |_, _, cx| {
+                                        store.update(cx, |s, cx| s.undo_last_cleanup(cx));
+                                    }
+                                }),
+                            )
+                            .child(
+                                ui::std_button(
+                                    Button::new("dashboard-export-report")
+                                        .label(i18n.export_scan_report()),
+                                )
+                                .on_click({
+                                    let store = store_entity.clone();
+                                    move |_, _, cx| {
+                                        store.update(cx, |s, cx| s.export_scan_report(cx));
+                                    }
+                                }),
+                            ),
+                    )
                     .when_some(store.scan_reminder_days, |this, days| {
                         this.child(scan_reminder_banner(days, store_entity.clone(), &i18n, cx))
                     })
@@ -317,7 +337,8 @@ impl Render for DashboardView {
                             let dashboard = dashboard.clone();
                             move |_, _, cx| {
                                 dashboard.update(cx, |this, cx| {
-                                    this.recently_deleted_expanded = !this.recently_deleted_expanded;
+                                    this.recently_deleted_expanded =
+                                        !this.recently_deleted_expanded;
                                     cx.notify();
                                 });
                             }
@@ -358,11 +379,7 @@ fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_color(colors::text_primary())
-                                .child(label),
-                        )
+                        .child(div().text_color(colors::text_primary()).child(label))
                         .child(
                             div()
                                 .text_sm()
@@ -568,63 +585,64 @@ fn history_card(
             });
         });
 
-        card = card.child(
-            div()
-                .p_3()
-                .rounded(corner())
-                .border_1()
-                .border_color(colors::warn_orange().opacity(0.25))
-                .bg(colors::warn_orange().opacity(0.08))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::text_primary())
-                                        .child(i18n.pending_release_title()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors::text_secondary())
-                                        .child(i18n.pending_release_desc(&size, pending.count)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors::text_secondary())
-                                        .child(i18n.recycle_area_explainer()),
-                                )
-                                .when_some(pending.location.clone(), |this, path| {
-                                    this.child(
+        card =
+            card.child(
+                div()
+                    .p_3()
+                    .rounded(corner())
+                    .border_1()
+                    .border_color(colors::warn_orange().opacity(0.25))
+                    .bg(colors::warn_orange().opacity(0.08))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors::text_primary())
+                                            .child(i18n.pending_release_title()),
+                                    )
+                                    .child(
                                         div()
                                             .text_xs()
-                                            .text_color(colors::text_muted())
-                                            .truncate()
-                                            .child(i18n.pending_release_path(
-                                                &path.display().to_string(),
-                                            )),
+                                            .text_color(colors::text_secondary())
+                                            .child(i18n.pending_release_desc(&size, pending.count)),
                                     )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_2()
-                                .child(open_button)
-                                .child(purge_button),
-                        ),
-                ),
-        );
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors::text_secondary())
+                                            .child(i18n.recycle_area_explainer()),
+                                    )
+                                    .when_some(pending.location.clone(), |this, path| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors::text_muted())
+                                                .truncate()
+                                                .child(i18n.pending_release_path(
+                                                    &path.display().to_string(),
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .child(open_button)
+                                    .child(purge_button),
+                            ),
+                    ),
+            );
     }
 
     let restorable = history.restorable_entries();
@@ -674,16 +692,14 @@ fn history_card(
                                 .truncate()
                                 .child(name.clone()),
                         )
-                        .child(
-                            ui::ghost_pill(id, i18n.restore(), false, cx).on_click({
-                                let store = store_btn;
-                                move |_, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.restore_trashed_entry(entry.clone(), cx);
-                                    });
-                                }
-                            }),
-                        ),
+                        .child(ui::ghost_pill(id, i18n.restore(), false, cx).on_click({
+                            let store = store_btn;
+                            move |_, _, cx| {
+                                store.update(cx, |s, cx| {
+                                    s.restore_trashed_entry(entry.clone(), cx);
+                                });
+                            }
+                        })),
                 );
             }
         }
@@ -692,20 +708,16 @@ fn history_card(
     card
 }
 
-fn scan_reminder_banner(
-    days: i64,
-    store: Entity<AppStore>,
-    i18n: &I18n,
-    cx: &App,
-) -> Div {
+fn scan_reminder_banner(days: i64, store: Entity<AppStore>, i18n: &I18n, cx: &App) -> Div {
     let scan_store = store.clone();
-    let scan_button = ui::action_button("reminder-scan", i18n.scan_now(), None, true, cx)
-        .on_click(move |_, _, cx| {
+    let scan_button = ui::action_button("reminder-scan", i18n.scan_now(), None, true, cx).on_click(
+        move |_, _, cx| {
             scan_store.update(cx, |s, cx| s.start_scan(cx));
-        });
+        },
+    );
     let dismiss_store = store.clone();
-    let dismiss_button = ui::ghost_pill("reminder-dismiss", i18n.dismiss(), false, cx)
-        .on_click(move |_, _, cx| {
+    let dismiss_button =
+        ui::ghost_pill("reminder-dismiss", i18n.dismiss(), false, cx).on_click(move |_, _, cx| {
             dismiss_store.update(cx, |s, cx| s.dismiss_scan_reminder(cx));
         });
 

@@ -2,10 +2,11 @@ use crate::app::state::{AppPage, AppStore};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
 use crate::theme::colors;
+use crate::ui::SearchInput;
 use clv_core::{AgentProject, RiskLevel, agent_reason_matches_query, format_agent_reason};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::{ScrollStrategy, Subscription, UniformListScrollHandle};
+use gpui_kit::{ScrollStrategy, UniformListScrollHandle};
 use std::sync::Arc;
 
 /// Virtualized row slot — card body + gap between rows.
@@ -15,8 +16,7 @@ const AGENT_CARD_H: f32 = 92.;
 pub struct AgentView {
     store: Entity<AppStore>,
     search_query: String,
-    search_input: Option<Entity<InputState>>,
-    _search_subscription: Option<Subscription>,
+    search_input: Option<SearchInput>,
     scroll_handle: UniformListScrollHandle,
 }
 
@@ -26,7 +26,6 @@ impl AgentView {
             store,
             search_query: String::new(),
             search_input: None,
-            _search_subscription: None,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }
@@ -70,11 +69,13 @@ impl AgentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let placeholder = self.store.read(cx).i18n().agent_search_placeholder();
+        let i18n = self.store.read(cx).i18n();
+        let placeholder = i18n.agent_search_placeholder();
+        let lang = i18n.lang;
         ui::ensure_search_input(
             &mut self.search_input,
-            &mut self._search_subscription,
             placeholder,
+            lang,
             window,
             cx,
             |view, value, _cx| {
@@ -213,6 +214,11 @@ impl AgentView {
                                                             let project_path = project_path.clone();
                                                             move |cx: &mut App| {
                                                                 store.update(cx, |s, cx| {
+                                                                    // Land on an unfiltered view so
+                                                                    // every newly selected item is
+                                                                    // visible, then select only
+                                                                    // this project.
+                                                                    s.reset_cleanup_filters(cx);
                                                                     s.select_project_items(
                                                                         &project_path,
                                                                     );

@@ -7,13 +7,13 @@ use crate::services::{
 };
 use chrono::Utc;
 use clv_core::{
-    AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, CleanupHistoryRecord,
-    FailedCleanupItem, Language, RiskLevel, ScanItem, ScanReport, TrashedEntry, TrashedEntryKind,
-    cross_volume_bytes, default_selected_item_ids, detect_agent_projects, format_bytes,
-    item_cleanup_bucket, load_last_app_scan, load_last_scan, purge_all_trash, purge_old_trash,
-    resolve_language, restore_trashed, rule_description_matches_query, save_last_app_scan,
-    save_last_scan, save_settings, scan_phase_preparing, scan_reminder_days, trash_dir,
-    trash_usage,
+    AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, Language, RiskLevel,
+    ScanItem, ScanReport, TrashedEntry, TrashedEntryKind, UiSession, cross_volume_bytes,
+    default_selected_item_ids, detect_agent_projects, diagnostics_dir, format_bytes,
+    item_cleanup_bucket, load_last_app_scan, load_last_scan, load_ui_session, purge_all_trash,
+    purge_old_trash, resolve_language, restore_trashed, rule_description_matches_query,
+    save_last_app_scan, save_last_scan, save_settings, save_ui_session, scan_phase_preparing,
+    scan_reminder_days, trash_dir, trash_usage,
 };
 use clv_platform::{MountTable, pick_folders, primary_disk_usage};
 use std::collections::HashSet;
@@ -40,6 +40,34 @@ impl AppPage {
         i18n.page_title(self)
     }
 
+    pub fn index(self) -> usize {
+        match self {
+            Self::Dashboard => 0,
+            Self::Cleanup => 1,
+            Self::Agent => 2,
+            Self::Startup => 3,
+            Self::Process => 4,
+            Self::LargeFiles => 5,
+            Self::Apps => 6,
+            Self::Settings => 7,
+            Self::Onboarding => 8,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Cleanup,
+            2 => Self::Agent,
+            3 => Self::Startup,
+            4 => Self::Process,
+            5 => Self::LargeFiles,
+            6 => Self::Apps,
+            7 => Self::Settings,
+            // Never restore straight into onboarding; the shell decides that.
+            _ => Self::Dashboard,
+        }
+    }
+
     /// Stable id for page-transition animations (changes when navigating).
     pub fn transition_key(self) -> &'static str {
         match self {
@@ -56,18 +84,70 @@ impl AppPage {
     }
 }
 
+/// Which *source* of cleanup items the Clean page shows.
+///
+/// This is deliberately one dimension only. Risk (safe / caution / protected)
+/// is a separate, composable `safe_only` toggle on `AppStore`; the old
+/// `CleanupFilter` enum mixed both dimensions into one radio group, so picking
+/// a category silently disabled "safe only" and vice versa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CleanupFilter {
+pub enum CleanupScope {
     All,
-    SafeOnly,
     ProjectBuildCache,
     SharedToolCache,
     DevEnvironment,
     AiGenerated,
+    SystemCache,
     /// Conservative orphan residue from `clv_core::orphans`.
     OrphanResidue,
-    /// App caches, browser caches and expensive-to-rebuild caches.
-    SystemCache,
+}
+
+impl CleanupScope {
+    /// Sidebar order; also the index into `cleanup_scope_counts()`.
+    pub const ORDER: [Self; 7] = [
+        Self::All,
+        Self::ProjectBuildCache,
+        Self::SharedToolCache,
+        Self::DevEnvironment,
+        Self::AiGenerated,
+        Self::SystemCache,
+        Self::OrphanResidue,
+    ];
+
+    pub fn bucket(self) -> Option<CleanupBucket> {
+        match self {
+            Self::All => None,
+            Self::ProjectBuildCache => Some(CleanupBucket::ProjectBuildCache),
+            Self::SharedToolCache => Some(CleanupBucket::SharedToolCache),
+            Self::DevEnvironment => Some(CleanupBucket::DevEnvironment),
+            Self::AiGenerated => Some(CleanupBucket::AiGenerated),
+            Self::SystemCache => Some(CleanupBucket::SystemCache),
+            Self::OrphanResidue => Some(CleanupBucket::OrphanResidue),
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ORDER.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ORDER.get(index).copied().unwrap_or(Self::All)
+    }
+}
+
+/// Everything the Clean page needs about the *current view*, computed in one
+/// pass. A single source of truth keeps counts, the list, selection summaries
+/// and the cleanup CTA from disagreeing with each other — and avoids rescanning
+/// (and re-sorting) the whole report several times per frame.
+#[derive(Debug, Clone, Default)]
+pub struct CleanupViewStats {
+    pub indices: Vec<usize>,
+    /// Per-scope counts, indexed by `CleanupScope::ORDER`.
+    pub scope_counts: [usize; 7],
+    pub selected_count: usize,
+    pub selected_bytes: u64,
+    pub hidden_selected_count: usize,
+    pub protected_hidden_count: usize,
 }
 
 pub struct AppStore {
@@ -86,7 +166,10 @@ pub struct AppStore {
     pub cleanup_freed_bytes: u64,
     pub cleanup_current_path: Option<String>,
     pub status_message: Option<String>,
-    pub cleanup_filter: CleanupFilter,
+    /// Source dimension of the Clean-page filter (single-select).
+    pub cleanup_scope: CleanupScope,
+    /// Risk dimension, composes with any scope instead of replacing it.
+    pub safe_only: bool,
     pub search_query: String,
     pub disk_total: u64,
     pub disk_used: u64,
@@ -119,6 +202,9 @@ pub struct AppStore {
     app_scan_cancel: Option<Arc<AtomicBool>>,
     scan_restart_pending: bool,
     progress_hud: Option<Entity<super::hud::ProgressHud>>,
+    /// Last persisted UI snapshot; the periodic saver compares against this
+    /// so an idle window does not rewrite `ui_session.json` every few seconds.
+    ui_session_snapshot: Option<UiSession>,
 }
 
 impl AppStore {
@@ -131,11 +217,25 @@ impl AppStore {
     }
 
     pub fn new(settings: AppSettings, cx: &mut Context<Self>) -> Self {
+        let onboarding_done = settings.onboarding_done;
+        let ui = load_ui_session();
         let last_report = load_last_scan();
-        let selected_item_ids = last_report
-            .as_ref()
-            .map(|r| default_selected_item_ids(&r.items))
-            .unwrap_or_default();
+        // Restore the user's manual selection when a session exists. An empty
+        // saved selection is meaningful (the user unchecked everything), so
+        // `None` — not an empty vector — means "fall back to safe defaults".
+        let selected_item_ids = match ui.selected_item_ids.clone() {
+            Some(ids) => {
+                let live: HashSet<String> = last_report
+                    .as_ref()
+                    .map(|report| report.items.iter().map(|item| item.id.clone()).collect())
+                    .unwrap_or_default();
+                ids.into_iter().filter(|id| live.contains(id)).collect()
+            }
+            None => last_report
+                .as_ref()
+                .map(|r| default_selected_item_ids(&r.items))
+                .unwrap_or_default(),
+        };
         let cleanup_history = CleanupHistory::load();
         let scan_reminder = if settings.auto_scan_weekly {
             scan_reminder_days(
@@ -156,7 +256,11 @@ impl AppStore {
 
         let mut store = Self {
             settings,
-            page: AppPage::Dashboard,
+            page: if onboarding_done {
+                AppPage::from_index(ui.page_index)
+            } else {
+                AppPage::Dashboard
+            },
             last_report,
             selected_item_ids,
             scanning: false,
@@ -170,8 +274,9 @@ impl AppStore {
             cleanup_freed_bytes: 0,
             cleanup_current_path: None,
             status_message: None,
-            cleanup_filter: CleanupFilter::All,
-            search_query: String::new(),
+            cleanup_scope: CleanupScope::from_index(ui.scope_index),
+            safe_only: ui.safe_only,
+            search_query: ui.search_query.clone(),
             disk_total: 0,
             disk_used: 0,
             startup_count: 0,
@@ -194,6 +299,7 @@ impl AppStore {
             app_scan_cancel: None,
             scan_restart_pending: false,
             progress_hud: None,
+            ui_session_snapshot: Some(ui),
         };
         store.purge_expired_trash(trash_days, cx);
         // Persist the reconciliation so the cached report stops claiming that
@@ -202,7 +308,192 @@ impl AppStore {
             let _ = save_last_app_scan(report);
         }
         store.refresh_disk_usage_async(cx);
+        store.start_ui_session_snapshot(cx);
+        store.start_weekly_scan_scheduler(cx);
         store
+    }
+
+    fn ui_session_snapshot(&self) -> UiSession {
+        let mut ids: Vec<String> = self.selected_item_ids.iter().cloned().collect();
+        ids.sort();
+        UiSession {
+            selected_item_ids: Some(ids),
+            scope_index: self.cleanup_scope.index(),
+            safe_only: self.safe_only,
+            search_query: self.search_query.clone(),
+            page_index: self.page.index(),
+        }
+    }
+
+    /// Views mutate filter / search / selection fields directly, so a
+    /// periodic snapshot is more reliable than hooking every setter. Nothing
+    /// is written while the state is unchanged.
+    fn start_ui_session_snapshot(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let changed = weak
+                    .update(cx, |store, _| {
+                        let snapshot = store.ui_session_snapshot();
+                        if store.ui_session_snapshot.as_ref() == Some(&snapshot) {
+                            None
+                        } else {
+                            store.ui_session_snapshot = Some(snapshot.clone());
+                            Some(snapshot)
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(snapshot) = changed {
+                    save_ui_session(&snapshot);
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// `auto_scan_weekly` used to be only a reminder banner. Run the actual
+    /// weekly scan while the app is open, once the previous scan is seven days
+    /// old and no other task is running.
+    fn start_weekly_scan_scheduler(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let due = weak
+                    .update(cx, |store, _| {
+                        if !store.settings.auto_scan_weekly {
+                            return false;
+                        }
+                        let last = store
+                            .last_report
+                            .as_ref()
+                            .and_then(|report| report.scanned_at);
+                        scan_reminder_days(last, Utc::now()).is_some()
+                            && !store.scanning
+                            && !store.cleaning
+                            && !store.app_scanning
+                    })
+                    .unwrap_or(false);
+                if due {
+                    let _ = weak.update(cx, |store, cx| {
+                        store.start_scan(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Single write path for settings so every view change is persisted and a
+    /// save failure is surfaced instead of silently ignored.
+    pub fn update_settings<F>(&mut self, update: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&mut AppSettings),
+    {
+        update(&mut self.settings);
+        if let Err(e) = save_settings(&self.settings) {
+            tracing::warn!("settings could not be saved: {e}");
+            self.status_message = Some(self.i18n().settings_save_failed(&e.to_string()));
+        }
+        cx.notify();
+    }
+
+    /// Clean every checked residue / stray link in the apps view, not only
+    /// the residues of the currently selected application.
+    pub fn cleanup_all_selected_app_items(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = self.all_app_selected_items();
+        self.start_cleanup(items, cx)
+    }
+
+    /// Restore the most recent recycle-area entries in one step. Deliberately
+    /// exposed as an explicit button rather than a global Cmd+Z binding, which
+    /// would steal the native undo shortcut from text inputs.
+    pub fn undo_last_cleanup(&mut self, cx: &mut Context<Self>) {
+        // Restore the whole most recent cleanup, not an arbitrary slice of it.
+        let entries: Vec<TrashedEntry> =
+            self.cleanup_history
+                .records
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.trashed.iter().any(|entry| {
+                        entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
+                    })
+                })
+                .map(|record| {
+                    record
+                        .trashed
+                        .iter()
+                        .filter(|entry| {
+                            entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+        if entries.is_empty() {
+            self.status_message = Some(self.i18n().undo_nothing().into());
+            cx.notify();
+            return;
+        }
+
+        let mut restored = 0usize;
+        let mut failed = 0usize;
+        for entry in &entries {
+            match restore_trashed(entry) {
+                Ok(()) => {
+                    restored += 1;
+                    self.cleanup_history.remove_trashed(&entry.trash_path);
+                }
+                Err(e) => {
+                    failed += 1;
+                    tracing::warn!("undo restore {}: {e}", entry.trash_path.display());
+                }
+            }
+        }
+        let _ = self.cleanup_history.save();
+        self.refresh_pending_trash(cx);
+        self.refresh_disk_usage_async(cx);
+        self.status_message = Some(self.i18n().undo_summary(restored, failed));
+        cx.notify();
+    }
+
+    /// Export the current scan report next to the release logs so a support
+    /// request can include it without asking the user to copy a screenshot.
+    pub fn export_scan_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.last_report else {
+            self.status_message = Some(self.i18n().export_no_report().into());
+            cx.notify();
+            return;
+        };
+        let Some(dir) = diagnostics_dir() else {
+            self.status_message = Some(self.i18n().export_failed("no diagnostics directory"));
+            cx.notify();
+            return;
+        };
+        let result = (|| -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!(
+                "scan-report-{}.json",
+                Utc::now().format("%Y%m%d-%H%M%S")
+            ));
+            let json = serde_json::to_string_pretty(report)?;
+            std::fs::write(&path, json)?;
+            Ok(path)
+        })();
+        match result {
+            Ok(path) => {
+                self.status_message = Some(self.i18n().export_ok(&path.display().to_string()));
+                let _ = open::that(&dir);
+            }
+            Err(e) => {
+                tracing::warn!("scan report export failed: {e}");
+                self.status_message = Some(self.i18n().export_failed(&e.to_string()));
+            }
+        }
+        cx.notify();
     }
 
     /// Age-based purge of the recycle area, run once at startup. Keeps the
@@ -404,87 +695,170 @@ impl AppStore {
         }
     }
 
-    /// All / Safe / Project / Shared / DevEnv / Ai / Orphan / SystemCache
-    /// counts (ignores search).
-    pub fn cleanup_filter_counts(&self) -> [usize; 8] {
+    // ── Clean-page filtering ────────────────────────────────────────────────
+    //
+    // One predicate drives counts, the list, batch selection and the cleanup
+    // CTA. Keeping these in sync is the whole point: the old code counted
+    // items with one rule (ignoring search) and displayed them with another,
+    // so sidebar numbers drifted away from the list as soon as a user typed.
+
+    /// Conditions shared by every scope: expert-mode visibility, the safe-only
+    /// toggle and the search query. Scope is applied separately so switching
+    /// scopes never changes the numbers next to them.
+    fn item_visible(&self, item: &ScanItem, query: &str) -> bool {
+        if !self.settings.expert_mode && item.risk == RiskLevel::Protected {
+            return false;
+        }
+        if self.safe_only && item.risk != RiskLevel::Safe {
+            return false;
+        }
+        query.is_empty() || item_matches_query(item, query)
+    }
+
+    /// Single pass over the report for everything the page displays. Counts
+    /// deliberately ignore the active scope, so switching scopes never makes
+    /// the numbers next to them jump around.
+    pub fn cleanup_view_stats(&self) -> CleanupViewStats {
         let Some(report) = &self.last_report else {
-            return [0; 8];
+            return CleanupViewStats::default();
         };
-        let expert = self.settings.expert_mode;
-        let mut counts = [0usize; 8];
-        for item in &report.items {
-            if !expert && item.risk == RiskLevel::Protected {
+        let query = self.search_query.trim().to_lowercase();
+        let scope_bucket = self.cleanup_scope.bucket();
+
+        let mut scope_counts = [0usize; 7];
+        let mut protected_hidden_count = 0usize;
+        let mut indices = Vec::new();
+
+        for (index, item) in report.items.iter().enumerate() {
+            if item.risk == RiskLevel::Protected && !self.settings.expert_mode {
+                protected_hidden_count += 1;
+            }
+            // Sidebar counts describe the whole report, not the current
+            // search / safe-only state. Otherwise the numbers jump as soon as
+            // the user types and disagree with the Dashboard's item count.
+            let bucket = item_cleanup_bucket(item);
+            scope_counts[0] += 1;
+            if let Some(slot) = scope_count_index(bucket) {
+                scope_counts[slot] += 1;
+            }
+            if !self.item_visible(item, &query) {
                 continue;
             }
-            counts[0] += 1;
-            if item.risk == RiskLevel::Safe {
-                counts[1] += 1;
-            }
-            match item_cleanup_bucket(item) {
-                CleanupBucket::ProjectBuildCache => counts[2] += 1,
-                CleanupBucket::SharedToolCache => counts[3] += 1,
-                CleanupBucket::DevEnvironment => counts[4] += 1,
-                CleanupBucket::AiGenerated => counts[5] += 1,
-                CleanupBucket::OrphanResidue => counts[6] += 1,
-                CleanupBucket::SystemCache => counts[7] += 1,
-                // App-residue items live in the apps view's own report and
-                // never appear in `last_report.items`.
-                CleanupBucket::AppResidue => {}
+            if scope_bucket.is_none_or(|wanted| bucket == wanted) {
+                indices.push(index);
             }
         }
-        counts
+
+        // Largest first: reclaiming space is the reason people open this page.
+        // Path is a stable tiebreaker so rerenders never shuffle equal sizes.
+        indices.sort_by(|&a, &b| {
+            let left = &report.items[a];
+            let right = &report.items[b];
+            right
+                .size_bytes
+                .cmp(&left.size_bytes)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+
+        // Only count selected items the executor would actually accept. A
+        // hidden Protected item in simple mode has no "clean all" entry, so
+        // including it here would produce a hint pointing at nothing.
+        let total_selected = report
+            .items
+            .iter()
+            .filter(|item| {
+                self.is_item_selected(&item.id)
+                    && (self.settings.expert_mode || item.risk != RiskLevel::Protected)
+            })
+            .count();
+        let mut selected_count = 0usize;
+        let mut selected_bytes = 0u64;
+        for &index in &indices {
+            let item = &report.items[index];
+            if self.is_item_selected(&item.id) {
+                selected_count += 1;
+                selected_bytes += item.size_bytes;
+            }
+        }
+
+        CleanupViewStats {
+            indices,
+            scope_counts,
+            selected_count,
+            selected_bytes,
+            hidden_selected_count: total_selected.saturating_sub(selected_count),
+            protected_hidden_count,
+        }
+    }
+
+    pub fn cleanup_scope_counts(&self) -> [usize; 7] {
+        self.cleanup_view_stats().scope_counts
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
+        self.cleanup_view_stats().indices
+    }
+
+    /// Items checked **inside the current view**. This — not the global
+    /// selection — is what the top summary, the footer, the confirmation
+    /// dialog and the primary CTA all report and act on. Deleting items the
+    /// user cannot currently see is the fastest way to lose their trust.
+    pub fn visible_selected_items(&self) -> Vec<ScanItem> {
         let Some(report) = &self.last_report else {
             return Vec::new();
         };
-        let expert = self.settings.expert_mode;
-        let q = self.search_query.to_lowercase();
-
-        report
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                if !expert && item.risk == RiskLevel::Protected {
-                    return false;
-                }
-                let bucket_ok = match self.cleanup_filter {
-                    CleanupFilter::All => true,
-                    CleanupFilter::SafeOnly => item.risk == RiskLevel::Safe,
-                    CleanupFilter::ProjectBuildCache => {
-                        item_cleanup_bucket(item) == CleanupBucket::ProjectBuildCache
-                    }
-                    CleanupFilter::SharedToolCache => {
-                        item_cleanup_bucket(item) == CleanupBucket::SharedToolCache
-                    }
-                    CleanupFilter::DevEnvironment => {
-                        item_cleanup_bucket(item) == CleanupBucket::DevEnvironment
-                    }
-                    CleanupFilter::AiGenerated => {
-                        item_cleanup_bucket(item) == CleanupBucket::AiGenerated
-                    }
-                    CleanupFilter::OrphanResidue => {
-                        item_cleanup_bucket(item) == CleanupBucket::OrphanResidue
-                    }
-                    CleanupFilter::SystemCache => {
-                        item_cleanup_bucket(item) == CleanupBucket::SystemCache
-                    }
-                };
-                if !bucket_ok {
-                    return false;
-                }
-                if q.is_empty() {
-                    true
-                } else {
-                    item.name.to_lowercase().contains(&q)
-                        || item.path.to_string_lossy().to_lowercase().contains(&q)
-                        || rule_description_matches_query(item.description, &q)
-                }
-            })
-            .map(|(i, _)| i)
+        self.filtered_indices()
+            .into_iter()
+            .filter_map(|i| report.items.get(i).cloned())
+            .filter(|item| self.is_item_selected(&item.id))
             .collect()
+    }
+
+    pub fn visible_selected_count(&self) -> usize {
+        self.visible_selected_items().len()
+    }
+
+    pub fn visible_selected_bytes(&self) -> u64 {
+        self.visible_selected_items()
+            .iter()
+            .map(|item| item.size_bytes)
+            .sum()
+    }
+
+    /// Checked items outside the current view, offered as an explicit
+    /// "clean everything" secondary action.
+    pub fn hidden_selected_count(&self) -> usize {
+        self.selected_count()
+            .saturating_sub(self.visible_selected_count())
+    }
+
+    pub fn protected_hidden_count(&self) -> usize {
+        if self.settings.expert_mode {
+            return 0;
+        }
+        self.last_report
+            .as_ref()
+            .map(|report| {
+                report
+                    .items
+                    .iter()
+                    .filter(|item| item.risk == RiskLevel::Protected)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn has_active_cleanup_filters(&self) -> bool {
+        self.cleanup_scope != CleanupScope::All
+            || self.safe_only
+            || !self.search_query.trim().is_empty()
+    }
+
+    pub fn reset_cleanup_filters(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_scope = CleanupScope::All;
+        self.safe_only = false;
+        self.search_query.clear();
+        cx.notify();
     }
 
     /// All checked items in the scan report, regardless of the active sidebar filter.
@@ -558,7 +932,13 @@ impl AppStore {
         }
     }
 
+    /// Select exactly one Agent project's items for the Clean page.
+    ///
+    /// Previously this *added* to the existing global selection, so a user
+    /// could land on a filtered Clean page with dozens of invisible items
+    /// still checked. Callers also reset the filters before invoking this.
     pub fn select_project_items(&mut self, project_path: &Path) {
+        self.selected_item_ids.clear();
         if let Some(report) = &self.last_report {
             for item in &report.items {
                 if item.project_root.as_deref() == Some(project_path) {
@@ -613,6 +993,11 @@ impl AppStore {
 
     pub fn start_app_scan(&mut self, cx: &mut Context<Self>) {
         if self.app_scanning {
+            return;
+        }
+        if self.scanning || self.cleaning {
+            self.status_message = Some(self.i18n().busy_please_wait().into());
+            cx.notify();
             return;
         }
         self.app_scanning = true;
@@ -806,6 +1191,14 @@ impl AppStore {
     }
 
     pub fn start_scan(&mut self, cx: &mut Context<Self>) {
+        // One global busy gate. A scan started while cleanup is running used to
+        // overwrite `last_report` and rebuild the selection, erasing the
+        // reconciliation the cleanup had just performed.
+        if self.cleaning || self.app_scanning {
+            self.status_message = Some(self.i18n().busy_please_wait().into());
+            cx.notify();
+            return;
+        }
         if self.scanning {
             self.scan_restart_pending = true;
             self.cancel_scan(cx);
@@ -897,9 +1290,42 @@ impl AppStore {
         .detach();
     }
 
+    /// Primary CTA: clean what is checked *in the current view*. Selections in
+    /// other scopes stay intact and are surfaced as a separate action, so the
+    /// button never deletes rows the user cannot see.
     pub fn run_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
-        let selected = self.selected_items();
+        let selected = self.visible_selected_items();
         self.start_cleanup(selected, cx)
+    }
+
+    /// Explicit opt-in for the previous behaviour: clean every checked item,
+    /// including ones hidden by the active filter. Protected items are skipped
+    /// outside expert mode — `clv_core::Cleanup` refuses them anyway, so the
+    /// confirmation dialog must not promise a count it cannot deliver.
+    pub fn run_cleanup_all(&mut self, cx: &mut Context<Self>) -> bool {
+        let expert = self.settings.expert_mode;
+        let selected: Vec<ScanItem> = self
+            .selected_items()
+            .into_iter()
+            .filter(|item| expert || item.risk != RiskLevel::Protected)
+            .collect();
+        self.start_cleanup(selected, cx)
+    }
+
+    /// Matching count / byte total for the "clean all selected" confirmation.
+    pub fn cleanable_selected_summary(&self) -> (usize, u64) {
+        let expert = self.settings.expert_mode;
+        let Some(report) = &self.last_report else {
+            return (0, 0);
+        };
+        report
+            .items
+            .iter()
+            .filter(|item| self.is_item_selected(&item.id))
+            .filter(|item| expert || item.risk != RiskLevel::Protected)
+            .fold((0usize, 0u64), |(count, bytes), item| {
+                (count + 1, bytes + item.size_bytes)
+            })
     }
 
     fn start_cleanup(&mut self, selected: Vec<ScanItem>, cx: &mut Context<Self>) -> bool {
@@ -909,6 +1335,11 @@ impl AppStore {
             return false;
         }
         if self.cleaning {
+            return false;
+        }
+        if self.scanning || self.app_scanning {
+            self.status_message = Some(self.i18n().busy_please_wait().into());
+            cx.notify();
             return false;
         }
 
@@ -971,35 +1402,30 @@ impl AppStore {
                             store.cleanup_total = 0;
                             store.cleanup_freed_bytes = 0;
                             store.cleanup_current_path = None;
-                            store.status_message = Some(
-                                store
-                                    .i18n()
-                                    .cleanup_summary(&result, store.settings.soft_delete),
-                            );
-                            store.pending_cleanup_notification =
-                                Some(store.i18n().cleanup_complete_notification(
-                                    &result,
-                                    store.settings.soft_delete,
+                            if result.dry_run {
+                                store.status_message = Some(store.i18n().cleanup_dry_run_summary(
+                                    result.preview.len(),
+                                    result.freed_bytes,
                                 ));
+                                store.pending_cleanup_notification = None;
+                            } else {
+                                store.status_message = Some(
+                                    store
+                                        .i18n()
+                                        .cleanup_summary(&result, store.settings.soft_delete),
+                                );
+                                store.pending_cleanup_notification =
+                                    Some(store.i18n().cleanup_complete_notification(
+                                        &result,
+                                        store.settings.soft_delete,
+                                    ));
+                            }
 
-                            let record = CleanupHistoryRecord {
-                                timestamp: Utc::now(),
-                                freed_bytes: result.freed_bytes,
-                                success_count: result.success_count,
-                                failed_count: result.failed.len(),
-                                trashed: result.trashed_entries.clone(),
-                                failed: result
-                                    .failed
-                                    .iter()
-                                    .map(|(path, reason)| FailedCleanupItem {
-                                        path: path.clone(),
-                                        reason: reason.clone(),
-                                    })
-                                    .collect(),
-                                protected_count: result.protected.len(),
-                            };
-                            store.cleanup_history.append(record);
-                            let _ = store.cleanup_history.save();
+                            // The worker thread persisted the history record
+                            // before emitting Done. Reload it instead of
+                            // appending again, so a closed window can never
+                            // cost the user their undo information.
+                            store.cleanup_history = CleanupHistory::load();
                             store.refresh_pending_trash(cx);
 
                             if let Some(current) = &mut store.last_report {
@@ -1110,6 +1536,9 @@ impl AppStore {
                         store.cleanup_history.remove_trashed(&entry.trash_path);
                         let _ = store.cleanup_history.save();
                         store.refresh_pending_trash(cx);
+                        // A restored tree takes space again; the dashboard
+                        // figure would otherwise stay stale until the next scan.
+                        store.refresh_disk_usage_async(cx);
                         store.status_message = Some(store.i18n().restore_ok(&entry.name));
                     }
                     Err(e) => {
@@ -1174,6 +1603,26 @@ impl AppStore {
         self.settings.onboarding_done = true;
         let _ = save_settings(&self.settings);
         self.set_page(AppPage::Dashboard, cx);
+    }
+}
+
+fn item_matches_query(item: &ScanItem, query: &str) -> bool {
+    item.name.to_lowercase().contains(query)
+        || item.path.to_string_lossy().to_lowercase().contains(query)
+        || rule_description_matches_query(item.description, query)
+}
+
+/// Index into `cleanup_scope_counts()` for a scan item's bucket.
+fn scope_count_index(bucket: CleanupBucket) -> Option<usize> {
+    match bucket {
+        CleanupBucket::ProjectBuildCache => Some(1),
+        CleanupBucket::SharedToolCache => Some(2),
+        CleanupBucket::DevEnvironment => Some(3),
+        CleanupBucket::AiGenerated => Some(4),
+        CleanupBucket::SystemCache => Some(5),
+        CleanupBucket::OrphanResidue => Some(6),
+        // App-residue entries live in the apps view's own report.
+        CleanupBucket::AppResidue => None,
     }
 }
 

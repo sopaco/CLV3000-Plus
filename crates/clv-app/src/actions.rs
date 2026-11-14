@@ -16,6 +16,9 @@ actions!(
         NavProcess,
         NavLargeFiles,
         NavApps,
-        NavSettings
+        NavSettings,
+        UndoCleanup,
+        ExportReport,
+        OpenDiagnostics
     ]
 );

@@ -6,16 +6,16 @@ source: .
 ---
 
 ## 项目概览
-CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描用户配置的开发目录与全局工具缓存，基于预定义规则识别多技术栈构建产物、依赖与 AI 编码工具残留，并通过回收区机制安全清理。目标用户为本地运行的 Rust、Node、Python 等开发者；约束为纯本地文件系统操作、无后端服务、无数据库、仅支持桌面单机运行。
+CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描用户配置的开发目录与全局工具缓存，基于预定义规则识别多技术栈构建产物、依赖与 AI 编码工具残留，并通过应用自管回收区（独立于系统废纸篓）安全清理。目标用户为本地运行的 Rust、Node、Python 等开发者；约束为纯本地文件系统操作、无后端服务、无数据库、仅支持桌面单机运行，**仅支持 macOS / Windows 双平台，不考虑 Linux**。
 
 ## 架构设计
 采用 Rust 工作区三层分工：`clv-core` 为纯领域层，`clv-platform` 为操作系统抽象层，`clv-app` 为表现与编排层。依赖方向为 `clv-app` 依赖 `clv-core` 与 `clv-platform`，核心业务不依赖 GPUI，保证扫描、清理、Agent 识别可独立测试。
 
 | 层 | 容器 | 职责 | 主要依赖 |
 |----|------|------|----------|
-| 表现层 | `crates/clv-app` | 窗口、托盘、视图、主题、国际化文案、与用户交互 | `clv-core`, `clv-platform`, `gpui-kit 0.6` |
+| 表现层 | `crates/clv-app` | 窗口、托盘、视图、主题、国际化文案、与用户交互 | `clv-core`, `clv-platform`, `gpui-kit 0.9` |
 | 领域层 | `crates/clv-core` | 扫描规则、分桶、清理、Agent 会话、消息与分类 | 无 UI 依赖 |
-| 平台层 | `crates/clv-platform` | 磁盘、进程、原生对话框 | 系统 API |
+| 平台层 | `crates/clv-platform` | 磁盘用量与卷、进程枚举与终止、启动项管理（macOS/Windows）、Windows 应用与注册表清理、原生对话框 | 系统 API |
 
 应用内运行时分工：`app/` 管理全局状态与窗口外壳，`views/` 渲染各功能页面，`services/` 编排扫描与清理耗时任务，`i18n/` 与 `theme.rs` 提供多语言与主题。`AGENTS.md` 约定的 GPUI 接入、对话框、按钮、主题令牌等 UI 约束均在 `clv-app` 落地。
 
@@ -32,7 +32,7 @@ CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描�
 | 清理规则 | 项目级与全局级规则表、规则标记 | `crates/clv-core/src/settings/project_rules.rs`, `crates/clv-core/src/settings/global_rules.rs`, `crates/clv-core/src/settings/rule.rs`, `crates/clv-core/src/settings/markers.rs` |
 | Agent 识别 | AI 工具项目与会话缓存识别、原因结构化 | `crates/clv-core/src/agent.rs`, `crates/clv-core/src/agent_sessions.rs`, `crates/clv-core/src/messages/agent_reason.rs` |
 | 描述与消息 | 规则描述枚举、三语文案生成 | `crates/clv-core/src/messages/rule_description.rs`, `crates/clv-core/src/messages/mod.rs`, `scripts/rule-description-translations.json`, `scripts/generate-rule-descriptions.py` |
-| 平台抽象 | 磁盘用量、进程、原生对话框 | `crates/clv-platform/src/disk.rs`, `crates/clv-platform/src/process.rs`, `crates/clv-platform/src/dialog.rs`, `crates/clv-platform/src/lib.rs` |
+| 平台抽象 | 磁盘用量与卷、进程、启动项管理、Windows 应用/注册表清理、原生对话框 | `crates/clv-platform/src/disk.rs`, `crates/clv-platform/src/process.rs`, `crates/clv-platform/src/startup.rs`, `crates/clv-platform/src/windows_apps.rs`, `crates/clv-platform/src/dialog.rs`, `crates/clv-platform/src/lib.rs` |
 | 大文件与语言 | 大文件分析、语言环境 | `crates/clv-core/src/large_files.rs`, `crates/clv-core/src/locale.rs` |
 
 ## 核心流程
@@ -65,13 +65,13 @@ CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描�
 
 ## 技术选型
 - **语言与工作区**：Rust Workspace，`Cargo.toml` 统一管理 `clv-app`、`clv-core`、`clv-platform` 三个 crate。
-- **桌面框架**：`gpui-kit 0.6` 提供 GPUI 本体、样式组件与行为层，自定义 action 经 `gpui_kit::actions`，图标经 `gpui_kit::assets::Assets`。
+- **桌面框架**：`gpui-kit 0.9` 提供 GPUI 本体、样式组件与行为层，自定义 action 经 `gpui_kit::actions`，图标经 `gpui_kit::assets::Assets`。
 - **规则与国际化**：`RuleDescription` 枚举加三语翻译表 `scripts/rule-description-translations.json`，经 `scripts/generate-rule-descriptions.py` 生成；中文为源语言，英文与日文为人工维护翻译。
-- **跨平台**：macOS 与 Windows 双目标，全局规则通过条件编译分平台；构建打包经 `scripts/bundle-macos.sh`。
-- **安全删除**：移入系统回收区而非永久删除；风险分级控制清理入口。
+- **跨平台**：仅支持 macOS 与 Windows 双目标，不考虑 Linux；全局规则通过条件编译分平台。macOS 打包经 `scripts/bundle-macos.sh`，Windows 打包经 `scripts/bundle-windows.ps1`。
+- **安全删除**：移入应用自管回收区（`data_local_dir()/trash`，独立于系统废纸篓）而非永久删除，可在应用内按清理历史恢复；风险分级控制清理入口。
 
 ## 系统边界
-- **本地文件系统**：读开发目录与全局缓存，写回收区；唯一外部副作用。无网络、无服务端、无数据库、无遥测。
+- **本地文件系统**：读开发目录与全局缓存，写应用自管回收区；唯一外部副作用。无网络、无服务端、无数据库、无遥测。
 - **操作系统集成**：主窗口、系统菜单、托盘菜单与重开行为、原生文件对话框、进程与磁盘信息查询。
 - **信任边界**：扫描根与已选清理路径均为用户配置；清理范围限定在规则命中目录，不跨根递归删除。无第三方云端 API 依赖，离线可用。
 - **维护边界**：规则描述枚举为自动生成，禁止手改；新增清理规则须先改规则源与翻译表，再运行生成脚本。
@@ -91,5 +91,6 @@ CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描�
 | 扫描与清理服务 | `crates/clv-app/src/services/scan.rs`, `crates/clv-app/src/services/cleanup.rs` | 后台任务编排 |
 | 主题与按钮令牌 | `crates/clv-app/src/theme.rs` | 令牌须跟随调色板回算 |
 | 平台磁盘与进程 | `crates/clv-platform/src/disk.rs`, `crates/clv-platform/src/process.rs` | 仅供用量与进程上下文 |
+| 平台启动项与 Windows 应用清理 | `crates/clv-platform/src/startup.rs`, `crates/clv-platform/src/windows_apps.rs` | 启动项批准位、注册表卸载项与残留 |
 | 原生对话框 | `crates/clv-platform/src/dialog.rs` | 确认框须用告警对话框形态 |
 | 入口与托盘 | `crates/clv-app/src/main.rs`, `crates/clv-app/src/tray.rs` | 主窗口句柄与生命周期 |

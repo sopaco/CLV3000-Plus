@@ -40,7 +40,8 @@ pub fn spawn_cleanup(
             .into_iter()
             .partition(|item| item.category == CleanupCategory::RegistryLeftover);
 
-        let executor = CleanupExecutor::new(settings);
+        let allowed_roots = clv_core::cleanup::cleanup_allowed_roots(&settings);
+        let executor = CleanupExecutor::new(settings).with_allowed_roots(allowed_roots);
         let mut result = executor.execute_cancellable(&file_items, &cancel, |progress| {
             let _ = tx.try_send(CleanupEvent::Progress(progress));
         });
@@ -64,6 +65,13 @@ pub fn spawn_cleanup(
             for (path, error) in registry.failed {
                 result.failed.push((PathBuf::from(path), error));
             }
+        }
+
+        // Write undo information here, on the worker thread, immediately after
+        // the filesystem operations. The UI callback may never run if the
+        // window closes or the process exits.
+        if let Err(e) = clv_core::cleanup::persist_cleanup_history(&result) {
+            tracing::warn!("cleanup history could not be persisted: {e}");
         }
 
         let cleaned_paths = result.successful_paths.clone();

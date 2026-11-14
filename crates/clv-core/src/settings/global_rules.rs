@@ -506,8 +506,116 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     CleanupCategory::GlobalCache,
                     RuleDescription::R140,
                 ),
+                // --- macOS VS Code caches (Windows already has R083-085) ---
+                CleanupRule::global(
+                    "Library/Application Support/Code/Cache",
+                    TechStack::Other,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R083,
+                ),
+                CleanupRule::global(
+                    "Library/Application Support/Code/CachedData",
+                    TechStack::Other,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R084,
+                ),
+                CleanupRule::global(
+                    "Library/Application Support/Code/CachedExtensionVSIXs",
+                    TechStack::Other,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R085,
+                ),
+                CleanupRule::global(
+                    ".cargo/registry/index",
+                    TechStack::Rust,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R062,
+                ),
+                // Gradle Wrapper distributions are pruned at `.gradle` inside
+                // project trees, so this belongs to the global cache table.
+                CleanupRule::global(
+                    ".gradle/wrapper/dists",
+                    TechStack::Android,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R170,
+                ),
+                CleanupRule::global(
+                    ".npm/_logs",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::Logs,
+                    RuleDescription::R171,
+                ),
+                CleanupRule::global(
+                    "Library/Caches/npm",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R172,
+                ),
+                CleanupRule::global(
+                    "Library/pnpm/store",
+                    TechStack::NodeWeb,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R173,
+                ),
+                // Broad by nature: listed but never pre-selected.
+                CleanupRule::global(
+                    ".cache",
+                    TechStack::Other,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R174,
+                ),
             ]
         });
         RULES.as_slice()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_global_rule_is_marked_global_and_has_a_path() {
+        let rules = global_cache_rules();
+        assert!(!rules.is_empty());
+        assert!(rules.iter().all(|r| r.global && !r.relative.is_empty()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_global_rules_include_vscode_and_new_cache_families() {
+        let paths: Vec<&str> = global_cache_rules().iter().map(|r| r.relative).collect();
+        for expected in [
+            "Library/Application Support/Code/Cache",
+            "Library/Application Support/Code/CachedData",
+            "Library/Application Support/Code/CachedExtensionVSIXs",
+            ".cargo/registry/index",
+            ".gradle/wrapper/dists",
+            ".npm/_logs",
+            "Library/Caches/npm",
+            "Library/pnpm/store",
+            ".cache",
+        ] {
+            assert!(
+                paths.contains(&expected),
+                "missing macOS global rule: {expected}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_global_rules_keep_expected_minimum_count() {
+        // Windows already carries the VS Code, browser and system-temp families.
+        assert!(global_cache_rules().len() >= 40);
     }
 }

@@ -922,6 +922,7 @@ dependencies = [
  "objc",
  "open",
  "rust-embed",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "tray-icon",

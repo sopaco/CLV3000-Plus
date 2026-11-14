@@ -140,6 +140,17 @@ impl AgentProject {
     }
 }
 
+/// A path the scanner had to skip, together with the reason. Aggregated into
+/// `ScanReport` so permission / IO failures are visible instead of silently
+/// producing a smaller, still "successful" looking report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub kind: String,
+    #[serde(default)]
+    pub raw_os_error: Option<i32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanReport {
     pub items: Vec<ScanItem>,
@@ -152,6 +163,14 @@ pub struct ScanReport {
     pub cancelled: bool,
     #[serde(default)]
     pub sizes_truncated: bool,
+    /// True when the global `scan_budget_ms` deadline stopped the scan early.
+    /// Such a report is deliberately incomplete and must not be shown as a
+    /// clean, finished scan.
+    #[serde(default)]
+    pub budget_exceeded: bool,
+    /// Skipped paths and the reason they were skipped (capped by the scanner).
+    #[serde(default)]
+    pub errors: Vec<ScanError>,
 }
 
 impl ScanReport {
@@ -183,12 +202,17 @@ impl ScanReport {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScanProgress {
     pub phase: String,
     pub current_path: Option<PathBuf>,
     pub items_found: usize,
     pub bytes_found: u64,
+    /// Progress through the configured scan roots.
+    pub roots_done: usize,
+    pub roots_total: usize,
+    /// Wall-clock time since the scan started, in milliseconds.
+    pub elapsed_ms: u64,
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -204,5 +228,47 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_scan_report_deserializes_with_new_field_defaults() {
+        // A last_scan.json written before budget/errors existed must still load.
+        let json = r#"{
+            "items": [],
+            "agent_projects": [],
+            "large_files": [],
+            "scanned_at": null,
+            "scan_duration_ms": 12,
+            "roots_scanned": [],
+            "cancelled": false,
+            "sizes_truncated": false
+        }"#;
+        let report: ScanReport = serde_json::from_str(json).unwrap();
+        assert!(!report.budget_exceeded);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn scan_error_round_trips_with_os_code() {
+        let report = ScanReport {
+            errors: vec![ScanError {
+                path: PathBuf::from("/private/var/cache"),
+                kind: "read_dir".to_string(),
+                raw_os_error: Some(13),
+            }],
+            budget_exceeded: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let back: ScanReport = serde_json::from_str(&json).unwrap();
+        assert!(back.budget_exceeded);
+        assert_eq!(back.errors.len(), 1);
+        assert_eq!(back.errors[0].raw_os_error, Some(13));
+        assert_eq!(back.errors[0].kind, "read_dir");
     }
 }

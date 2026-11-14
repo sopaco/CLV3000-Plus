@@ -1,0 +1,5 @@
+# 根 Cargo.toml 使用 edition = "2024"，要求 Rust >= 1.85。
+# 统一使用 stable；components 供 CI 与本地开发的 cargo fmt / cargo clippy 使用。
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

@@ -468,7 +468,135 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 RuleDescription::R059,
             )
             .marker("mix.exs"),
+            // --- Package-manager build trees (bun / Yarn Berry / pnpm) ---
+            CleanupRule::project(
+                ".bun",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::BuildCache,
+                RuleDescription::R161,
+            ),
+            // `.yarn/cache` is already covered by R021 (`cache` + parent `.yarn`);
+            // `unplugged` is the other Yarn Berry directory worth listing.
+            CleanupRule::project(
+                "unplugged",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::Dependencies,
+                RuleDescription::R162,
+            )
+            .parent(".yarn"),
+            CleanupRule::project(
+                ".pnpm-store",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::DependencyCache,
+                RuleDescription::R163,
+            ),
+            CleanupRule::project(
+                ".pnpm",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::Dependencies,
+                RuleDescription::R164,
+            )
+            .parent("node_modules"),
+            // Generic build outputs without a marker file: kept at Caution so
+            // an arbitrary `out`/`dist` directory is never auto-selected. The
+            // earlier marked rules (R015/R049) still win when they match.
+            CleanupRule::project(
+                "out",
+                TechStack::Other,
+                RiskLevel::Caution,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R165,
+            ),
+            CleanupRule::project(
+                "dist",
+                TechStack::Other,
+                RiskLevel::Caution,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R166,
+            ),
+            CleanupRule::project(
+                "",
+                TechStack::NodeWeb,
+                RiskLevel::Safe,
+                CleanupCategory::BuildCache,
+                RuleDescription::R167,
+            )
+            .prefix("*.tsbuildinfo"),
+            CleanupRule::project(
+                ".idea",
+                TechStack::Other,
+                RiskLevel::Caution,
+                CleanupCategory::EditorCache,
+                RuleDescription::R168,
+            ),
+            CleanupRule::project(
+                "bin",
+                TechStack::Go,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R169,
+            )
+            .marker("go.mod"),
         ]
     });
     RULES.as_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn project_rules_are_name_based_and_never_absolute_system_paths() {
+        for rule in project_rules() {
+            assert!(!rule.global, "project rules must be project-scoped");
+            let rel = rule.relative;
+            assert!(
+                !Path::new(rel).is_absolute() && !rel.contains(".."),
+                "project rule must be a relative name: {rel}"
+            );
+        }
+        // The scanner's protected-path gate is what keeps OS roots out.
+        #[cfg(not(target_os = "windows"))]
+        for system in ["/System/Library/Caches", "/usr/bin", "/Library/Caches"] {
+            assert!(crate::settings::is_protected_system_path(Path::new(system)));
+        }
+        #[cfg(target_os = "windows")]
+        assert!(crate::settings::is_protected_system_path(Path::new(
+            r"C:\Windows\System32"
+        )));
+    }
+
+    #[test]
+    fn new_project_rules_cover_bun_yarn_pnpm_and_common_outputs() {
+        let rules = project_rules();
+        for name in [".bun", "unplugged", ".pnpm-store", ".pnpm", ".idea"] {
+            assert!(
+                rules.iter().any(|r| r.relative == name),
+                "missing project rule {name}"
+            );
+        }
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.relative_prefix == Some("*.tsbuildinfo"))
+        );
+        assert!(rules.iter().any(|r| {
+            r.relative == "bin" && r.stack == TechStack::Go && r.requires_marker == Some("go.mod")
+        }));
+        // Generic marker-free out/dist complements the existing marked rules.
+        for name in ["out", "dist"] {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.relative == name && r.requires_marker.is_none()),
+                "missing generic {name} rule"
+            );
+        }
+    }
 }

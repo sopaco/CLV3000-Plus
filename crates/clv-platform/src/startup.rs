@@ -317,7 +317,13 @@ mod macos {
 
     fn set_login_item_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
         if enabled {
-            anyhow::bail!("登录项请在系统设置 → 通用 → 登录项中重新添加");
+            // macOS 没有写回登录项列表的公开 API：删除后应用无法自行重新
+            // 添加。给出可操作步骤，而不是一句模糊的「请重新添加」。
+            anyhow::bail!(
+                "无法在此处重新启用登录项「{name}」：macOS 不允许应用写回登录项列表。\
+                 请打开「系统设置 → 通用 → 登录项与扩展」，在「登录时打开」点击「+」\
+                 重新添加该应用；也可以把应用图标从访达拖入该列表。"
+            );
         }
 
         let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -653,14 +659,145 @@ mod windows {
         Some(!value.bytes.is_empty() && (value.bytes[0] & 1) == 1)
     }
 
-    /// 写入启动批准状态（写入 HKCU，当前用户生效）。
-    /// 与任务管理器行为一致：禁用 = 0x03 + FILETIME，启用 = 0x02 + FILETIME。
-    fn set_approval(subkey: &str, name: &str, enabled: bool) -> anyhow::Result<()> {
-        let path = format!("{APPROVED_BASE}\\{subkey}");
+    fn now_millis() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    }
+
+    /// HKCU StartupApproved 原值的备份目录（应用自管数据目录）。
+    fn approval_backup_dir() -> anyhow::Result<PathBuf> {
+        let dir = directories::ProjectDirs::from("com", "clv3000", "plus")
+            .map(|d| d.data_dir().join("startup_approval_backups"))
+            .ok_or_else(|| anyhow::anyhow!("无法定位应用数据目录"))?;
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn sanitize_for_filename(s: &str) -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// 备份文件名带时间戳与键路径，便于人工核对；读取时按时间戳取最新一份。
+    fn approval_backup_suffix(subkey: &str, name: &str) -> String {
+        format!(
+            "-{}-{}.txt",
+            sanitize_for_filename(subkey),
+            sanitize_for_filename(name)
+        )
+    }
+
+    fn approval_backup_file_name(subkey: &str, name: &str) -> String {
+        format!("{}{}", now_millis(), approval_backup_suffix(subkey, name))
+    }
+
+    fn bytes_to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
+        if s.len() % 2 != 0 {
+            return None;
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    }
+
+    /// 备份 HKCU 原值。`original = None` 表示原本不存在该批准值——恢复时
+    /// 必须删除该值（而不是写 0x02），才算精确回滚到初始状态。
+    fn write_approval_backup(
+        subkey: &str,
+        name: &str,
+        original: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
+        let path = approval_backup_dir()?.join(approval_backup_file_name(subkey, name));
+        let payload = original
+            .map(bytes_to_hex)
+            .unwrap_or_else(|| "-".to_string());
+        let stamp = now_millis();
+        let content = format!(
+            "# clv3000-plus StartupApproved backup v1\n\
+             # subkey: {subkey}\n\
+             # name: {name}\n\
+             # saved_at_unix_millis: {stamp}\n\
+             {payload}\n"
+        );
+        std::fs::write(path, content)?;
+        Ok(())
+    }
+
+    /// `Some(Some(bytes))` = 有备份且原值存在；`Some(None)` = 有备份但原值
+    /// 原本不存在；`None` = 找不到备份（回退到任务管理器默认行为）。
+    fn read_approval_backup(subkey: &str, name: &str) -> Option<Option<Vec<u8>>> {
+        let dir = approval_backup_dir().ok()?;
+        let suffix = approval_backup_suffix(subkey, name);
+        let latest = std::fs::read_dir(&dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(&suffix))
+            })
+            .max_by_key(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.split('-').next())
+                    .and_then(|s| s.parse::<u128>().ok())
+                    .unwrap_or(0)
+            })?;
+        let content = std::fs::read_to_string(&latest).ok()?;
+        let payload = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .last()?;
+        if payload == "-" {
+            return Some(None);
+        }
+        hex_to_bytes(payload).map(Some)
+    }
+
+    fn remove_approval_backup(subkey: &str, name: &str) {
+        let Ok(dir) = approval_backup_dir() else {
+            return;
+        };
+        let suffix = approval_backup_suffix(subkey, name);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(&suffix))
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    fn write_approval_flag(path: &str, name: &str, flag: u8) -> anyhow::Result<()> {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey_with_flags(&path, KEY_SET_VALUE)
+            .create_subkey_with_flags(path, KEY_SET_VALUE)
             .map_err(|e| anyhow::anyhow!("无法写入启动批准键 {path}：{e}"))?;
-        let mut bytes = vec![if enabled { 0x02 } else { 0x03 }, 0, 0, 0];
+        let mut bytes = vec![flag, 0, 0, 0];
         bytes.extend_from_slice(&filetime_now_bytes());
         key.set_raw_value(
             name,
@@ -671,6 +808,52 @@ mod windows {
         )
         .map_err(|e| anyhow::anyhow!("无法更新启动项状态：{e}"))?;
         Ok(())
+    }
+
+    /// 写入启动批准状态（写入 HKCU，当前用户生效）。
+    /// 禁用前先把 HKCU 原二进制值（含「原值不存在」的情形）备份到应用数据
+    /// 目录；重新启用时优先读回原值精确回滚，找不到备份才回退到任务管理器
+    /// 默认的 0x02 + FILETIME。这样禁用后不会丢失用户原有的批准位/时间戳。
+    fn set_approval(subkey: &str, name: &str, enabled: bool) -> anyhow::Result<()> {
+        let path = format!("{APPROVED_BASE}\\{subkey}");
+
+        if enabled {
+            if let Some(original) = read_approval_backup(subkey, name) {
+                let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+                    .create_subkey_with_flags(&path, KEY_SET_VALUE)
+                    .map_err(|e| anyhow::anyhow!("无法写入启动批准键 {path}：{e}"))?;
+                match original {
+                    Some(bytes) => key
+                        .set_raw_value(
+                            name,
+                            &RegValue {
+                                bytes,
+                                vtype: RegType::REG_BINARY,
+                            },
+                        )
+                        .map_err(|e| anyhow::anyhow!("无法恢复启动项状态：{e}"))?,
+                    None => {
+                        // 原本没有该批准值：删掉才能精确回到初始状态。
+                        let _ = key.delete_value(name);
+                    }
+                }
+                remove_approval_backup(subkey, name);
+                return Ok(());
+            }
+            // 无备份：保留原有行为（0x02 + FILETIME）。
+            return write_approval_flag(&path, name, 0x02);
+        }
+
+        // 禁用：先备份 HKCU 原值，再写禁用标志。备份失败即阻断，避免产生
+        // 无法精确回滚的禁用状态。
+        let original = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(&path, KEY_READ)
+            .ok()
+            .and_then(|key| key.get_raw_value(name).ok())
+            .map(|v| v.bytes);
+        write_approval_backup(subkey, name, original.as_deref())
+            .map_err(|e| anyhow::anyhow!("无法备份启动批准原值：{e}"))?;
+        write_approval_flag(&path, name, 0x03)
     }
 
     fn reg_value_to_string(value: &RegValue) -> String {

@@ -67,6 +67,18 @@ EOF
 
 echo "Built $APP"
 
+# ---- Optional code signing -------------------------------------------------
+# Controlled entirely by CLV_SIGN_IDENTITY. With no credentials we print a
+# note and keep the exact same unsigned .app as before; the DMG is still
+# produced. Hardened runtime + timestamp are required by notarization.
+if [[ -n "${CLV_SIGN_IDENTITY:-}" ]]; then
+  echo "Signing $APP with identity: $CLV_SIGN_IDENTITY"
+  codesign --deep --force --options runtime --timestamp \
+    --sign "$CLV_SIGN_IDENTITY" "$APP"
+else
+  echo "CLV_SIGN_IDENTITY not set - skipping code sign (unsigned build; DMG is still produced)."
+fi
+
 # Package .app into a compressed DMG for distribution.
 rm -rf "$STAGING" "$DMG"
 mkdir -p "$STAGING"
@@ -82,3 +94,23 @@ hdiutil create \
 
 rm -rf "$STAGING"
 echo "Built $DMG"
+
+# ---- Optional notarization -------------------------------------------------
+# Requires a Developer ID signature (CLV_SIGN_IDENTITY) and a stored
+# notarytool keychain profile (CLV_NOTARY_PROFILE, created out-of-band with
+# `xcrun notarytool store-credentials`). No credential values live in this
+# script. Without a profile we skip and leave the DMG untouched.
+if [[ -n "${CLV_NOTARY_PROFILE:-}" ]]; then
+  if [[ -z "${CLV_SIGN_IDENTITY:-}" ]]; then
+    echo "CLV_NOTARY_PROFILE set but CLV_SIGN_IDENTITY is empty - skipping notarization (a signed Developer ID build is required)." >&2
+  else
+    echo "Submitting $DMG for notarization (profile: $CLV_NOTARY_PROFILE)"
+    xcrun notarytool submit "$DMG" \
+      --keychain-profile "$CLV_NOTARY_PROFILE" \
+      --wait
+    echo "Stapling notarization ticket"
+    xcrun stapler staple "$DMG"
+  fi
+else
+  echo "CLV_NOTARY_PROFILE not set - skipping notarization (DMG is still produced)."
+fi

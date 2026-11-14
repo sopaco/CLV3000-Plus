@@ -1,15 +1,33 @@
 //! Virtualized list helpers (`uniform_list` + flex-safe scroll layout).
 
 use crate::prelude::*;
-use gpui_kit::{uniform_list, ElementId, ListSizingBehavior, Subscription, UniformListScrollHandle};
+use clv_core::Language;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    ElementId, ListSizingBehavior, Subscription, UniformListScrollHandle, uniform_list,
+};
 use std::ops::Range;
 
+/// A cached search `InputState` together with the language it was created for.
+/// Placeholders are translated, so switching the UI language must rebuild the
+/// input instead of returning a stale placeholder. The subscription is bundled
+/// here so dropping the cache detaches it (RAII).
+pub struct SearchInput {
+    state: Entity<InputState>,
+    _subscription: Subscription,
+    lang: Language,
+}
+
 /// Lazily create a search `InputState` and subscribe to change events.
+///
+/// The cache is keyed by [`Language`]: when the active language differs from
+/// the one the input was created for, a fresh `InputState` is built with the
+/// new placeholder. The current text is carried over so the visible query
+/// never desyncs from the stored query on a language switch.
 pub fn ensure_search_input<V>(
-    slot: &mut Option<Entity<InputState>>,
-    subscription_slot: &mut Option<Subscription>,
+    slot: &mut Option<SearchInput>,
     placeholder: impl Into<SharedString>,
+    lang: Language,
     window: &mut Window,
     cx: &mut Context<V>,
     on_change: impl Fn(&mut V, String, &mut Context<V>) + 'static,
@@ -17,10 +35,25 @@ pub fn ensure_search_input<V>(
 where
     V: Render + 'static,
 {
-    if let Some(input) = slot {
-        return input.clone();
+    if let Some(cached) = slot {
+        if cached.lang == lang {
+            return cached.state.clone();
+        }
     }
-    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+
+    // Preserve whatever the user typed when rebuilding for a new language.
+    let existing_text = slot
+        .as_ref()
+        .map(|cached| cached.state.read(cx).value().to_string());
+
+    let input = cx.new(|cx| {
+        let state = InputState::new(window, cx);
+        let state = match existing_text {
+            Some(text) => state.default_value(text),
+            None => state,
+        };
+        state.placeholder(placeholder)
+    });
     let subscription = cx.subscribe(&input, move |view, input, event, cx| {
         if matches!(event, InputEvent::Change) {
             let value = input.read(cx).value().to_string();
@@ -28,9 +61,13 @@ where
             cx.notify();
         }
     });
-    *subscription_slot = Some(subscription);
-    *slot = Some(input.clone());
-    input
+    let state = input.clone();
+    *slot = Some(SearchInput {
+        state: input,
+        _subscription: subscription,
+        lang,
+    });
+    state
 }
 
 /// Scrollable virtualized list pane for **fixed-height** rows.
@@ -63,10 +100,5 @@ where
 
 /// Body region below a fixed page header — hosts a virtualized list or empty state.
 pub fn list_body(content: impl IntoElement) -> Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(content)
+    div().flex_1().min_h_0().flex().flex_col().child(content)
 }
