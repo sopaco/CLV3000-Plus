@@ -14,20 +14,42 @@ pub mod tray;
 pub mod ui;
 mod views;
 
-use actions::CloseWindow;
-use app::{shell::AppShell, ClvApp};
+use actions::{
+    CloseWindow, ExportReport, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles,
+    NavProcess, NavSettings, NavStartup, OpenDiagnostics, ScanNow, UndoCleanup,
+};
+use app::state::{AppPage, AppStore};
+use app::{ClvApp, shell::AppShell};
 use clv_core::{load_settings, resolve_language};
-use gpui_kit::*;
 use gpui_kit::component::*;
+use gpui_kit::*;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use theme::apply_theme;
-use tray::{
-    new_pending_slot, take_pending, TrayAction, TrayController, TrayPending,
-};
+use tray::{TrayAction, TrayController, TrayPending, new_pending_slot, take_pending};
 
 static TRAY_PENDING: OnceLock<TrayPending> = OnceLock::new();
 static MAIN_WINDOW: Mutex<Option<WindowHandle<Root>>> = Mutex::new(None);
+/// Global handle to the app store so keyboard shortcuts (which dispatch
+/// outside any view) can reach it. `Entity` is Arc-backed and `Send + Sync`,
+/// the same static-`Mutex` pattern as `MAIN_WINDOW`.
+static APP_STORE: Mutex<Option<Entity<AppStore>>> = Mutex::new(None);
+
+fn register_app_store(store: Entity<AppStore>) {
+    if let Ok(mut slot) = APP_STORE.lock() {
+        *slot = Some(store);
+    }
+}
+
+/// Run `f` against the registered store, if any. The store is kept alive by
+/// this registry even after the main window closes, so `update` cannot hit a
+/// released entity.
+fn with_app_store(cx: &mut App, f: impl FnOnce(&mut AppStore, &mut Context<AppStore>)) {
+    let Some(store) = APP_STORE.lock().ok().and_then(|slot| slot.clone()) else {
+        return;
+    };
+    store.update(cx, f);
+}
 
 fn tray_pending() -> TrayPending {
     TRAY_PENDING
@@ -77,9 +99,12 @@ fn ensure_main_window(cx: &mut App) {
 
 fn main() {
     init_tracing();
+    install_panic_hook();
 
     let settings = load_settings();
     let theme = settings.theme;
+    // 开机自启（LaunchAgent / HKCU Run）以该参数启动：常驻托盘、不开主窗口。
+    let minimized = std::env::args().any(|arg| arg == "--minimized");
     let application = gpui_kit::application().with_assets(assets::Assets);
     application.on_reopen(|app| {
         // Fired when the app is re-activated — typically by clicking the dock
@@ -92,6 +117,7 @@ fn main() {
         apply_theme(theme, cx);
         platform::apply_app_icon();
         init_window_close_shortcuts(cx);
+        init_shortcuts(cx);
         let _ = tray_pending();
         let pending = tray_pending();
         cx.spawn(async move |cx| {
@@ -116,8 +142,10 @@ fn main() {
         init_macos_menus(cx);
         let options = window_options(cx);
         cx.spawn(async move |cx| {
-            let handle = cx.open_window(options, build_root_view)?;
-            remember_window(handle);
+            if !minimized {
+                let handle = cx.open_window(options, build_root_view)?;
+                remember_window(handle);
+            }
             Ok::<_, anyhow::Error>(())
         })
         .detach();
@@ -126,7 +154,18 @@ fn main() {
 
 fn window_options(cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(720.)), cx)),
+        // The sidebar needs ~852px unshrunk (title bar 34 + logo 88 + seven
+        // 86px nav items + gaps + settings 98); 920 keeps a comfortable
+        // margin and clamps gracefully to shorter displays (Bounds::centered
+        // caps the request at the visible bounds).
+        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+        // Keep the three-column shell usable: below this the sidebar and the
+        // detail pane start overlapping. 1366×768 laptops are the floor target
+        // (only ~720px of usable height after the Windows taskbar), so the
+        // minimum height must fit inside it; the nav column scrolls when the
+        // eight items no longer fit at that height. The default 1280×920 is
+        // unchanged — Bounds::centered caps it at the visible bounds.
+        window_min_size: Some(size(px(1024.), px(680.))),
         titlebar: Some(TitleBar::title_bar_options()),
         ..WindowOptions::default()
     }
@@ -134,6 +173,7 @@ fn window_options(cx: &App) -> WindowOptions {
 
 fn build_root_view(window: &mut Window, cx: &mut App) -> Entity<Root> {
     let app = cx.new(|cx| ClvApp::new(window, cx));
+    register_app_store(app.read(cx).store_entity());
     let shell = cx.new(|cx| AppShell::new(app, window, cx));
     cx.new(|cx| Root::new(shell, window, cx))
 }
@@ -175,10 +215,18 @@ fn close_active_window(_: &CloseWindow, cx: &mut App) {
 /// always hands interceptors `action: None`, so the guard below only skips the
 /// work when a future version starts populating it.
 fn init_window_close_shortcuts(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("secondary-w", CloseWindow, None),
-    ]);
+    // gpui-pre 0.3.12 (gpui-kit 0.9) resolves `secondary-` only through
+    // `Keystroke::parse_with_os`; `KeyBinding::new` uses the static parser and
+    // panics at startup on it. Spell out the equivalent explicitly instead:
+    // ⌘W on macOS, Ctrl+W on Windows/Linux. The `cmd-w` binding stays
+    // unconditional because macOS menus read their key equivalent from it.
+    // `cfg!` (rather than `#[cfg]`) keeps the Windows binding type-checked in
+    // macOS builds too — cross-compiling this target needs `llvm-rc`.
+    let mut bindings = vec![KeyBinding::new("cmd-w", CloseWindow, None)];
+    if !cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
+    }
+    cx.bind_keys(bindings);
     cx.on_action(close_active_window);
     let _ = cx.intercept_keystrokes(|event, _window, cx| {
         if event.action.is_some() {
@@ -199,21 +247,202 @@ fn is_cmd_close_window(keystroke: &Keystroke) -> bool {
         && keystroke.key.eq_ignore_ascii_case("w")
 }
 
+/// Bind the global keyboard shortcuts and register their handlers:
+/// F5 rescans, Ctrl-1..8 jump between the sidebar pages.
+///
+/// The handlers are app-level (`cx.on_action`, the same pattern as
+/// [`close_active_window`]) so they work regardless of which view holds
+/// focus. They run at the end of the bubble phase: views keep priority for
+/// the same action names, which none currently define. On macOS the Ctrl-N
+/// bindings also fire (as literal ⌃N), which is harmless. The store may not
+/// exist yet (window not opened — e.g. tray-only startup via `--minimized`);
+/// `with_app_store` then turns the shortcut into a no-op.
+fn init_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f5", ScanNow, None),
+        KeyBinding::new("ctrl-1", NavDashboard, None),
+        KeyBinding::new("ctrl-2", NavCleanup, None),
+        KeyBinding::new("ctrl-3", NavAgent, None),
+        KeyBinding::new("ctrl-4", NavStartup, None),
+        KeyBinding::new("ctrl-5", NavProcess, None),
+        KeyBinding::new("ctrl-6", NavLargeFiles, None),
+        KeyBinding::new("ctrl-7", NavApps, None),
+        KeyBinding::new("ctrl-8", NavSettings, None),
+    ]);
+    cx.on_action(scan_now_action);
+    cx.on_action(nav_dashboard_action);
+    cx.on_action(nav_cleanup_action);
+    cx.on_action(nav_agent_action);
+    cx.on_action(nav_startup_action);
+    cx.on_action(nav_process_action);
+    cx.on_action(nav_large_files_action);
+    cx.on_action(nav_apps_action);
+    cx.on_action(nav_settings_action);
+    cx.on_action(undo_cleanup_action);
+    cx.on_action(export_report_action);
+    cx.on_action(open_diagnostics_action);
+}
+
+fn undo_cleanup_action(_: &UndoCleanup, cx: &mut App) {
+    with_app_store(cx, |store, cx| store.undo_last_cleanup(cx));
+}
+
+fn export_report_action(_: &ExportReport, cx: &mut App) {
+    with_app_store(cx, |store, cx| store.export_scan_report(cx));
+}
+
+fn open_diagnostics_action(_: &OpenDiagnostics, _: &mut App) {
+    if let Some(dir) = clv_core::diagnostics_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = open::that(dir);
+    }
+}
+
+fn scan_now_action(_: &ScanNow, cx: &mut App) {
+    // `start_scan` restarts in-flight scans itself, so a second F5 is safe.
+    with_app_store(cx, |store, cx| store.start_scan(cx));
+}
+
+fn nav_to(page: AppPage, cx: &mut App) {
+    // `set_page` is a no-op for the current page.
+    with_app_store(cx, |store, cx| store.set_page(page, cx));
+}
+
+fn nav_dashboard_action(_: &NavDashboard, cx: &mut App) {
+    nav_to(AppPage::Dashboard, cx);
+}
+
+fn nav_cleanup_action(_: &NavCleanup, cx: &mut App) {
+    nav_to(AppPage::Cleanup, cx);
+}
+
+fn nav_agent_action(_: &NavAgent, cx: &mut App) {
+    nav_to(AppPage::Agent, cx);
+}
+
+fn nav_startup_action(_: &NavStartup, cx: &mut App) {
+    nav_to(AppPage::Startup, cx);
+}
+
+fn nav_process_action(_: &NavProcess, cx: &mut App) {
+    nav_to(AppPage::Process, cx);
+}
+
+fn nav_large_files_action(_: &NavLargeFiles, cx: &mut App) {
+    nav_to(AppPage::LargeFiles, cx);
+}
+
+fn nav_apps_action(_: &NavApps, cx: &mut App) {
+    nav_to(AppPage::Apps, cx);
+}
+
+fn nav_settings_action(_: &NavSettings, cx: &mut App) {
+    nav_to(AppPage::Settings, cx);
+}
+
 #[cfg(target_os = "macos")]
 fn init_macos_menus(cx: &mut App) {
     cx.set_menus(vec![
+        Menu::new("File").items(vec![
+            MenuItem::action("Export Scan Report…", ExportReport),
+            MenuItem::action("Restore Last Cleanup", UndoCleanup),
+            MenuItem::action("Open Diagnostics Folder", OpenDiagnostics),
+        ]),
         Menu::new("Window").items(vec![MenuItem::action("Close Window", CloseWindow)]),
     ]);
 }
 
-#[cfg(debug_assertions)]
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("clv_app=info".parse().unwrap()))
-        .init();
+    let filter = EnvFilter::from_default_env()
+        .add_directive("clv_app=info".parse().unwrap())
+        .add_directive("clv_core=info".parse().unwrap())
+        .add_directive("clv_platform=info".parse().unwrap());
+
+    #[cfg(debug_assertions)]
+    {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        use std::fs::OpenOptions;
+
+        // Release builds used to have an empty `init_tracing`, so every
+        // warn/error from cleanup, startup and the platform layer was silently
+        // discarded. Write them to a bounded rotating file instead.
+        if let Some(dir) = clv_core::diagnostics_dir() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let path = dir.join("clv3000-plus.log");
+                rotate_log_if_needed(&path);
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+                    tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(file))
+                        .init();
+                    tracing::info!(
+                        "CLV3000 Plus {} started ({} {})",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    );
+                    return;
+                }
+            }
+        }
+        // Last resort: keep warnings on stderr rather than dropping them.
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 }
 
 #[cfg(not(debug_assertions))]
-fn init_tracing() {}
+fn rotate_log_if_needed(path: &std::path::Path) {
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+        let backup = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
+    }
+}
+
+/// `panic = "abort"` means there is no unwinding and no stack to recover, so
+/// at least leave a machine-readable crash summary next to the release log.
+/// Panic hooks still run before abort.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = if let Some(text) = payload.downcast_ref::<&str>() {
+            *text
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.as_str()
+        } else {
+            "unknown panic"
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let summary = format!(
+            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            location,
+            message
+        );
+        eprintln!("{summary}");
+        if let Some(dir) = clv_core::diagnostics_dir() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0);
+                let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
+            }
+        }
+        default_hook(info);
+    }));
+}

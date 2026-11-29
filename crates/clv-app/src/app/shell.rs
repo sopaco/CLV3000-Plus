@@ -4,7 +4,7 @@ use super::{state::AppPage, ClvApp};
 use crate::prelude::*;
 use crate::theme::colors;
 use gpui_kit::{linear_color_stop, linear_gradient};
-use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::component::TitleBar;
 
 pub struct AppShell {
     app: Entity<ClvApp>,
@@ -17,11 +17,14 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.app.read(cx).current_page(cx);
         let i18n = self.app.read(cx).i18n(cx);
         let page_title = page.title(&i18n);
 
+        // gpui-kit 0.9 renders dialog / notification / sheet layers through a
+        // `WindowState` RootPlugin registered by `gpui_kit::init` and mounted
+        // by `Root::new`. Mounting them here as well would draw them twice.
         div()
             .size_full()
             .flex()
@@ -65,8 +68,6 @@ impl Render for AppShell {
                     .bg(titlebar_content_gradient())
                     .child(self.app.clone()),
             )
-            .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
     }
 }
 

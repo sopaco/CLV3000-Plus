@@ -57,3 +57,15 @@ No bloat, no slowdown. CLV3000 Plus is built with high-performance **Rust** — 
 | How it explains | Plain language for every item | Full paths and technical details |
 | What's preselected | Only "safe" items | More items available |
 | Switching | Change anytime in Settings | Change anytime in Settings |
+
+---
+
+### Notes
+
+- Cleanup is **reversible**: items are never deleted outright. They are moved
+  into an app-managed recovery area (`data_local_dir()/trash`), which is
+  **independent of the OS Trash / Recycle Bin**, and can be restored from the
+  app's cleanup history.
+- Windows support is a scoped version of the macOS feature set: it covers
+  registry uninstall entries and application-residue management, while the
+  system-cache enumeration is narrower than on macOS.

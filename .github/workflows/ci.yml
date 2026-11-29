@@ -1,0 +1,38 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # channel 与最低版本由根目录 rust-toolchain.toml 声明（stable，>= 1.85）。
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Windows runner 自带 MSVC 资源编译器 rc.exe，可满足本项目
+      # gpui-pre / embed-resource 对 llvm-rc 的资源编译需求。
+      - name: Build (release)
+        run: cargo build --workspace --release
+
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+      # 基线可能仍有告警，暂不阻断流水线。
+      - name: Clippy (non-blocking)
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings

@@ -1,5 +1,5 @@
-use clv_core::{ScanProgress, ScanReport, Scanner, AppSettings};
-use std::sync::{atomic::AtomicBool, mpsc, Arc};
+use clv_core::{AppSettings, ScanProgress, ScanReport, Scanner};
+use std::sync::{Arc, atomic::AtomicBool, mpsc};
 
 pub enum ScanEvent {
     Progress(ScanProgress),
@@ -21,7 +21,10 @@ pub fn spawn_scan(settings: AppSettings, cancel: Arc<AtomicBool>) -> ScanSpawn {
     let (tx, rx) = mpsc::sync_channel::<ScanEvent>(64);
 
     std::thread::spawn(move || {
-        let scanner = Scanner::new(settings);
+        // Registry / AppData inputs are a platform concern. On non-Windows
+        // hosts this returns an empty value, so the injection is a no-op.
+        let windows = clv_platform::collect_windows_scan_inputs();
+        let scanner = Scanner::new(settings).with_windows_inputs(windows);
         let report = scanner.scan_cancellable(
             |progress| {
                 let _ = tx.try_send(ScanEvent::Progress(progress));

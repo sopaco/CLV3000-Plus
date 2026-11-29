@@ -1,24 +1,35 @@
+use crate::category::CleanupCategory;
 use crate::locale::{
-    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_preparing,
-    scan_phase_scanning_path, scan_phase_scanning_projects,
+    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_orphan_residue,
+    scan_phase_preparing, scan_phase_scanning_path, scan_phase_scanning_projects,
+    scan_phase_system_caches,
 };
-use crate::messages::AgentReasonPart;
-use crate::models::{RiskLevel, ScanItem, ScanProgress, ScanReport, TechStack};
+use crate::messages::{AgentReasonPart, RuleDescription};
+use crate::models::{RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack};
 use crate::settings::{
-    agent_marker_files, agent_name_patterns, global_cache_rules, is_protected_system_path,
-    project_marker_files, project_rules, resolve_global_path, AppSettings, CleanupRule,
+    AppSettings, CleanupRule, CustomRule, agent_marker_files, agent_name_patterns,
+    global_cache_rules, is_protected_system_path, project_marker_files, project_rules,
+    resolve_global_path,
 };
 use chrono::{DateTime, Utc};
-use walkdir::WalkDir;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use uuid::Uuid;
+use walkdir::WalkDir;
 
 /// Ignore scan hits smaller than this threshold to reduce list noise.
 pub const MIN_SCAN_ITEM_BYTES: u64 = 1024 * 1024;
+
+/// Cap the collected error list so a permission-heavy volume cannot bloat the
+/// serialized `last_scan.json`.
+const MAX_SCAN_ERRORS: usize = 200;
+
+/// Emit a throttled progress tick at least every N walked entries. Combined
+/// with `ProgressThrottle`'s time gate this gives count + time reporting even
+/// for shallow trees where `depth() % 5 == 0` never fires.
+const PROGRESS_ENTRY_INTERVAL: usize = 32;
 
 struct ProgressThrottle<F> {
     inner: F,
@@ -43,13 +54,120 @@ impl<F: FnMut(ScanProgress)> ProgressThrottle<F> {
     }
 }
 
+/// Sizes measured by a previous scan, usable for conservative incremental
+/// reuse. Only built when the scan-root set is unchanged (see
+/// `build_reuse_cache`).
+struct ReuseCache {
+    sizes: HashMap<PathBuf, u64>,
+    scanned_at: Option<DateTime<Utc>>,
+}
+
+/// Cross-cutting state shared by all scan phases. Kept out of `Scanner` so the
+/// public API stays immutable and every report field is produced in one place.
+struct ScanContext {
+    started: Instant,
+    deadline: Option<Instant>,
+    max_depth: usize,
+    large_file: crate::large_files::LargeFileConfig,
+    errors: Vec<ScanError>,
+    budget_exceeded: bool,
+    disabled_rules: HashSet<RuleDescription>,
+    exclude_paths: Vec<PathBuf>,
+    reuse: Option<ReuseCache>,
+    custom_rules: Vec<CustomRule>,
+    roots_done: usize,
+    roots_total: usize,
+}
+
+impl ScanContext {
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Latch and report once the global time budget is spent. Once true the
+    /// scan must stop adding items and mark the report incomplete.
+    fn past_deadline(&mut self) -> bool {
+        if self.budget_exceeded {
+            return true;
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.budget_exceeded = true;
+            tracing::warn!(
+                elapsed_ms = self.elapsed_ms(),
+                "scan budget exceeded; stopping early"
+            );
+            return true;
+        }
+        false
+    }
+
+    fn record_error(&mut self, path: &Path, kind: &str, err: Option<&std::io::Error>) {
+        if self.errors.len() >= MAX_SCAN_ERRORS {
+            return;
+        }
+        tracing::warn!(path = %path.display(), kind = %kind, error = ?err, "scan path skipped");
+        self.errors.push(ScanError {
+            path: path.to_path_buf(),
+            kind: kind.to_string(),
+            raw_os_error: err.and_then(|e| e.raw_os_error()),
+        });
+    }
+
+    fn excluded(&self, path: &Path) -> bool {
+        is_excluded(path, &self.exclude_paths)
+    }
+
+    fn rule_disabled(&self, description: RuleDescription) -> bool {
+        self.disabled_rules.contains(&description)
+    }
+
+    fn progress(
+        &self,
+        phase: String,
+        current_path: Option<PathBuf>,
+        items_found: usize,
+        bytes_found: u64,
+    ) -> ScanProgress {
+        ScanProgress {
+            phase,
+            current_path,
+            items_found,
+            bytes_found,
+            roots_done: self.roots_done,
+            roots_total: self.roots_total,
+            elapsed_ms: self.elapsed_ms(),
+        }
+    }
+}
+
 pub struct Scanner {
     settings: AppSettings,
+    /// Windows registry / AppData inputs collected by `clv-platform` and
+    /// injected by the app layer. Only the Windows branch of the orphan scan
+    /// reads it; on other hosts `collect_windows_scan_inputs()` returns an
+    /// empty value.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    windows_inputs: crate::apps::WindowsScanInputs,
 }
 
 impl Scanner {
     pub fn new(settings: AppSettings) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            windows_inputs: crate::apps::WindowsScanInputs::default(),
+        }
+    }
+
+    /// Supplies OS-specific inputs for the Windows orphan-residue source.
+    /// Keeping platform data out of the core keeps the dependency one-way
+    /// (`clv-platform` → `clv-core`) and makes the decision chain testable
+    /// with synthetic inputs on any host.
+    pub fn with_windows_inputs(mut self, inputs: crate::apps::WindowsScanInputs) -> Self {
+        self.windows_inputs = inputs;
+        self
     }
 
     pub fn scan<F>(&self, on_progress: F) -> ScanReport
@@ -66,6 +184,39 @@ impl Scanner {
         let lang = resolve_language(self.settings.language);
         let mut on_progress = ProgressThrottle::new(on_progress);
         let started = Instant::now();
+        let deadline = (self.settings.scan_budget_ms > 0)
+            .then(|| started + Duration::from_millis(self.settings.scan_budget_ms));
+        let max_depth = self.settings.max_scan_depth.clamp(1, 32);
+
+        // Only reuse previous sizes when the set of scannable roots is exactly
+        // the same as last time; otherwise a new/changed root invalidates every
+        // measurement.
+        let current_roots: HashSet<PathBuf> = self
+            .settings
+            .scan_paths
+            .iter()
+            .filter(|root| root.exists() && !is_protected_system_path(root))
+            .cloned()
+            .collect();
+
+        let mut ctx = ScanContext {
+            started,
+            deadline,
+            max_depth,
+            large_file: crate::large_files::LargeFileConfig {
+                max_depth: max_depth.min(crate::large_files::LARGE_FILE_MAX_DEPTH),
+                ..Default::default()
+            },
+            errors: Vec::new(),
+            budget_exceeded: false,
+            disabled_rules: disabled_rule_set(&self.settings.disabled_rule_ids),
+            exclude_paths: self.settings.exclude_paths.clone(),
+            reuse: build_reuse_cache(crate::settings::load_last_scan(), &current_roots),
+            custom_rules: effective_custom_rules(&self.settings.custom_rules, project_rules()),
+            roots_done: 0,
+            roots_total: self.settings.scan_paths.len(),
+        };
+
         let mut items = Vec::new();
         let mut roots_scanned = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
@@ -75,15 +226,7 @@ impl Scanner {
         let mut large_files: Vec<crate::large_files::LargeFileEntry> = Vec::new();
         let mut cancelled = false;
 
-        on_progress.emit(
-            ScanProgress {
-                phase: scan_phase_preparing(lang),
-                current_path: None,
-                items_found: 0,
-                bytes_found: 0,
-            },
-            true,
-        );
+        on_progress.emit(ctx.progress(scan_phase_preparing(lang), None, 0, 0), true);
 
         // Global caches under home / known env locations
         for rule in global_cache_rules() {
@@ -91,9 +234,16 @@ impl Scanner {
                 cancelled = true;
                 break;
             }
+            if ctx.past_deadline() {
+                break;
+            }
             let Some(path) = resolve_global_path(rule.relative) else {
                 continue;
             };
+            // Exclusions are enforced before a global rule can claim a path.
+            if ctx.excluded(&path) {
+                continue;
+            }
             self.try_add_rule_path(
                 &path,
                 None,
@@ -105,13 +255,55 @@ impl Scanner {
                 &mut sizes_truncated,
                 &mut on_progress,
                 cancel,
+                &mut ctx,
             );
         }
 
-        if !cancelled && self.settings.include_agent_heuristics {
+        // System-level caches and orphan residue (Clean page). Running after
+        // the fixed rules means `seen_paths` lets the rule table win whenever
+        // a path is named by both sources; `drop_nested_items` then prunes any
+        // remaining parent/child overlaps.
+        if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
+            if let Some(home) = crate::paths::user_home_dir() {
+                let caches =
+                    crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
+                self.add_discovered_items(
+                    caches,
+                    scan_phase_system_caches(lang),
+                    &mut items,
+                    &mut seen_paths,
+                    &mut bytes_found,
+                    &mut on_progress,
+                    &mut ctx,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                }
+            }
+        }
+        if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
+            let orphans = self.orphan_residue_items(cancel);
+            self.add_discovered_items(
+                orphans,
+                scan_phase_orphan_residue(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
+        }
+
+        if !cancelled && !ctx.past_deadline() && self.settings.include_agent_heuristics {
             for target in crate::agent_sessions::discover_agent_session_targets() {
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
+                    break;
+                }
+                if ctx.past_deadline() {
                     break;
                 }
                 self.try_add_agent_session(
@@ -122,29 +314,34 @@ impl Scanner {
                     &mut sizes_truncated,
                     &mut on_progress,
                     cancel,
+                    &mut ctx,
                 );
             }
         }
 
         // User-configured scan roots
-        if !cancelled {
+        if !cancelled && !ctx.past_deadline() {
             for root in &self.settings.scan_paths {
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
                     break;
                 }
-                if !root.exists() || is_protected_system_path(root) {
+                if ctx.past_deadline() {
+                    break;
+                }
+                ctx.roots_done += 1;
+                if !root.exists() || is_protected_system_path(root) || ctx.excluded(root) {
                     continue;
                 }
                 roots_scanned.push(root.clone());
 
                 on_progress.emit(
-                    ScanProgress {
-                        phase: scan_phase_scanning_path(lang, root),
-                        current_path: Some(root.clone()),
-                        items_found: items.len(),
+                    ctx.progress(
+                        scan_phase_scanning_path(lang, root),
+                        Some(root.clone()),
+                        items.len(),
                         bytes_found,
-                    },
+                    ),
                     true,
                 );
 
@@ -159,6 +356,7 @@ impl Scanner {
                     &mut large_files,
                     &mut on_progress,
                     cancel,
+                    &mut ctx,
                 ) {
                     cancelled = true;
                     break;
@@ -177,16 +375,75 @@ impl Scanner {
             roots_scanned,
             cancelled,
             sizes_truncated,
+            budget_exceeded: ctx.budget_exceeded,
+            errors: std::mem::take(&mut ctx.errors),
         };
 
         if self.settings.include_agent_heuristics {
             let extra: Vec<PathBuf> = agent_roots.into_iter().collect();
-            report.agent_projects =
-                crate::agent::detect_agent_projects(&report.items, &extra);
+            report.agent_projects = crate::agent::detect_agent_projects(&report.items, &extra);
             self.tag_agent_items(&mut report);
         }
 
         report
+    }
+
+    /// Merge a system-level scan source into the main report. A path already
+    /// claimed by a fixed rule is left to that rule; the rest become ordinary
+    /// `ScanItem`s so the existing cleanup executor needs no changes.
+    /// Orphan residue is the one Clean-page source with genuinely different
+    /// evidence per platform: bundle ids under `~/Library` on macOS, uninstall
+    /// keys and AppData folders on Windows. Both produce the same `ScanItem`
+    /// shape, so de-duplication, progress and cleanup stay shared.
+    fn orphan_residue_items(&self, cancel: &AtomicBool) -> Vec<ScanItem> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::orphans_windows::discover_windows_orphan_residue(
+                &self.windows_inputs,
+                cancel,
+                Utc::now(),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let Some(home) = crate::paths::user_home_dir() else {
+                return Vec::new();
+            };
+            let roots = crate::orphans::default_app_roots(&home);
+            crate::orphans::discover_orphan_residue(&home, &roots, cancel, Utc::now())
+        }
+    }
+
+    fn add_discovered_items<F>(
+        &self,
+        discovered: Vec<ScanItem>,
+        phase: String,
+        items: &mut Vec<ScanItem>,
+        seen: &mut HashSet<PathBuf>,
+        bytes_found: &mut u64,
+        on_progress: &mut ProgressThrottle<F>,
+        ctx: &mut ScanContext,
+    ) where
+        F: FnMut(ScanProgress),
+    {
+        for item in discovered {
+            if ctx.past_deadline() {
+                break;
+            }
+            if is_protected_system_path(&item.path)
+                || ctx.excluded(&item.path)
+                || !seen.insert(item.path.clone())
+            {
+                continue;
+            }
+            *bytes_found += item.size_bytes;
+            let current_path = item.path.clone();
+            items.push(item);
+            on_progress.emit(
+                ctx.progress(phase.clone(), Some(current_path), items.len(), *bytes_found),
+                false,
+            );
+        }
     }
 
     fn tag_agent_items(&self, report: &mut ScanReport) {
@@ -216,73 +473,110 @@ impl Scanner {
         large_files: &mut Vec<crate::large_files::LargeFileEntry>,
         on_progress: &mut ProgressThrottle<F>,
         cancel: &AtomicBool,
+        ctx: &mut ScanContext,
     ) -> bool
     where
         F: FnMut(ScanProgress),
     {
         let rules = project_rules();
-        let max_depth = 8;
+        let max_depth = ctx.max_depth;
+        let large_cfg = ctx.large_file;
+        // Clone the small config tables out of `ctx` so the walk closure can
+        // borrow them while the loop body mutates `ctx`.
+        let excludes = ctx.exclude_paths.clone();
+        let custom_rules = ctx.custom_rules.clone();
         let prune_roots: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+        let mut entries_seen = 0usize;
+        let mut large_files_full = false;
 
-        for entry in WalkDir::new(root)
+        for entry_result in WalkDir::new(root)
             .follow_links(false)
             .min_depth(1)
             .max_depth(max_depth)
             .into_iter()
             .filter_entry(|e| {
                 let path = e.path();
-                !should_skip_dir(path) && !is_under_prune_root(path, &prune_roots.borrow())
+                !is_excluded(path, &excludes)
+                    && !should_skip_dir(path)
+                    && !is_under_prune_root(path, &prune_roots.borrow())
             })
-            .filter_map(|e| e.ok())
         {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
+            if ctx.past_deadline() {
+                break;
+            }
+
+            let entry = match entry_result {
+                Ok(entry) => entry,
+                Err(err) => {
+                    ctx.record_error(err.path().unwrap_or(root), "walkdir", err.io_error());
+                    continue;
+                }
+            };
 
             let path = entry.path();
-            if is_protected_system_path(path) || is_inaccessible_path(path) {
+            if is_protected_system_path(path) {
+                continue;
+            }
+            if is_inaccessible_path(path) {
+                ctx.record_error(path, "inaccessible", None);
                 continue;
             }
 
             let file_name = entry.file_name().to_str().unwrap_or_default();
             maybe_record_agent_root(path, file_name, agent_roots);
 
-            if entry.file_type().is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    crate::large_files::consider_large_file(
-                        path,
-                        &meta,
-                        entry.depth(),
-                        large_files,
-                    );
+            if entry.file_type().is_file() && !large_files_full {
+                match entry.metadata() {
+                    Ok(meta) => {
+                        // Stop this branch once the collector reports it is full.
+                        if crate::large_files::consider_large_file_with(
+                            path,
+                            &meta,
+                            entry.depth(),
+                            large_files,
+                            &large_cfg,
+                        ) {
+                            large_files_full = true;
+                        }
+                    }
+                    Err(err) => {
+                        // walkdir::DirEntry::metadata() yields a walkdir::Error.
+                        ctx.record_error(path, "metadata", err.io_error())
+                    }
                 }
             }
 
-            if entry.depth() > 0 && entry.depth() % 5 == 0 {
+            // Count + time dual reporting: a count tick, then the throttle
+            // applies the 300ms time gate.
+            entries_seen += 1;
+            if entries_seen % PROGRESS_ENTRY_INTERVAL == 0 {
                 on_progress.emit(
-                    ScanProgress {
-                        phase: scan_phase_scanning_projects(lang),
-                        current_path: Some(path.to_path_buf()),
-                        items_found: items.len(),
-                        bytes_found: *bytes_found,
-                    },
+                    ctx.progress(
+                        scan_phase_scanning_projects(lang),
+                        Some(path.to_path_buf()),
+                        items.len(),
+                        *bytes_found,
+                    ),
                     false,
                 );
             }
 
             for rule in rules {
-                if !rule_matches_dir_name(file_name, rule) {
+                if ctx.rule_disabled(rule.description) {
                     continue;
                 }
-                if !rule_matches_parent(entry.path(), rule) {
+                if !rule_matches_dir_name(file_name, rule) || !rule_matches_parent(path, rule) {
                     continue;
                 }
-                let project_root = find_project_root(&path);
+                let project_root = find_project_root(path);
                 if !rule_matches_marker(project_root.as_deref(), rule) {
                     continue;
                 }
                 self.try_add_rule_path(
-                    &path,
+                    path,
                     project_root,
                     rule,
                     items,
@@ -292,7 +586,39 @@ impl Scanner {
                     sizes_truncated,
                     on_progress,
                     cancel,
+                    ctx,
                 );
+            }
+
+            // Custom rules run after built-ins so a built-in match wins the
+            // path via `seen` and a custom name can never duplicate a rule.
+            if entry.file_type().is_dir() && !ctx.rule_disabled(RuleDescription::R160) {
+                for custom in &custom_rules {
+                    if !custom_rule_matches(file_name, custom) {
+                        continue;
+                    }
+                    let rule = CleanupRule::project(
+                        "",
+                        TechStack::Other,
+                        RiskLevel::Caution,
+                        CleanupCategory::BuildCache,
+                        RuleDescription::R160,
+                    );
+                    self.try_add_rule_path(
+                        path,
+                        None,
+                        &rule,
+                        items,
+                        seen,
+                        Some(&prune_roots),
+                        bytes_found,
+                        sizes_truncated,
+                        on_progress,
+                        cancel,
+                        ctx,
+                    );
+                    break;
+                }
             }
         }
         true
@@ -307,21 +633,22 @@ impl Scanner {
         sizes_truncated: &mut bool,
         on_progress: &mut ProgressThrottle<F>,
         cancel: &AtomicBool,
+        ctx: &mut ScanContext,
     ) where
         F: FnMut(ScanProgress),
     {
         let path = &target.path;
-        if !path.exists() {
+        if ctx.rule_disabled(target.description) || !path.exists() {
             return;
         }
         let key = path.to_path_buf();
-        if seen.contains(&key) || is_protected_system_path(path) {
+        if seen.contains(&key) || is_protected_system_path(path) || ctx.excluded(path) {
             return;
         }
 
-        let (size, truncated) = dir_size(path, cancel);
+        let (size, truncated) = measured_size(path, cancel, ctx);
         *sizes_truncated |= truncated;
-        if size == 0 {
+        if size == 0 || ctx.past_deadline() {
             return;
         }
 
@@ -333,7 +660,7 @@ impl Scanner {
         seen.insert(key.clone());
         *bytes_found += size;
         items.push(ScanItem {
-            id: Uuid::new_v4().to_string(),
+            id: stable_item_id(path),
             path: key,
             name,
             size_bytes: size,
@@ -346,12 +673,12 @@ impl Scanner {
         });
 
         on_progress.emit(
-            ScanProgress {
-                phase: scan_phase_agent_sessions(resolve_language(self.settings.language)),
-                current_path: Some(path.to_path_buf()),
-                items_found: items.len(),
-                bytes_found: *bytes_found,
-            },
+            ctx.progress(
+                scan_phase_agent_sessions(resolve_language(self.settings.language)),
+                Some(path.to_path_buf()),
+                items.len(),
+                *bytes_found,
+            ),
             false,
         );
     }
@@ -360,7 +687,7 @@ impl Scanner {
         &self,
         path: &Path,
         project_root: Option<PathBuf>,
-        rule: &crate::settings::CleanupRule,
+        rule: &CleanupRule,
         items: &mut Vec<ScanItem>,
         seen: &mut HashSet<PathBuf>,
         prune_roots: Option<&RefCell<HashSet<PathBuf>>>,
@@ -368,21 +695,22 @@ impl Scanner {
         sizes_truncated: &mut bool,
         on_progress: &mut ProgressThrottle<F>,
         cancel: &AtomicBool,
+        ctx: &mut ScanContext,
     ) where
         F: FnMut(ScanProgress),
     {
-        if !path.exists() {
+        if ctx.rule_disabled(rule.description) || !path.exists() {
             return;
         }
         // Avoid canonicalize() — on macOS it can block on iCloud / network paths.
         let key = path.to_path_buf();
-        if seen.contains(&key) || is_protected_system_path(path) {
+        if seen.contains(&key) || is_protected_system_path(path) || ctx.excluded(path) {
             return;
         }
 
-        let (size, truncated) = dir_size(path, cancel);
+        let (size, truncated) = measured_size(path, cancel, ctx);
         *sizes_truncated |= truncated;
-        if size < MIN_SCAN_ITEM_BYTES {
+        if size < MIN_SCAN_ITEM_BYTES || ctx.past_deadline() {
             return;
         }
 
@@ -410,7 +738,7 @@ impl Scanner {
         }
         *bytes_found += size;
         items.push(ScanItem {
-            id: Uuid::new_v4().to_string(),
+            id: stable_item_id(path),
             path: key,
             name,
             size_bytes: size,
@@ -423,14 +751,27 @@ impl Scanner {
         });
 
         on_progress.emit(
-            ScanProgress {
-                phase: scan_phase_discovering(resolve_language(self.settings.language)),
-                current_path: Some(path.to_path_buf()),
-                items_found: items.len(),
-                bytes_found: *bytes_found,
-            },
+            ctx.progress(
+                scan_phase_discovering(resolve_language(self.settings.language)),
+                Some(path.to_path_buf()),
+                items.len(),
+                *bytes_found,
+            ),
             false,
         );
+    }
+}
+
+/// Resolve the size for a hit: reuse a previous measurement only when it is
+/// still valid, otherwise walk the directory (bounded by the global budget).
+fn measured_size(path: &Path, cancel: &AtomicBool, ctx: &mut ScanContext) -> (u64, bool) {
+    let (previous_size, scanned_at) = match &ctx.reuse {
+        Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at.clone()),
+        None => (None, None),
+    };
+    match reuse_previous_size(previous_size, parent_mtime(path), scanned_at) {
+        Some(size) => (size, false),
+        None => scan_dir_size(path, cancel, ctx),
     }
 }
 
@@ -446,16 +787,35 @@ fn is_inaccessible_path(path: &Path) -> bool {
     false
 }
 
-fn dir_size(path: &Path, cancel: &AtomicBool) -> (u64, bool) {
+/// Public wrapper kept for the other scan sources (`apps`, `orphans`,
+/// `system_caches`) which do not participate in the main scan's budget.
+pub(crate) fn dir_size(path: &Path, cancel: &AtomicBool) -> (u64, bool) {
     if path.is_file() {
         return (path.metadata().map(|m| m.len()).unwrap_or(0), false);
     }
-    dir_size_dir(path, cancel)
+    scan_dir_size_impl(path, cancel, None)
+}
+
+fn scan_dir_size(path: &Path, cancel: &AtomicBool, ctx: &mut ScanContext) -> (u64, bool) {
+    if path.is_file() {
+        return match path.metadata() {
+            Ok(meta) => (meta.len(), false),
+            Err(err) => {
+                ctx.record_error(path, "metadata", Some(&err));
+                (0, false)
+            }
+        };
+    }
+    scan_dir_size_impl(path, cancel, Some(ctx))
 }
 
 const DIR_SIZE_MAX_ENTRIES: usize = 100_000;
 
-fn dir_size_dir(root: &Path, cancel: &AtomicBool) -> (u64, bool) {
+fn scan_dir_size_impl(
+    root: &Path,
+    cancel: &AtomicBool,
+    mut ctx: Option<&mut ScanContext>,
+) -> (u64, bool) {
     let mut total = 0u64;
     let mut entries_seen = 0usize;
     let mut stack = vec![root.to_path_buf()];
@@ -464,12 +824,31 @@ fn dir_size_dir(root: &Path, cancel: &AtomicBool) -> (u64, bool) {
         if cancel.load(Ordering::Relaxed) {
             return (total, false);
         }
+        if let Some(c) = ctx.as_deref_mut() {
+            if c.past_deadline() {
+                return (total, false);
+            }
+        }
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(read_dir) => read_dir,
-            Err(_) => continue,
+            Err(err) => {
+                if let Some(c) = ctx.as_deref_mut() {
+                    c.record_error(&dir, "read_dir", Some(&err));
+                }
+                continue;
+            }
         };
 
-        for entry in read_dir.filter_map(|e| e.ok()) {
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if let Some(c) = ctx.as_deref_mut() {
+                        c.record_error(&dir, "read_dir_entry", Some(&err));
+                    }
+                    continue;
+                }
+            };
             entries_seen += 1;
             if entries_seen > DIR_SIZE_MAX_ENTRIES {
                 return (total, true);
@@ -478,7 +857,12 @@ fn dir_size_dir(root: &Path, cancel: &AtomicBool) -> (u64, bool) {
             let path = entry.path();
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
-                Err(_) => continue,
+                Err(err) => {
+                    if let Some(c) = ctx.as_deref_mut() {
+                        c.record_error(&path, "file_type", Some(&err));
+                    }
+                    continue;
+                }
             };
 
             if file_type.is_dir() {
@@ -487,7 +871,14 @@ fn dir_size_dir(root: &Path, cancel: &AtomicBool) -> (u64, bool) {
                 }
                 stack.push(path);
             } else if file_type.is_file() {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                match entry.metadata() {
+                    Ok(meta) => total += meta.len(),
+                    Err(err) => {
+                        if let Some(c) = ctx.as_deref_mut() {
+                            c.record_error(&path, "metadata", Some(&err));
+                        }
+                    }
+                }
             } else if file_type.is_symlink() {
                 if let Ok(meta) = entry.metadata() {
                     total += meta.len();
@@ -501,6 +892,102 @@ fn dir_size_dir(root: &Path, cancel: &AtomicBool) -> (u64, bool) {
 
 fn should_skip_dir(path: &Path) -> bool {
     crate::paths::is_scan_skip_dir(path)
+}
+
+/// Build a conservative reuse cache. Any mismatch in the scan-root set makes
+/// the whole previous report unusable for reuse.
+fn build_reuse_cache(last: Option<ScanReport>, roots: &HashSet<PathBuf>) -> Option<ReuseCache> {
+    let last = last?;
+    let last_roots: HashSet<PathBuf> = last.roots_scanned.iter().cloned().collect();
+    if last_roots != *roots {
+        return None;
+    }
+    Some(ReuseCache {
+        sizes: last
+            .items
+            .iter()
+            .map(|item| (item.path.clone(), item.size_bytes))
+            .collect(),
+        scanned_at: last.scanned_at,
+    })
+}
+
+fn parent_mtime(path: &Path) -> Option<DateTime<Utc>> {
+    let parent = path.parent()?;
+    let modified = std::fs::metadata(parent).ok()?.modified().ok()?;
+    Some(DateTime::<Utc>::from(modified))
+}
+
+/// Conservative incremental reuse: the path must have been measured before
+/// and its parent directory must not have been written since the last scan.
+/// `None` means "recompute". Kept pure so path/mtime changes are unit-testable.
+fn reuse_previous_size(
+    previous_size: Option<u64>,
+    parent_mtime: Option<DateTime<Utc>>,
+    scanned_at: Option<DateTime<Utc>>,
+) -> Option<u64> {
+    let size = previous_size?;
+    let (mtime, at) = (parent_mtime?, scanned_at?);
+    (mtime <= at).then_some(size)
+}
+
+fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
+    excludes.iter().any(|exclude| path.starts_with(exclude))
+}
+
+fn disabled_rule_set(ids: &[String]) -> HashSet<RuleDescription> {
+    let normalized: HashSet<String> = ids.iter().map(|id| id.trim().to_uppercase()).collect();
+    RuleDescription::ALL
+        .iter()
+        .copied()
+        .filter(|description| normalized.contains(&description.id()))
+        .collect()
+}
+
+/// Drop custom rules whose name is already a built-in project rule so a custom
+/// entry can never shadow or duplicate a built-in rule.
+pub(crate) fn effective_custom_rules(
+    customs: &[CustomRule],
+    rules: &[CleanupRule],
+) -> Vec<CustomRule> {
+    let builtin: HashSet<String> = rules
+        .iter()
+        .filter(|rule| rule.relative_prefix.is_none())
+        .map(|rule| rule.relative.to_lowercase())
+        .collect();
+    customs
+        .iter()
+        .filter(|custom| !builtin.contains(&custom.normalized()))
+        .cloned()
+        .collect()
+}
+
+fn custom_rule_matches(file_name: &str, custom: &CustomRule) -> bool {
+    let normalized = custom.normalized();
+    !normalized.is_empty() && file_name.to_lowercase() == normalized
+}
+
+/// Stable id derived solely from the normalized path, so re-scanning the same
+/// directory preserves `selected_item_ids` across sessions.
+fn stable_item_id(path: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let key = normalize_path_for_id(path);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("p{:016x}", hasher.finish())
+}
+
+fn normalize_path_for_id(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(|c| c == '/' || c == '\\');
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.replace('\\', "/").to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
 }
 
 /// True when `path` is a strict descendant of a directory already matched as a cleanup item.
@@ -569,6 +1056,53 @@ pub fn rule_matches_marker(project_root: Option<&Path>, rule: &CleanupRule) -> b
     } else {
         root.join(marker).exists()
     }
+}
+
+/// Fail-closed symlink check shared by the system-level scan sources
+/// (`orphans`, `system_caches`). An unreadable path counts as a link so a
+/// scan location is never followed into somewhere else on disk.
+pub(crate) fn is_symlink_or_unreadable(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+}
+
+/// Newest modification time inside `root`, bounded in depth and entry count.
+/// `None` means "unknown", which callers must treat as "do not pre-select",
+/// never as "old" (same rule as rind's `Size::Unknown`).
+pub(crate) fn latest_change_bounded(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Option<DateTime<Utc>> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    let mut latest: Option<DateTime<Utc>> = None;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for entry in read.filter_map(|e| e.ok()) {
+            seen += 1;
+            if seen > max_entries {
+                return None;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return None;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(modified) = meta.modified() {
+                let at = DateTime::<Utc>::from(modified);
+                latest = Some(latest.map_or(at, |l| l.max(at)));
+            }
+            if meta.is_dir() && depth + 1 < max_depth {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    latest
 }
 
 fn last_modified(path: &Path) -> Option<DateTime<Utc>> {
@@ -665,7 +1199,11 @@ fn has_glob(dir: &Path, pattern: &str) -> bool {
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .any(|e| e.path().extension().is_some_and(|x| ext.trim_start_matches('.') == x.to_string_lossy()))
+        .any(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| ext.trim_start_matches('.') == x.to_string_lossy())
+        })
 }
 
 #[cfg(test)]
@@ -697,10 +1235,233 @@ mod tests {
             item("/other/node_modules"),
             item("/other/node_modules/.cache"),
         ]);
-        let paths: Vec<_> = kept.iter().map(|i| i.path.to_string_lossy().to_string()).collect();
+        let paths: Vec<_> = kept
+            .iter()
+            .map(|i| i.path.to_string_lossy().to_string())
+            .collect();
         assert_eq!(
             paths,
-            vec!["/other/node_modules".to_string(), "/proj/target".to_string()]
+            vec![
+                "/other/node_modules".to_string(),
+                "/proj/target".to_string()
+            ]
         );
+    }
+
+    #[test]
+    fn stable_item_ids_are_deterministic_and_path_scoped() {
+        let a = Path::new("/Users/me/project/target");
+        let b = Path::new("/Users/me/project/node_modules");
+        assert_eq!(stable_item_id(a), stable_item_id(a));
+        assert_eq!(
+            stable_item_id(a),
+            stable_item_id(Path::new("/Users/me/project/target/"))
+        );
+        assert_ne!(stable_item_id(a), stable_item_id(b));
+        assert!(stable_item_id(a).starts_with('p'));
+    }
+
+    #[test]
+    fn reuse_requires_matching_path_and_stable_parent_mtime() {
+        use chrono::{Duration, TimeZone, Utc as Utc2};
+        let at = Utc2.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+        let older = at - Duration::days(1);
+        let newer = at + Duration::days(1);
+
+        // No previous measurement (path changed / new path) -> recompute.
+        assert_eq!(reuse_previous_size(None, Some(older), Some(at)), None);
+        // Parent written after the previous scan -> recompute (mtime changed).
+        assert_eq!(reuse_previous_size(Some(42), Some(newer), Some(at)), None);
+        // Unknown parent mtime or missing scan timestamp -> recompute.
+        assert_eq!(reuse_previous_size(Some(42), None, Some(at)), None);
+        assert_eq!(reuse_previous_size(Some(42), Some(older), None), None);
+        // Unchanged parent -> reuse the measured size.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(older), Some(at)),
+            Some(42)
+        );
+        assert_eq!(reuse_previous_size(Some(42), Some(at), Some(at)), Some(42));
+    }
+
+    #[test]
+    fn exclude_paths_match_component_prefixes() {
+        let excludes = vec![PathBuf::from("/Users/me/Projects/secret")];
+        assert!(is_excluded(
+            Path::new("/Users/me/Projects/secret/target"),
+            &excludes
+        ));
+        assert!(!is_excluded(
+            Path::new("/Users/me/Projects/secret-other/target"),
+            &excludes
+        ));
+        assert!(!is_excluded(Path::new("/Users/me/Projects"), &excludes));
+    }
+
+    #[test]
+    fn custom_rule_name_match_is_case_insensitive() {
+        let custom = CustomRule {
+            name: "My-Cache".into(),
+        };
+        assert!(custom_rule_matches("my-cache", &custom));
+        assert!(custom_rule_matches("MY-CACHE", &custom));
+        assert!(!custom_rule_matches("my-cache2", &custom));
+        assert!(!custom_rule_matches("", &custom));
+    }
+
+    #[test]
+    fn disabled_rule_ids_disable_only_listed_rules() {
+        let disabled = disabled_rule_set(&["r001".into(), "R160".into(), "  R015 ".into()]);
+        assert!(disabled.contains(&RuleDescription::R001));
+        assert!(disabled.contains(&RuleDescription::R160));
+        assert!(disabled.contains(&RuleDescription::R015));
+        assert!(!disabled.contains(&RuleDescription::R002));
+        assert!(!disabled.contains(&RuleDescription::R159));
+    }
+
+    /// Settings for an end-to-end scan of a temp tree. Global caches are
+    /// disabled by id so the test never reads the real user home.
+    fn test_settings(root: &Path) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.include_system_cleanup = false;
+        settings.include_agent_heuristics = false;
+        settings.scan_paths = vec![root.to_path_buf()];
+        settings.disabled_rule_ids = crate::settings::global_cache_rules()
+            .iter()
+            .map(|rule| rule.description.id())
+            .collect();
+        settings
+    }
+
+    fn big_file(path: &Path) {
+        std::fs::write(path, vec![0u8; 2 * 1024 * 1024]).unwrap();
+    }
+
+    #[test]
+    fn custom_rules_emit_a_caution_item_with_r160() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let junk = project.join("MyJunk");
+        std::fs::create_dir_all(&junk).unwrap();
+        big_file(&junk.join("blob"));
+
+        let mut settings = test_settings(&project);
+        settings.custom_rules = vec![CustomRule {
+            name: "myjunk".into(),
+        }];
+        let report = Scanner::new(settings).scan(|_| {});
+
+        let hit = report.items.iter().find(|i| i.path == junk);
+        assert!(
+            hit.is_some(),
+            "items: {:?}",
+            report.items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+        let hit = hit.unwrap();
+        assert_eq!(hit.description, RuleDescription::R160);
+        assert_eq!(hit.risk, RiskLevel::Caution);
+        assert_eq!(hit.category, CleanupCategory::BuildCache);
+    }
+
+    #[test]
+    fn disabled_rule_id_suppresses_a_matching_project_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let node_modules = project.join("node_modules");
+        std::fs::create_dir_all(node_modules.join("nested")).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        big_file(&node_modules.join("nested/file"));
+
+        let control = Scanner::new(test_settings(&project)).scan(|_| {});
+        assert!(control.items.iter().any(|i| i.path == node_modules));
+
+        let mut settings = test_settings(&project);
+        settings.disabled_rule_ids.push("R002".into());
+        let disabled = Scanner::new(settings).scan(|_| {});
+        assert!(!disabled.items.iter().any(|i| i.path == node_modules));
+    }
+
+    #[test]
+    fn exclude_paths_prevent_hits_under_a_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let allowed = project.join("allowed/target");
+        let blocked = project.join("blocked/target");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        big_file(&allowed.join("a"));
+        big_file(&blocked.join("b"));
+
+        let mut settings = test_settings(&project);
+        settings.exclude_paths = vec![project.join("blocked")];
+        let report = Scanner::new(settings).scan(|_| {});
+        assert!(report.items.iter().any(|i| i.path == allowed));
+        assert!(!report.items.iter().any(|i| i.path == blocked));
+    }
+
+    #[test]
+    fn item_ids_are_stable_across_repeated_scans() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let node_modules = project.join("node_modules");
+        std::fs::create_dir_all(&node_modules).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        big_file(&node_modules.join("f"));
+
+        let settings = test_settings(&project);
+        let first = Scanner::new(settings.clone()).scan(|_| {});
+        let second = Scanner::new(settings).scan(|_| {});
+        let a = first.items.iter().find(|i| i.path == node_modules).unwrap();
+        let b = second
+            .items
+            .iter()
+            .find(|i| i.path == node_modules)
+            .unwrap();
+        assert_eq!(a.id, b.id, "re-scan must preserve selected_item_ids");
+        assert!(!a.id.is_empty());
+    }
+
+    #[test]
+    fn past_deadline_latches_budget_exceeded() {
+        let mut ctx = ScanContext {
+            started: Instant::now() - Duration::from_secs(10),
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            max_depth: 8,
+            large_file: crate::large_files::LargeFileConfig::default(),
+            errors: Vec::new(),
+            budget_exceeded: false,
+            disabled_rules: HashSet::new(),
+            exclude_paths: Vec::new(),
+            reuse: None,
+            custom_rules: Vec::new(),
+            roots_done: 0,
+            roots_total: 0,
+        };
+        assert!(!ctx.budget_exceeded);
+        assert!(ctx.past_deadline());
+        assert!(ctx.budget_exceeded, "deadline must latch the flag");
+        assert!(ctx.past_deadline());
+    }
+
+    #[test]
+    fn scan_errors_are_capped_to_avoid_report_bloat() {
+        let mut ctx = ScanContext {
+            started: Instant::now(),
+            deadline: None,
+            max_depth: 8,
+            large_file: crate::large_files::LargeFileConfig::default(),
+            errors: Vec::new(),
+            budget_exceeded: false,
+            disabled_rules: HashSet::new(),
+            exclude_paths: Vec::new(),
+            reuse: None,
+            custom_rules: Vec::new(),
+            roots_done: 0,
+            roots_total: 0,
+        };
+        for _ in 0..MAX_SCAN_ERRORS + 25 {
+            ctx.record_error(Path::new("/tmp/unreadable"), "read_dir", None);
+        }
+        assert_eq!(ctx.errors.len(), MAX_SCAN_ERRORS);
     }
 }

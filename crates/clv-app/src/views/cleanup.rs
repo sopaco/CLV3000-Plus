@@ -1,12 +1,13 @@
-use crate::app::state::{AppStore, CleanupFilter};
+use crate::app::state::{AppStore, CleanupScope, CleanupViewStats};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::{colors, corner_md};
-use clv_core::{ScanItem};
-use gpui_kit::{ScrollStrategy, Subscription, UniformListScrollHandle};
+use crate::theme::{colors, corner_md, corner_sm};
+use crate::ui::SearchInput;
+use clv_core::{CleanupBucket, CleanupHistoryRecord, Language, ScanItem};
+use gpui_kit::component::Icon;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::Icon;
+use gpui_kit::{ScrollStrategy, Stateful, UniformListScrollHandle};
 use std::path::Path;
 
 /// Virtualized row slot — card body + gap between rows.
@@ -17,8 +18,7 @@ const CLEANUP_PATH_ROW_H: f32 = 36.;
 pub struct CleanupView {
     store: Entity<AppStore>,
     scroll_handle: UniformListScrollHandle,
-    search_input: Option<Entity<InputState>>,
-    _search_subscription: Option<Subscription>,
+    search_input: Option<SearchInput>,
 }
 
 impl CleanupView {
@@ -27,7 +27,6 @@ impl CleanupView {
             store,
             scroll_handle: UniformListScrollHandle::new(),
             search_input: None,
-            _search_subscription: None,
         }
     }
 
@@ -36,12 +35,14 @@ impl CleanupView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let placeholder = self.store.read(cx).i18n().cleanup_search_placeholder();
+        let i18n = self.store.read(cx).i18n();
+        let placeholder = i18n.cleanup_search_placeholder();
+        let lang = i18n.lang;
         let store = self.store.clone();
         ui::ensure_search_input(
             &mut self.search_input,
-            &mut self._search_subscription,
             placeholder,
+            lang,
             window,
             cx,
             move |view, value, cx| {
@@ -51,6 +52,16 @@ impl CleanupView {
                 view.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             },
         )
+    }
+
+    /// Reset scope, safety toggle and search field as one action. Dropping the
+    /// cached `SearchInput` makes `ensure_search_input` rebuild an empty one on
+    /// the next frame; its subscription detaches with it (RAII). Without this,
+    /// a "reset" would silently leave the old query visible in the text field.
+    fn reset_filters(&mut self, store: &Entity<AppStore>, cx: &mut Context<Self>) {
+        self.search_input = None;
+        store.update(cx, |s, cx| s.reset_cleanup_filters(cx));
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn render_row(
@@ -72,116 +83,114 @@ impl CleanupView {
         let cb_id = eid(format!("cb-{id}"));
         let exp_id = eid(format!("exp-{id}"));
         let path_id = eid(format!("path-{id}"));
+        let row_id = eid(format!("row-{id}"));
 
-        div()
-            .w_full()
-            .h(px(CLEANUP_ROW_H))
-            .pb_3()
-            .child(
+        div().w_full().h(px(CLEANUP_ROW_H)).pb_3().child(
+            ui::ctx_menu(
                 ui::card()
+                    .id(row_id)
                     .w_full()
                     .h(px(CLEANUP_CARD_H))
                     .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_2(),
+                &item_path,
+                i18n,
+            )
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_3()
                     .child(
-                        h_flex()
-                            .items_start()
-                            .gap_3()
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .h(px(CLEANUP_PATH_ROW_H))
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
+                                Checkbox::new(cb_id)
+                                    .checked(selected)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener({
+                                        let id = id.clone();
+                                        let store = store.clone();
+                                        move |_, checked, _, cx| {
+                                            let selected = *checked;
+                                            store.update(cx, |s, _| {
+                                                s.set_item_selected(&id, selected);
+                                            });
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .min_h(px(CLEANUP_PATH_ROW_H))
                                     .items_center()
-                                    .justify_center()
-                                    .h(px(CLEANUP_PATH_ROW_H))
+                                    .gap_3()
+                                    .child(clickable_folder_path(path_id, &item_path, path_display))
                                     .child(
-                                        Checkbox::new(cb_id)
-                                            .checked(selected)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener({
-                                                let id = id.clone();
-                                                let store = store.clone();
-                                                move |_, checked, _, cx| {
-                                                    let selected = *checked;
-                                                    store.update(cx, |s, _| {
-                                                        s.set_item_selected(&id, selected);
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            })),
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_base()
+                                            .text_color(colors::accent_blue())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(item.size_human()),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                h_flex()
+                                    .gap_2()
+                                    .child(ui::risk_badge(item.risk, lang))
                                     .child(
-                                        h_flex()
-                                            .min_h(px(CLEANUP_PATH_ROW_H))
-                                            .items_center()
-                                            .gap_3()
-                                            .child(clickable_folder_path(
-                                                path_id,
-                                                &item_path,
-                                                path_display,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_base()
-                                                    .text_color(colors::accent_blue())
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(item.size_human()),
-                                            ),
+                                        div()
+                                            .text_base()
+                                            .text_color(colors::text_muted())
+                                            .child(i18n::tech_stack_label(lang, item.stack)),
                                     )
                                     .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .child(ui::risk_badge(item.risk, lang))
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .text_color(colors::text_muted())
-                                                    .child(i18n::tech_stack_label(lang, item.stack)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .text_color(colors::text_muted())
-                                                    .child(i18n::scan_category_label(lang, item.category)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .h(px(CLEANUP_PATH_ROW_H))
-                                    .child(
-                                        ui::std_button(Button::new(exp_id).ghost().label(i18n.details()))
-                                            .on_click(cx.listener({
-                                                let ok_text = i18n.dialog_ok();
-                                                move |_, _, window, cx| {
-                                                    open_item_detail_dialog(
-                                                        window,
-                                                        cx,
-                                                        ok_text,
-                                                        &item_name,
-                                                        &item_description,
-                                                        &item_path,
-                                                    );
-                                                }
-                                            })),
+                                        div()
+                                            .text_base()
+                                            .text_color(colors::text_muted())
+                                            .child(i18n::scan_category_label(lang, item.category)),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .h(px(CLEANUP_PATH_ROW_H))
+                            .child(
+                                ui::std_button(Button::new(exp_id).ghost().label(i18n.details()))
+                                    .on_click(cx.listener({
+                                        let ok_text = i18n.dialog_ok();
+                                        move |_, _, window, cx| {
+                                            open_item_detail_dialog(
+                                                window,
+                                                cx,
+                                                ok_text,
+                                                &item_name,
+                                                &item_description,
+                                                &item_path,
+                                            );
+                                        }
+                                    })),
+                            ),
                     ),
-            )
+            ),
+        )
     }
 }
 
@@ -191,9 +200,21 @@ impl Render for CleanupView {
         let store_ref = self.store.read(cx);
         let i18n = store_ref.i18n();
         let lang = store_ref.language();
-        let indices = store_ref.filtered_indices();
-        let selected_bytes = store_ref.selected_bytes();
-        let selected_count = store_ref.selected_count();
+        // One pass feeds every number on this page, so counts, list, selection
+        // summary and the cleanup CTA can never disagree with each other.
+        let CleanupViewStats {
+            indices,
+            scope_counts: counts,
+            selected_count,
+            selected_bytes,
+            hidden_selected_count,
+            protected_hidden_count,
+        } = store_ref.cleanup_view_stats();
+        let has_active_filters = store_ref.has_active_cleanup_filters();
+        let cleanable_all_count = store_ref.cleanable_selected_summary().0;
+        let has_query = !store_ref.search_query.trim().is_empty();
+        let active_scope = store_ref.cleanup_scope;
+        let safe_only = store_ref.safe_only;
         let has_report = store_ref.last_report.is_some();
         let scanning = store_ref.scanning;
         let cleaning = store_ref.cleaning;
@@ -202,10 +223,17 @@ impl Render for CleanupView {
             .last_report
             .as_ref()
             .is_some_and(|r| r.sizes_truncated);
-        let counts = store_ref.cleanup_filter_counts();
+        // Most recent cleanup record drives the "view failure details" entry.
+        let last_failure = store_ref.cleanup_history.records.last().cloned();
+        let has_failure_details = last_failure
+            .as_ref()
+            .is_some_and(|r| r.failed_count > 0 || r.protected_count > 0);
         let store = self.store.clone();
         let count = indices.len();
         let scroll_handle = self.scroll_handle.clone();
+        let scope_hint = active_scope
+            .bucket()
+            .map(|bucket| i18n::cleanup_scope_hint(lang, bucket));
 
         div()
             .size_full()
@@ -213,70 +241,68 @@ impl Render for CleanupView {
             .min_h_0()
             .child(
                 div()
-                    .w(px(200.))
+                    .w(px(216.))
                     .h_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .p_3()
                     .gap_1()
                     .bg(colors::bg_sidebar())
+                    .overflow_y_scrollbar()
                     .child(
-                        div()
+                        h_flex()
+                            .w_full()
                             .px_2()
                             .pb_2()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors::text_muted())
-                            .child(i18n.filter_label()),
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::text_muted())
+                                    .child(i18n.filter_label()),
+                            )
+                            .when(has_active_filters, |row| {
+                                let store = store.clone();
+                                row.child(
+                                    div()
+                                        .id("filter-reset")
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(colors::accent_blue())
+                                        .cursor_pointer()
+                                        .child(i18n.filter_reset())
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.reset_filters(&store, cx);
+                                        })),
+                                )
+                            }),
                     )
-                    .child(filter_btn(
-                        "filter-all",
-                        i18n.filter_with_count(i18n.filter_all(), counts[0]),
-                        CleanupFilter::All,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    ))
-                    .child(filter_btn(
-                        "filter-safe",
-                        i18n.filter_with_count(i18n.filter_safe(), counts[1]),
-                        CleanupFilter::SafeOnly,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    ))
-                    .child(filter_btn(
-                        "filter-project",
-                        i18n.filter_with_count(i18n.filter_project(), counts[2]),
-                        CleanupFilter::ProjectBuildCache,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    ))
-                    .child(filter_btn(
-                        "filter-shared",
-                        i18n.filter_with_count(i18n.filter_shared(), counts[3]),
-                        CleanupFilter::SharedToolCache,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    ))
-                    .child(filter_btn(
-                        "filter-dev-env",
-                        i18n.filter_with_count(i18n.filter_dev_env(), counts[4]),
-                        CleanupFilter::DevEnvironment,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    ))
-                    .child(filter_btn(
-                        "filter-ai",
-                        i18n.filter_with_count(i18n.filter_ai(), counts[5]),
-                        CleanupFilter::AiGenerated,
-                        &store,
-                        &self.scroll_handle,
-                        cx,
-                    )),
+                    .child(filter_group_label(i18n.filter_scope_label()))
+                    .children(
+                        CleanupScope::ORDER
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &scope)| {
+                                filter_row(
+                                    scope,
+                                    scope_label(&i18n, lang, scope),
+                                    counts[index],
+                                    scope == active_scope,
+                                    &store,
+                                    &scroll_handle,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .child(filter_group_label(i18n.filter_safety_label()))
+                    .child(safety_toggle(&i18n, safe_only, &store, &scroll_handle))
+                    .child(div().flex_1().min_h(px(12.)))
+                    .when(protected_hidden_count > 0, |sidebar| {
+                        sidebar.child(protected_note(&i18n, protected_hidden_count))
+                    }),
             )
             .child(ui::panel_divider().h_full().w(px(1.)))
             .child(
@@ -304,30 +330,38 @@ impl Render for CleanupView {
                                             .items_center()
                                             .min_w_0()
                                             .child(
-                                                ui::ghost_pill("select-all", i18n.select_all(), false, cx).on_click(
-                                                    cx.listener({
-                                                        let store = store.clone();
-                                                        move |_, _, _, cx| {
-                                                            store.update(cx, |s, _| {
-                                                                s.select_all_filtered(true);
-                                                            });
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                ),
+                                                ui::ghost_pill(
+                                                    "select-all",
+                                                    i18n.select_all_visible(),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener({
+                                                    let store = store.clone();
+                                                    move |_, _, _, cx| {
+                                                        store.update(cx, |s, _| {
+                                                            s.select_all_filtered(true);
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                })),
                                             )
                                             .child(
-                                                ui::ghost_pill("deselect-all", i18n.deselect_all(), false, cx).on_click(
-                                                    cx.listener({
-                                                        let store = store.clone();
-                                                        move |_, _, _, cx| {
-                                                            store.update(cx, |s, _| {
-                                                                s.select_all_filtered(false);
-                                                            });
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                ),
+                                                ui::ghost_pill(
+                                                    "deselect-all",
+                                                    i18n.deselect_all_visible(),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener({
+                                                    let store = store.clone();
+                                                    move |_, _, _, cx| {
+                                                        store.update(cx, |s, _| {
+                                                            s.select_all_filtered(false);
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                })),
                                             )
                                             .child(
                                                 div()
@@ -337,7 +371,10 @@ impl Render for CleanupView {
                                                     .text_color(colors::text_secondary())
                                                     .truncate()
                                                     .child(if has_report {
-                                                        i18n.items_selected_summary(count, selected_count)
+                                                        i18n.items_selected_summary(
+                                                            count,
+                                                            selected_count,
+                                                        )
                                                     } else {
                                                         i18n.not_scanned_yet().to_string()
                                                     }),
@@ -350,7 +387,11 @@ impl Render for CleanupView {
                                             .child(
                                                 ui::action_button(
                                                     "rescan",
-                                                    if has_report { i18n.rescan() } else { i18n.start_scan() },
+                                                    if has_report {
+                                                        i18n.rescan()
+                                                    } else {
+                                                        i18n.start_scan()
+                                                    },
                                                     Some(ui::ACTION_SCAN),
                                                     true,
                                                     cx,
@@ -371,36 +412,20 @@ impl Render for CleanupView {
                                                     true,
                                                     cx,
                                                 )
-                                                .disabled(selected_count == 0 || cleaning || !has_report)
+                                                .disabled(
+                                                    selected_count == 0 || cleaning || !has_report,
+                                                )
                                                 .on_click({
                                                     let store = store.clone();
                                                     move |_, window, cx| {
-                                                        let bytes = store.read(cx).selected_bytes();
-                                                        let count = store.read(cx).selected_items().len();
-                                                        let i18n = store.read(cx).i18n();
-                                                        let store_confirm = store.clone();
-                                                        window.open_alert_dialog(cx, move |alert, _window, _cx| {
-                                                            alert
-                                                                .title(i18n.confirm_cleanup_title())
-                                                                .child(
-                                                                    i18n.confirm_cleanup_body(count, bytes),
-                                                                )
-                                                                .button_props(
-                                                                    DialogButtonProps::default()
-                                                                        .ok_text(i18n.dialog_ok())
-                                                                        .cancel_text(i18n.dialog_cancel())
-                                                                        .show_cancel(true),
-                                                                )
-                                                                .on_ok({
-                                                                    let store = store_confirm.clone();
-                                                                    move |_, _, cx| {
-                                                                        store.update(cx, |s, cx| {
-                                                                            s.run_cleanup(cx);
-                                                                        });
-                                                                        true
-                                                                    }
-                                                                })
-                                                        });
+                                                        open_cleanup_confirmation(
+                                                            window,
+                                                            cx,
+                                                            store.clone(),
+                                                            selected_count,
+                                                            selected_bytes,
+                                                            false,
+                                                        );
                                                     }
                                                 }),
                                             ),
@@ -410,97 +435,180 @@ impl Render for CleanupView {
                                 div()
                                     .w_full()
                                     .child(ui::std_input(Input::new(&search_input))),
-                            ),
+                            )
+                            .when(scope_hint.is_some(), |header| {
+                                header.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .items_center()
+                                        .rounded(corner_sm())
+                                        .bg(colors::accent_blue_bg())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors::text_secondary())
+                                                .child(scope_hint.unwrap_or_default()),
+                                        ),
+                                )
+                            }),
                     )
                     .child(ui::panel_divider())
-                    .child(
-                        ui::list_body(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .p_4()
-                                .when(!has_report && !scanning, |this| {
-                                    this.child(cleanup_scan_prompt(&store, &i18n, cx))
-                                })
-                                .when(!has_report && scanning, |this| {
-                                    let phase = store_ref.scan_phase.clone();
-                                    let found = store_ref.scan_items_found;
-                                    let bytes = store_ref.scan_bytes_found;
-                                    let path = store_ref.scan_current_path.clone();
-                                    this.flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(ui::empty_state_loading(
-                                            i18n.scanning_title(),
-                                            i18n.scan_progress_detail(
-                                                &phase,
-                                                found,
-                                                bytes,
-                                                path.as_deref(),
-                                            ),
-                                        ))
-                                })
-                                .when(has_report && count == 0, |this| {
-                                    this.flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(ui::empty_state(
-                                            ui::EMPTY_SCAN,
-                                            i18n.empty_filter_title(),
-                                            i18n.empty_filter_hint(),
-                                        ))
-                                })
-                                .when(has_report && count > 0, |this| {
-                                    let indices = indices.clone();
-                                    let store = store.clone();
-                                    let i18n = i18n;
-                                    this.child(ui::uniform_list_pane(
-                                        "cleanup-rows",
-                                        count,
-                                        scroll_handle,
+                    .child(ui::list_body(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .p_4()
+                            .when(!has_report && !scanning, |this| {
+                                this.child(cleanup_scan_prompt(&store, &i18n, cx))
+                            })
+                            .when(!has_report && scanning, |this| {
+                                let phase = store_ref.scan_phase.clone();
+                                let found = store_ref.scan_items_found;
+                                let bytes = store_ref.scan_bytes_found;
+                                let path = store_ref.scan_current_path.clone();
+                                this.flex().items_center().justify_center().child(
+                                    ui::empty_state_loading(
+                                        i18n.scanning_title(),
+                                        i18n.scan_progress_detail(
+                                            &phase,
+                                            found,
+                                            bytes,
+                                            path.as_deref(),
+                                        ),
+                                    ),
+                                )
+                            })
+                            .when(has_report && count == 0, |this| {
+                                this.flex().items_center().justify_center().child(
+                                    cleanup_empty_state(
+                                        &i18n,
+                                        has_query,
+                                        has_active_filters,
+                                        &store,
                                         cx,
-                                        move |this, visible_range, window, cx| {
-                                            visible_range
-                                                .filter_map(|ix| {
-                                                    let item_ix = *indices.get(ix)?;
-                                                    let item = this
-                                                        .store
-                                                        .read(cx)
-                                                        .last_report
-                                                        .as_ref()?
-                                                        .items
-                                                        .get(item_ix)
-                                                        .cloned()?;
-                                                    Some(this.render_row(
-                                                        &item,
-                                                        expert,
-                                                        &i18n,
-                                                        lang,
-                                                        store.clone(),
-                                                        window,
-                                                        cx,
-                                                    ))
-                                                })
-                                                .collect()
-                                        },
-                                    ))
-                                }),
-                        ),
-                    )
+                                    ),
+                                )
+                            })
+                            .when(has_report && count > 0, |this| {
+                                let indices = indices.clone();
+                                let store = store.clone();
+                                let i18n = i18n;
+                                this.child(ui::uniform_list_pane(
+                                    "cleanup-rows",
+                                    count,
+                                    scroll_handle,
+                                    cx,
+                                    move |this, visible_range, window, cx| {
+                                        visible_range
+                                            .filter_map(|ix| {
+                                                let item_ix = *indices.get(ix)?;
+                                                let item = this
+                                                    .store
+                                                    .read(cx)
+                                                    .last_report
+                                                    .as_ref()?
+                                                    .items
+                                                    .get(item_ix)
+                                                    .cloned()?;
+                                                Some(this.render_row(
+                                                    &item,
+                                                    expert,
+                                                    &i18n,
+                                                    lang,
+                                                    store.clone(),
+                                                    window,
+                                                    cx,
+                                                ))
+                                            })
+                                            .collect()
+                                    },
+                                ))
+                            }),
+                    ))
                     .child(ui::panel_divider())
                     .child(
                         h_flex()
                             .flex_shrink_0()
                             .p_4()
+                            .gap_3()
+                            .items_start()
                             .justify_between()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors::text_secondary())
-                                    .child(i18n.selected_summary(selected_count, selected_bytes)),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div().text_sm().text_color(colors::text_secondary()).child(
+                                            i18n.selected_summary(selected_count, selected_bytes),
+                                        ),
+                                    )
+                                    .when(has_failure_details, |col| {
+                                        let Some(record) = last_failure.clone() else {
+                                            return col;
+                                        };
+                                        col.child(
+                                            div()
+                                                .id("cleanup-view-failed")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::accent_blue())
+                                                .cursor_pointer()
+                                                .child(i18n.view_failed_details())
+                                                .on_click(move |_, window, cx| {
+                                                    open_failed_details_dialog(
+                                                        window, cx, &i18n, &record,
+                                                    );
+                                                }),
+                                        )
+                                    })
+                                    .when(
+                                        hidden_selected_count > 0 && cleanable_all_count > 0,
+                                        |col| {
+                                            col.child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(colors::warn_orange())
+                                                            .child(i18n.hidden_selection_hint(
+                                                                hidden_selected_count,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("cleanup-all-selected")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(colors::accent_blue())
+                                                            .cursor_pointer()
+                                                            .child(i18n.clean_all_selected())
+                                                            .on_click({
+                                                                let store = store.clone();
+                                                                move |_, window, cx| {
+                                                                    let (count, bytes) = store
+                                                                        .read(cx)
+                                                                        .cleanable_selected_summary(
+                                                                        );
+                                                                    open_cleanup_confirmation(
+                                                                        window,
+                                                                        cx,
+                                                                        store.clone(),
+                                                                        count,
+                                                                        bytes,
+                                                                        true,
+                                                                    );
+                                                                }
+                                                            }),
+                                                    ),
+                                            )
+                                        },
+                                    ),
                             )
                             .when(sizes_truncated, |row| {
                                 row.child(
@@ -547,6 +655,81 @@ fn open_item_detail_dialog(
                             .child(path.clone()),
                     ),
             )
+            .button_props(DialogButtonProps::default().ok_text(ok_text))
+            .on_ok(|_, _, _| true)
+    });
+}
+
+/// Informational dialog listing the failed / OS-protected items of the most
+/// recent cleanup, so a one-line "N failed" status can be diagnosed.
+fn open_failed_details_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    i18n: &I18n,
+    record: &CleanupHistoryRecord,
+) {
+    let title = i18n.cleanup_failed_details_title();
+    let ok_text = i18n.dialog_ok();
+    let failed_section = i18n.cleanup_failed_section(record.failed_count);
+    let protected_section = i18n.cleanup_protected_section(record.protected_count);
+    let no_failures = i18n.cleanup_no_failures();
+    let failed: Vec<(String, String)> = record
+        .failed
+        .iter()
+        .map(|item| (item.path.display().to_string(), item.reason.clone()))
+        .collect();
+    let failed_count = record.failed_count;
+    let protected_count = record.protected_count;
+
+    // `open_alert_dialog`'s builder is `Fn` (may run more than once), so the
+    // body is rebuilt on each call instead of cloning a `Div` element.
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let mut body = v_flex().gap_3();
+        if failed_count > 0 {
+            body = body.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors::text_primary())
+                    .child(failed_section.clone()),
+            );
+            for (path, reason) in &failed {
+                body = body.child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(colors::text_secondary())
+                                .child(path.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors::text_muted())
+                                .child(reason.clone()),
+                        ),
+                );
+            }
+        }
+        if protected_count > 0 {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors::warn_orange())
+                    .child(protected_section.clone()),
+            );
+        }
+        if failed_count == 0 && protected_count == 0 {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors::text_secondary())
+                    .child(no_failures),
+            );
+        }
+        alert
+            .title(title)
+            .child(body)
             .button_props(DialogButtonProps::default().ok_text(ok_text))
             .on_ok(|_, _, _| true)
     });
@@ -642,24 +825,256 @@ fn clickable_folder_path(
         .child(ui::middle_truncated_path(label))
 }
 
-fn filter_btn(
-    id: impl Into<SharedString>,
+// ── Clean-page filter sidebar ──────────────────────────────────────────────
+
+fn scope_label(i18n: &I18n, lang: Language, scope: CleanupScope) -> SharedString {
+    let bucket = match scope {
+        CleanupScope::All => return i18n.filter_all().into(),
+        CleanupScope::ProjectBuildCache => CleanupBucket::ProjectBuildCache,
+        CleanupScope::SharedToolCache => CleanupBucket::SharedToolCache,
+        CleanupScope::DevEnvironment => CleanupBucket::DevEnvironment,
+        CleanupScope::AiGenerated => CleanupBucket::AiGenerated,
+        CleanupScope::SystemCache => CleanupBucket::SystemCache,
+        CleanupScope::OrphanResidue => CleanupBucket::OrphanResidue,
+    };
+    i18n::cleanup_bucket_label(lang, bucket).into()
+}
+
+fn filter_group_label(text: impl Into<SharedString>) -> Div {
+    div()
+        .w_full()
+        .px_2()
+        .pt_3()
+        .pb_1()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors::text_muted())
+        .child(text.into())
+}
+
+/// A single scope row. Counts sit on the right so labels stay scannable, and
+/// the active row gets a tinted surface rather than a different button shape —
+/// the sidebar reads as one list, not eight competing pills.
+fn filter_row(
+    scope: CleanupScope,
     label: impl Into<SharedString>,
-    filter: CleanupFilter,
+    count: usize,
+    active: bool,
     store: &Entity<AppStore>,
     scroll_handle: &UniformListScrollHandle,
-    cx: &App,
-) -> Button {
-    let active = store.read(cx).cleanup_filter == filter;
-    let store = store.clone();
-    let scroll_handle = scroll_handle.clone();
-    let id: SharedString = id.into();
+) -> Stateful<Div> {
+    let id = eid(format!("filter-scope-{}", scope.index()));
     let label: SharedString = label.into();
-    ui::ghost_pill(id, label, active, cx).on_click(move |_, _, cx| {
-        store.update(cx, |s, cx| {
-            s.cleanup_filter = filter;
-            cx.notify();
+    let store = store.clone();
+    let handle = scroll_handle.clone();
+
+    let label_color = if count == 0 {
+        colors::text_muted()
+    } else if active {
+        colors::accent_blue()
+    } else {
+        colors::text_primary()
+    };
+    let count_color = if active {
+        colors::accent_blue()
+    } else {
+        colors::text_muted()
+    };
+
+    let row = h_flex()
+        .id(id)
+        .w_full()
+        .h(px(34.))
+        .px(px(10.))
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .rounded(corner_sm())
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_base()
+                .text_color(label_color)
+                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(count_color)
+                .child(count.to_string()),
+        )
+        .hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.55)))
+        .active(|s| s.bg(colors::accent_blue_bg_pressed().opacity(0.75)))
+        .on_click(move |_, _, cx| {
+            store.update(cx, |s, cx| {
+                s.cleanup_scope = scope;
+                cx.notify();
+            });
+            handle.scroll_to_item(0, ScrollStrategy::Top);
         });
-        scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-    })
+
+    if active {
+        row.bg(colors::accent_blue_bg())
+    } else {
+        row
+    }
+}
+
+/// Safety is a toggle, not a peer of the source scopes: it composes with
+/// whichever scope is selected instead of replacing it.
+fn safety_toggle(
+    i18n: &I18n,
+    safe_only: bool,
+    store: &Entity<AppStore>,
+    scroll_handle: &UniformListScrollHandle,
+) -> Div {
+    let store = store.clone();
+    let handle = scroll_handle.clone();
+    ui::soft_card()
+        .p_3()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_base()
+                        .text_color(colors::text_primary())
+                        .child(i18n.filter_safe_only()),
+                )
+                .child(
+                    Switch::new("cleanup-safe-only")
+                        .checked(safe_only)
+                        .cursor_pointer()
+                        .on_click(move |checked, _, cx| {
+                            let value = *checked;
+                            store.update(cx, |s, cx| {
+                                s.safe_only = value;
+                                cx.notify();
+                            });
+                            handle.scroll_to_item(0, ScrollStrategy::Top);
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(colors::text_muted())
+                .child(i18n.filter_safe_only_hint()),
+        )
+}
+
+/// Protected items are hidden outside expert mode by the scan predicate. Say
+/// so instead of letting "All" quietly mean "all except a few".
+fn protected_note(i18n: &I18n, count: usize) -> Div {
+    v_flex()
+        .px_2()
+        .pt_3()
+        .pb_1()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text_secondary())
+                .child(i18n.filter_protected_hidden(count)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors::text_muted())
+                .child(i18n.filter_protected_hint()),
+        )
+}
+
+fn cleanup_empty_state(
+    i18n: &I18n,
+    has_query: bool,
+    has_filters: bool,
+    store: &Entity<AppStore>,
+    cx: &Context<CleanupView>,
+) -> Div {
+    let (title, hint) = if has_query {
+        (i18n.empty_search_title(), i18n.empty_search_hint())
+    } else {
+        (i18n.empty_filter_title(), i18n.empty_filter_hint())
+    };
+    v_flex()
+        .items_center()
+        .gap_4()
+        .child(ui::empty_state(ui::EMPTY_SCAN, title, hint))
+        .when(has_filters, |col| {
+            let store = store.clone();
+            col.child(
+                div()
+                    .id("cleanup-reset-empty")
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded(corner_sm())
+                    .border_1()
+                    .border_color(colors::border())
+                    .bg(colors::bg_card())
+                    .text_base()
+                    .text_color(colors::accent_blue())
+                    .cursor_pointer()
+                    .child(i18n.filter_reset_filters())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.reset_filters(&store, cx);
+                    })),
+            )
+        })
+}
+
+/// Shared confirmation for both cleanup entry points. `all` selects the
+/// explicit "clean everything checked" action; the primary CTA always passes
+/// `false` so it only ever removes rows visible in the current view.
+fn open_cleanup_confirmation(
+    window: &mut Window,
+    cx: &mut App,
+    store: Entity<AppStore>,
+    count: usize,
+    bytes: u64,
+    all: bool,
+) {
+    let i18n = store.read(cx).i18n();
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        // The dialog builder is an `Fn` (it may run on every open), so the
+        // entity has to be cloned inside it before moving into `on_ok`.
+        let confirm_store = store.clone();
+        alert
+            .title(i18n.confirm_cleanup_title())
+            .child(if all {
+                i18n.confirm_cleanup_all_body(count, bytes)
+            } else {
+                i18n.confirm_cleanup_body(count, bytes)
+            })
+            // `button_props` must precede `on_ok` (gpui-kit resets callbacks).
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(i18n.dialog_ok())
+                    .cancel_text(i18n.dialog_cancel())
+                    .show_cancel(true),
+            )
+            .on_ok(move |_, _, cx| {
+                confirm_store.update(cx, |s, cx| {
+                    if all {
+                        s.run_cleanup_all(cx);
+                    } else {
+                        s.run_cleanup(cx);
+                    }
+                });
+                true
+            })
+    });
 }

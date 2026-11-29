@@ -1,5 +1,8 @@
 use super::state::AppStore;
+use crate::i18n::I18n;
 use crate::prelude::*;
+use crate::theme::{colors, corner};
+use gpui_kit::component::progress::Progress;
 
 /// Isolated scan/cleanup progress chrome. Progress ticks notify this view
 /// instead of `AppStore`, so the sidebar and page tree are not rebuilt at 5 Hz.
@@ -26,7 +29,13 @@ impl Render for ProgressHud {
         let cleanup_completed = store_ref.cleanup_completed;
         let cleanup_total = store_ref.cleanup_total;
         let cleanup_freed_bytes = store_ref.cleanup_freed_bytes;
+        let cleanup_pending = store_ref.settings.soft_delete;
         let cleanup_current_path = store_ref.cleanup_current_path.clone();
+        // App (AIM) scan has its own state so the user can cancel / see progress
+        // without the sidebar scanning flag lighting up.
+        let app_scanning = store_ref.app_scanning;
+        let app_scan_apps_found = store_ref.app_scan_apps_found;
+        let app_scan_current_path = store_ref.app_scan_current_path.clone();
         let store = self.store.clone();
 
         div()
@@ -48,12 +57,27 @@ impl Render for ProgressHud {
                     cx,
                 ))
             })
+            .when(app_scanning, |this| {
+                this.child(app_scan_progress_bar(
+                    &i18n,
+                    app_scan_apps_found,
+                    app_scan_current_path.as_deref(),
+                    {
+                        let store = store.clone();
+                        move |_, _, cx| {
+                            store.update(cx, |s, cx| s.cancel_app_scan(cx));
+                        }
+                    },
+                    cx,
+                ))
+            })
             .when(cleaning, |this| {
                 this.child(ui::cleanup_progress_bar(
                     &i18n,
                     cleanup_completed,
                     cleanup_total,
                     cleanup_freed_bytes,
+                    cleanup_pending,
                     cleanup_current_path.as_deref(),
                     {
                         let store = store.clone();
@@ -65,4 +89,63 @@ impl Render for ProgressHud {
                 ))
             })
     }
+}
+
+/// Inline progress for the on-demand AIM app scan. Mirrors the shared
+/// `inline_progress_bar` chrome but uses app-scan wording and its own cancel
+/// button wired to `cancel_app_scan`.
+fn app_scan_progress_bar(
+    i18n: &I18n,
+    apps_found: usize,
+    current_path: Option<&str>,
+    on_cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let accent = colors::accent_cyan();
+    let pct = (apps_found.min(60) as f32 / 60.0 * 100.0).min(99.0);
+    let detail = i18n.app_scan_progress_detail(apps_found, current_path);
+
+    ui::glass_card()
+        .mb_4()
+        .p_4()
+        .border_color(accent.opacity(0.35))
+        .child(
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(ui::loading_spinner(18., accent))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.app_scan_start_message()),
+                                ),
+                        )
+                        .child(
+                            ui::ghost_pill("app-scan-cancel", i18n.cancel(), false, cx)
+                                .on_click(on_cancel),
+                        ),
+                )
+                .child(
+                    Progress::new(SharedString::from("app-scan-cancel-progress"))
+                        .value(pct)
+                        .bg(accent)
+                        .h(px(8.))
+                        .rounded(corner()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors::text_secondary())
+                        .child(detail),
+                ),
+        )
 }

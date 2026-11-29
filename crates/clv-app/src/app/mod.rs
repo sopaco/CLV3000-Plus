@@ -4,17 +4,19 @@ pub mod state;
 
 use crate::i18n::I18n;
 use crate::prelude::*;
+use crate::theme::apply_theme;
 use crate::theme::colors;
+use crate::tray::take_scan_request;
 use crate::views::{
-    agent::AgentView, cleanup::CleanupView, dashboard::DashboardView,
+    agent::AgentView, apps::AppsView, cleanup::CleanupView, dashboard::DashboardView,
     large_files::LargeFilesView, onboarding::OnboardingView, process::ProcessView,
     settings::SettingsView, startup::StartupView,
 };
-use clv_core::load_settings;
-use gpui_kit::component::{notification::Notification, WindowExt};
+use clv_core::{ThemePreference, load_settings};
+use gpui_kit::Subscription;
+use gpui_kit::component::{WindowExt, notification::Notification};
 use hud::ProgressHud;
 use state::{AppPage, AppStore};
-use crate::tray::take_scan_request;
 
 pub struct ClvApp {
     store: Entity<AppStore>,
@@ -25,12 +27,15 @@ pub struct ClvApp {
     startup: Option<Entity<StartupView>>,
     process: Option<Entity<ProcessView>>,
     large_files: Option<Entity<LargeFilesView>>,
+    apps: Option<Entity<AppsView>>,
     settings: Option<Entity<SettingsView>>,
     onboarding: Option<Entity<OnboardingView>>,
+    /// Keeps the OS appearance watcher alive for the app's lifetime.
+    _theme_subscription: Subscription,
 }
 
 impl ClvApp {
-    pub fn new(window: &Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
         let store = cx.new(|cx| AppStore::new(settings, cx));
         let progress_hud = cx.new(|_| ProgressHud::new(store.clone()));
@@ -58,7 +63,21 @@ impl ClvApp {
         })
         .detach();
 
-        let _ = window;
+        // OS appearance flips (Windows: WM_SETTINGCHANGE/ImmersiveColorSet,
+        // macOS: effectiveAppearance change) land here. Only "follow system"
+        // re-resolves; explicit skins stay untouched. apply_theme reads the
+        // appearance live, and notifying the store re-renders every view that
+        // observes it — the same propagation the settings toggle relies on.
+        let theme_subscription = cx.observe_window_appearance(window, {
+            let store = store.clone();
+            move |_, _, cx| {
+                if store.read(cx).settings.theme == ThemePreference::System {
+                    apply_theme(ThemePreference::System, cx);
+                    store.update(cx, |_, cx| cx.notify());
+                }
+            }
+        });
+
         Self {
             store,
             progress_hud,
@@ -68,8 +87,10 @@ impl ClvApp {
             startup: None,
             process: None,
             large_files: None,
+            apps: None,
             settings: None,
             onboarding: None,
+            _theme_subscription: theme_subscription,
         }
     }
 
@@ -127,6 +148,15 @@ impl ClvApp {
         view
     }
 
+    fn apps(&mut self, cx: &mut Context<Self>) -> Entity<AppsView> {
+        if let Some(view) = &self.apps {
+            return view.clone();
+        }
+        let view = cx.new(|cx| AppsView::new(self.store.clone(), cx));
+        self.apps = Some(view.clone());
+        view
+    }
+
     fn settings_view(&mut self, cx: &mut Context<Self>) -> Entity<SettingsView> {
         if let Some(view) = &self.settings {
             return view.clone();
@@ -167,6 +197,12 @@ impl ClvApp {
         self.store.read(cx).page
     }
 
+    /// Strong handle to the app store, for registering global action
+    /// handlers that outlive any single view.
+    pub fn store_entity(&self) -> Entity<AppStore> {
+        self.store.clone()
+    }
+
     pub fn i18n(&self, cx: &App) -> I18n {
         self.store.read(cx).i18n()
     }
@@ -179,6 +215,7 @@ impl ClvApp {
             AppPage::Startup => self.startup(cx).into_any_element(),
             AppPage::Process => self.process(cx).into_any_element(),
             AppPage::LargeFiles => self.large_files(cx).into_any_element(),
+            AppPage::Apps => self.apps(cx).into_any_element(),
             AppPage::Settings => self.settings_view(cx).into_any_element(),
             AppPage::Onboarding => self.onboarding(cx).into_any_element(),
         }
@@ -193,10 +230,7 @@ impl Render for ClvApp {
             self.store.update(cx, |store, _| {
                 store.pending_cleanup_notification = None;
             });
-            window.push_notification(
-                Notification::success(msg).title(title),
-                cx,
-            );
+            window.push_notification(Notification::success(msg).title(title), cx);
         }
 
         let page = self.store.read(cx).page;
@@ -231,6 +265,11 @@ impl Render for ClvApp {
                             .flex_1()
                             .w_full()
                             .min_h_0()
+                            // The nav column can exceed short windows (logo
+                            // 88 + 7×86 + settings 98 ≈ 700px+); let it scroll
+                            // instead of clipping. Matches the hover-only
+                            // scrollbar mode used elsewhere.
+                            .overflow_y_scrollbar()
                             .flex()
                             .flex_col()
                             .items_center()
@@ -281,6 +320,14 @@ impl Render for ClvApp {
                                 ui::NAV_LARGE_FILES,
                                 i18n.nav_large_files(),
                                 AppPage::LargeFiles,
+                                window,
+                                cx,
+                            ))
+                            .child(self.nav_icon(
+                                "nav-apps",
+                                ui::NAV_APPS,
+                                i18n.nav_apps(),
+                                AppPage::Apps,
                                 window,
                                 cx,
                             )),
@@ -364,4 +411,3 @@ impl ClvApp {
             )
     }
 }
-

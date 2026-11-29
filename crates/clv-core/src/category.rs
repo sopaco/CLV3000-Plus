@@ -33,6 +33,32 @@ pub enum CleanupCategory {
     TypeCheckCache,
     VirtualEnv,
     XcodeCache,
+    /// Clean page: one entry per app under the user cache root, discovered by
+    /// `system_caches` (mirrors rind's `AppCaches` category).
+    SystemAppCache,
+    /// Clean page: allow-listed cache folders inside a browser profile. The
+    /// profile itself, cookies and local storage are never listed.
+    BrowserCache,
+    /// Clean page: expensive-to-rebuild caches and Xcode archives. Listed but
+    /// never pre-selected (mirrors rind's `NeedsReview` category).
+    ExpensiveCache,
+    AppBinary,
+    AppSupport,
+    AppCache,
+    AppPreference,
+    AppContainer,
+    AppGroupContainer,
+    AppSavedState,
+    AppWebData,
+    AppLaunchItem,
+    AppLog,
+    StrayExecutable,
+    OrphanResidue,
+    /// Windows: `HKCU\Software\<vendor>` keys left behind (M2). Removed only
+    /// after a `reg export` backup; `HKLM` counterparts are `Protected`.
+    RegistryLeftover,
+    /// Windows: Start Menu / Desktop `.lnk` shortcuts (M2).
+    AppShortcut,
 }
 
 impl CleanupCategory {
@@ -40,6 +66,12 @@ impl CleanupCategory {
         match self {
             Self::AgentCache | Self::AgentSession => CleanupBucket::AiGenerated,
             Self::GlobalCache | Self::SystemTemp => CleanupBucket::SharedToolCache,
+            Self::SystemAppCache | Self::BrowserCache | Self::ExpensiveCache => {
+                CleanupBucket::SystemCache
+            }
+            // Orphan residue is a first-class Clean-page bucket; the apps
+            // view keeps its own AppEntry report untouched.
+            Self::OrphanResidue => CleanupBucket::OrphanResidue,
             Self::Toolchain
             | Self::VirtualEnv
             | Self::TestEnv
@@ -64,6 +96,21 @@ impl CleanupCategory {
             | Self::EditorCache
             | Self::TempFiles
             | Self::Logs => CleanupBucket::ProjectBuildCache,
+            // App-uninstaller categories never appear in the rule-driven scan;
+            // they only materialize inside the apps view's own report.
+            Self::AppBinary
+            | Self::AppSupport
+            | Self::AppCache
+            | Self::AppPreference
+            | Self::AppContainer
+            | Self::AppGroupContainer
+            | Self::AppSavedState
+            | Self::AppWebData
+            | Self::AppLaunchItem
+            | Self::AppLog
+            | Self::StrayExecutable
+            | Self::RegistryLeftover
+            | Self::AppShortcut => CleanupBucket::AppResidue,
         }
     }
 }

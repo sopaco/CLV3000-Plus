@@ -6,7 +6,7 @@ use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -44,6 +44,10 @@ impl TrayController {
 
         let Ok(tray) = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // Windows convention: left click activates the app, only right
+            // click opens the context menu. On macOS the right-click menu is
+            // unaffected (it never depended on this flag).
+            .with_menu_on_left_click(false)
             .with_tooltip(initial_tooltip)
             .with_icon(icon)
             .build()
@@ -65,7 +69,19 @@ impl TrayController {
 
         let pending_tray = pending;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::DoubleClick { .. } = event {
+            let open = match event {
+                // Single left click — the Windows tray convention for "open
+                // the app". Fires twice per click on Windows (down + up);
+                // the pending slot is idempotent, so the extra write is free.
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } => true,
+                // Double click — kept for platforms/menus that report it.
+                TrayIconEvent::DoubleClick { .. } => true,
+                _ => false,
+            };
+            if open {
                 if let Ok(mut slot) = pending_tray.lock() {
                     *slot = Some(TrayAction::Open);
                 }

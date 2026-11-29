@@ -106,9 +106,7 @@ pub fn env_temp_dir() -> Option<PathBuf> {
         .or_else(|_| env::var("TMP"))
         .ok()
         .map(PathBuf::from)
-        .or_else(|| {
-            user_home_dir().map(|home| home.join("AppData").join("Local").join("Temp"))
-        })
+        .or_else(|| user_home_dir().map(|home| home.join("AppData").join("Local").join("Temp")))
 }
 
 pub fn expand_scan_path(line: &str) -> PathBuf {
@@ -173,6 +171,19 @@ pub fn is_protected_system_path(path: &Path) -> bool {
     }
 }
 
+/// First real component of a path, lower-cased. Used instead of string
+/// prefixes so `/Library` is protected but `/LibraryFoo` is not.
+#[cfg(not(target_os = "windows"))]
+fn unix_top_component(path: &Path) -> Option<String> {
+    use std::path::Component;
+    path.components()
+        .filter_map(|component| match component {
+            Component::RootDir | Component::CurDir | Component::ParentDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_lowercase()),
+        })
+        .next()
+}
+
 #[cfg(not(target_os = "windows"))]
 fn is_protected_unix_path(path: &Path) -> bool {
     let s = path.to_string_lossy().to_lowercase();
@@ -180,17 +191,56 @@ fn is_protected_unix_path(path: &Path) -> bool {
     if s.contains("/var/folders/") {
         return false;
     }
-    let blocked = [
-        "/system",
-        "/library",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/etc",
-        "/private/var",
-        "/applications",
+    const BLOCKED: &[&str] = &[
+        "system",
+        "library",
+        "usr",
+        "bin",
+        "sbin",
+        "etc",
+        "private",
+        "dev",
+        "proc",
+        "sys",
+        "boot",
+        "cores",
+        "applications",
+        "home",
+        "root",
+        "network",
     ];
-    blocked.iter().any(|b| s.starts_with(b))
+    unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
+}
+
+/// Execution-time gate for destructive operations.
+///
+/// Deliberately narrower than [`is_protected_system_path`], which also drives
+/// walk pruning: user-removable application bundles under `/Applications` are
+/// handled by the apps view and must stay deletable, while everything that is
+/// part of the OS install itself is refused even if a stale scan item points
+/// at it. The cleanup executor calls this immediately before touching disk.
+pub fn is_destructive_system_path(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_protected_windows_path(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_destructive_unix_path(path)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_destructive_unix_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_lowercase();
+    if s.contains("/var/folders/") {
+        return false;
+    }
+    const BLOCKED: &[&str] = &[
+        "system", "usr", "bin", "sbin", "etc", "private", "dev", "proc", "sys", "boot", "cores",
+        "home", "root", "network",
+    ];
+    unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
 }
 
 #[cfg(target_os = "windows")]
@@ -199,34 +249,41 @@ fn is_protected_windows_path(path: &Path) -> bool {
         return false;
     }
 
-    let lowered = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>();
+    // Only `Normal` components carry a path name. Keeping `Prefix` (`C:`) and
+    // `RootDir` (`\`) in the list made `components()[1]` the root separator,
+    // so `C:\Windows\System32` never matched and nothing was protected.
+    let parts = windows_path_parts(path);
 
-    if lowered
+    if parts
         .iter()
         .any(|part| part == "$recycle.bin" || part == "system volume information")
     {
         return true;
     }
 
-    // Block OS install roots on any drive: X:\Windows, X:\Program Files, X:\ProgramData
-    if lowered.len() >= 2 {
-        if let Some(root) = lowered.first() {
-            if root.len() == 2 && root.ends_with(':') {
-                let second = lowered[1].as_str();
-                if matches!(
-                    second,
-                    "windows" | "program files" | "program files (x86)" | "programdata"
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
+    // Block OS install roots on any drive: X:\Windows, X:\Program Files.
+    // `ProgramData` is deliberately absent: `windows_apps` and
+    // `orphans_windows` enumerate `%PROGRAMDATA%\<vendor>` as app residue, so
+    // protecting it would filter those items out of the Clean page.
+    parts.first().is_some_and(|first| {
+        matches!(
+            first.as_str(),
+            "windows" | "program files" | "program files (x86)"
+        )
+    })
+}
 
-    false
+/// Lower-cased `Normal` components of a Windows path. Drive prefixes (`C:`,
+/// `\\?\C:`) and root separators are not path names and are dropped.
+#[cfg(target_os = "windows")]
+fn windows_path_parts(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -259,13 +316,21 @@ mod tests {
 
         #[cfg(target_os = "windows")]
         {
-            assert!(joined.iter().any(|p| p.ends_with("source\\repos") || p.ends_with("source/repos")));
+            assert!(
+                joined
+                    .iter()
+                    .any(|p| p.ends_with("source\\repos") || p.ends_with("source/repos"))
+            );
             assert!(joined.iter().any(|p| p.contains("GitHub")));
         }
 
         #[cfg(not(target_os = "windows"))]
         {
-            assert!(joined.iter().any(|p| p.ends_with("Developer") || p.ends_with("developer")));
+            assert!(
+                joined
+                    .iter()
+                    .any(|p| p.ends_with("Developer") || p.ends_with("developer"))
+            );
         }
     }
 
@@ -285,5 +350,56 @@ mod tests {
         if let Some(temp) = env_temp_dir() {
             assert!(!is_protected_system_path(&temp));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_protection_uses_named_components() {
+        assert!(is_protected_system_path(Path::new(r"C:\Windows\System32")));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files\Acme"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"D:\Program Files (x86)\Acme"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\$Recycle.Bin\S-1-5-21"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\System Volume Information"
+        )));
+        // Shared app data, deliberately scannable: the apps view and orphan
+        // scan enumerate `%PROGRAMDATA%\<vendor>` residue for cleanup.
+        assert!(!is_protected_system_path(Path::new(r"C:\ProgramData\Acme")));
+        assert!(!is_protected_system_path(Path::new(r"C:\Users\me\project")));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn unix_protection_uses_component_boundaries() {
+        assert!(is_protected_system_path(Path::new("/Library/Caches")));
+        assert!(is_protected_system_path(Path::new("/private/var/db")));
+        assert!(!is_protected_system_path(Path::new("/libraryfoo/cache")));
+        assert!(!is_protected_system_path(Path::new(
+            "/Users/me/Library/Caches"
+        )));
+        assert!(!is_protected_system_path(Path::new(
+            "/var/folders/xy/T/cache"
+        )));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn destructive_gate_blocks_os_paths_but_allows_app_bundles() {
+        assert!(is_destructive_system_path(Path::new("/usr/bin")));
+        assert!(is_destructive_system_path(Path::new("/etc/passwd")));
+        assert!(is_destructive_system_path(Path::new("/System/Library")));
+        // The apps view legitimately removes user-installed bundles.
+        assert!(!is_destructive_system_path(Path::new(
+            "/Applications/Foo.app"
+        )));
+        assert!(!is_destructive_system_path(Path::new(
+            "/var/folders/xy/T/com.example/cache"
+        )));
     }
 }

@@ -1,35 +1,47 @@
 pub mod agent;
 pub mod agent_sessions;
+pub mod apps;
 pub mod category;
 pub mod cleanup;
 pub mod large_files;
 pub mod locale;
 pub mod messages;
 pub mod models;
+pub mod orphans;
+pub mod orphans_windows;
 pub mod paths;
 pub mod scanner;
 pub mod settings;
+pub mod system_caches;
 
 pub use agent::detect_agent_projects;
+pub use apps::{
+    AppEntry, AppScanOptions, AppScanProgress, AppScanReport, AppSource, MatchQuality,
+    RegistryAppRecord, RegistryHive, RegistryResidueCandidate, RelatedItem, ResidueRoot,
+    ShortcutCandidate, WindowsScanInputs, scan_apps,
+};
 pub use category::CleanupCategory;
 pub use cleanup::{
-    restore_trashed, purge_old_trash, CleanupExecutor, CleanupHistory, CleanupHistoryRecord,
-    CleanupProgress, CleanupReport, TrashedEntry,
+    CleanupExecutor, CleanupHistory, CleanupHistoryRecord, CleanupProgress, CleanupReport,
+    FailedCleanupItem, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots, cross_volume_bytes,
+    persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed, trash_usage,
+};
+pub use large_files::{LARGE_FILE_THRESHOLD_BYTES, LargeFileEntry};
+pub use locale::{
+    Language, LanguagePreference, ThemePreference, localized_text_matches_query, resolve_language,
+    resolve_theme, scan_phase_preparing, tr,
 };
 pub use messages::{
-    agent_reason_matches_query, format_agent_reason, rule_description_matches_query,
-    AgentReasonPart, RuleDescription,
+    AgentReasonPart, RuleDescription, agent_reason_matches_query, format_agent_reason,
+    rule_description_matches_query,
 };
-pub use large_files::{LargeFileEntry, LARGE_FILE_THRESHOLD_BYTES};
 pub use models::*;
 pub use scanner::Scanner;
-pub use locale::{
-    localized_text_matches_query, resolve_language, scan_phase_preparing, tr, Language,
-    LanguagePreference, ThemePreference,
-};
 pub use settings::{
-    format_scan_paths, load_last_scan, load_settings, parse_scan_paths, save_last_scan,
-    save_settings, AppSettings,
+    AppSettings, CustomRule, SETTINGS_SCHEMA_VERSION, UiSession, diagnostics_dir,
+    format_scan_paths, load_last_app_scan, load_last_scan, load_settings, load_ui_session,
+    parse_custom_rules, parse_scan_paths, save_last_app_scan, save_last_scan, save_settings,
+    save_ui_session, scan_reminder_days, trash_dir,
 };
 
 #[cfg(test)]
@@ -37,6 +49,24 @@ mod tests {
     use super::*;
     use crate::settings::AppSettings;
     use std::path::PathBuf;
+
+    /// Scan only the fixture directory.
+    ///
+    /// Global cache rules resolve against the real home, and on Windows
+    /// `$TEMP` / `%LOCALAPPDATA%\Temp` are single rule items that contain the
+    /// `tempfile` root — `drop_nested_items` would then prune every fixture
+    /// item below it. Tests must not depend on what the host home contains.
+    fn isolated_settings(root: &std::path::Path) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.include_system_cleanup = false;
+        settings.include_agent_heuristics = false;
+        settings.scan_paths = vec![root.to_path_buf()];
+        settings.disabled_rule_ids = crate::settings::global_cache_rules()
+            .iter()
+            .map(|rule| rule.description.id())
+            .collect();
+        settings
+    }
 
     #[test]
     fn scanner_finds_node_modules_pattern() {
@@ -50,9 +80,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
         assert!(
             report.items.iter().any(|i| i.name == "node_modules"),
             "items: {:?}",
@@ -72,9 +100,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
 
         let paths: Vec<_> = report
             .items
@@ -95,7 +121,11 @@ mod tests {
             .iter()
             .filter(|i| i.path.starts_with(&project))
             .collect();
-        assert_eq!(project_items.len(), 1, "expected single item, got: {project_items:?}");
+        assert_eq!(
+            project_items.len(),
+            1,
+            "expected single item, got: {project_items:?}"
+        );
         assert_eq!(project_items[0].name, "node_modules");
     }
 
@@ -117,12 +147,13 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
 
         let names: Vec<_> = report.items.iter().map(|i| i.name.as_str()).collect();
-        assert!(names.contains(&"build"), "expected root build, got: {names:?}");
+        assert!(
+            names.contains(&"build"),
+            "expected root build, got: {names:?}"
+        );
         assert!(
             report.items.iter().any(|i| i.path.ends_with("app/build")),
             "expected app/build, got: {:?}",
@@ -217,10 +248,7 @@ mod tests {
             project_root: None,
             last_modified: None,
         };
-        assert_eq!(
-            item_cleanup_bucket(&rustup),
-            CleanupBucket::DevEnvironment
-        );
+        assert_eq!(item_cleanup_bucket(&rustup), CleanupBucket::DevEnvironment);
 
         let target = ScanItem {
             id: "3".into(),
@@ -318,7 +346,10 @@ mod tests {
     #[test]
     fn parse_scan_paths_skips_blank_lines() {
         let parsed = parse_scan_paths(" /tmp/a \n\n /tmp/b ");
-        assert_eq!(parsed, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+        assert_eq!(
+            parsed,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
     }
 
     #[test]
@@ -333,7 +364,10 @@ mod tests {
         for desc in RuleDescription::ALL {
             let en = desc.text(Language::En);
             let ja = desc.text(Language::Ja);
-            assert!(!en.is_empty() && !ja.is_empty(), "empty translation for {desc:?}");
+            assert!(
+                !en.is_empty() && !ja.is_empty(),
+                "empty translation for {desc:?}"
+            );
             assert!(
                 !has_cjk(en),
                 "English text must not contain CJK characters: {en}"
@@ -374,11 +408,40 @@ mod tests {
         assert_eq!(projects[0].path, project);
     }
 
+    /// Manual smoke test against the real home directory. Unit tests above
+    /// use temp dirs, so this is the only check that the system-level sources
+    /// actually find something on a real machine.
+    /// Run with: `cargo test -p clv-core real_home_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the real user Library; run manually"]
+    fn real_home_smoke() {
+        use std::sync::atomic::AtomicBool;
+
+        let Some(home) = crate::paths::user_home_dir() else {
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        let now = chrono::Utc::now();
+        let caches = crate::system_caches::discover_system_caches(&home, &cancel, now);
+        let roots = crate::orphans::default_app_roots(&home);
+        let orphans = crate::orphans::discover_orphan_residue(&home, &roots, &cancel, now);
+        println!(
+            "system caches: {} items / {} bytes",
+            caches.len(),
+            caches.iter().map(|i| i.size_bytes).sum::<u64>()
+        );
+        println!("orphan residue: {} items", orphans.len());
+        assert!(caches.iter().all(|i| i.risk != RiskLevel::Protected));
+        assert!(orphans.iter().all(|i| i.risk == RiskLevel::Caution));
+    }
+
     #[test]
     fn scan_cancellable_stops_when_flag_set() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancel = AtomicBool::new(true);
         let mut settings = AppSettings::default();
+        // Rule tests target temp directories; never read the real ~/Library.
+        settings.include_system_cleanup = false;
         settings.scan_paths = vec![PathBuf::from("/tmp")];
         let report = Scanner::new(settings).scan_cancellable(|_| {}, &cancel);
         assert!(report.cancelled || cancel.load(Ordering::Relaxed));

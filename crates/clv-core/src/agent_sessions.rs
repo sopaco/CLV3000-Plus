@@ -18,10 +18,15 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
     let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else {
         return Vec::new();
     };
+    agent_session_targets_for_home(&home)
+}
 
+/// Build the target list for an explicit home directory. Kept separate from
+/// environment discovery so the rule table can be tested with a temp home.
+fn agent_session_targets_for_home(home: &Path) -> Vec<AgentSessionTarget> {
     let mut targets = Vec::new();
 
-    for codex_home in codex_home_paths(&home) {
+    for codex_home in codex_home_paths(home) {
         push_dir(
             &mut targets,
             codex_home.join("sessions"),
@@ -38,7 +43,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for claude_root in claude_config_paths(&home) {
+    for claude_root in claude_config_paths(home) {
         push_dir(
             &mut targets,
             claude_root.join("projects"),
@@ -48,7 +53,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for cursor_root in cursor_data_roots(&home) {
+    for cursor_root in cursor_data_roots(home) {
         push_dir(
             &mut targets,
             cursor_root.join("CachedData"),
@@ -86,7 +91,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for windsurf_root in windsurf_data_roots(&home) {
+    for windsurf_root in windsurf_data_roots(home) {
         push_dir(
             &mut targets,
             windsurf_root.join("CachedData"),
@@ -125,7 +130,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         RuleDescription::R117,
     );
 
-    for workbuddy_root in workbuddy_data_roots(&home) {
+    for workbuddy_root in workbuddy_data_roots(home) {
         push_dir(
             &mut targets,
             workbuddy_root.join("sessions"),
@@ -163,7 +168,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for trae_root in trae_app_data_roots(&home) {
+    for trae_root in trae_app_data_roots(home) {
         push_dir(
             &mut targets,
             trae_root.join("CachedData"),
@@ -222,7 +227,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for traex_root in traex_session_roots(&home) {
+    for traex_root in traex_session_roots(home) {
         push_dir(
             &mut targets,
             traex_root.join("sessions"),
@@ -239,7 +244,7 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
         );
     }
 
-    for opencode_root in opencode_data_roots(&home) {
+    for opencode_root in opencode_data_roots(home) {
         push_dir(
             &mut targets,
             opencode_root.join("log"),
@@ -262,6 +267,123 @@ pub fn discover_agent_session_targets() -> Vec<AgentSessionTarget> {
             RuleDescription::R133,
         );
     }
+
+    // --- Additional coding-agent caches ---------------------------------
+    // Best-effort, home-relative locations. `push_dir` skips anything that is
+    // not present, so these never produce phantom entries on a clean machine.
+    // GitHub Copilot CLI
+    push_dir(
+        &mut targets,
+        home.join(".copilot/sessions"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R175,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".copilot/logs"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R176,
+    );
+    // Claude Code
+    push_dir(
+        &mut targets,
+        home.join(".claude/todos"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R177,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".claude/shell-snapshots"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R178,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".claude/debug"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R179,
+    );
+    // Gemini CLI
+    push_dir(
+        &mut targets,
+        home.join(".gemini/history"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R180,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".gemini/tmp"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R181,
+    );
+    // Cline / Roo Code
+    push_dir(
+        &mut targets,
+        home.join(".cline/history"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R182,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".roo/history"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R183,
+    );
+    // Amp / Augment
+    push_dir(
+        &mut targets,
+        home.join(".amp/logs"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R184,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".augment/logs"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R185,
+    );
+    // JetBrains AI Assistant
+    push_dir(
+        &mut targets,
+        home.join(".jetbrains/ai"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R186,
+    );
+    // Cursor todos (the CachedData family is handled above)
+    push_dir(
+        &mut targets,
+        home.join(".cursor/todos"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R187,
+    );
+    // Codex CLI logs / history
+    push_dir(
+        &mut targets,
+        home.join(".codex/log"),
+        RiskLevel::Safe,
+        CleanupCategory::AgentCache,
+        RuleDescription::R188,
+    );
+    push_dir(
+        &mut targets,
+        home.join(".codex/history"),
+        RiskLevel::Caution,
+        CleanupCategory::AgentSession,
+        RuleDescription::R189,
+    );
 
     targets
 }
@@ -370,12 +492,7 @@ fn trae_app_data_roots(home: &Path) -> Vec<PathBuf> {
     if !roots.is_empty() {
         return roots
             .into_iter()
-            .map(|user_dir| {
-                user_dir
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or(user_dir)
-            })
+            .map(|user_dir| user_dir.parent().map(Path::to_path_buf).unwrap_or(user_dir))
             .collect();
     }
 
@@ -409,9 +526,7 @@ fn traex_session_roots(home: &Path) -> Vec<PathBuf> {
             .into_iter()
             .map(|path| {
                 if path.ends_with("sessions") || path.ends_with("archived_sessions") {
-                    path.parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or(path)
+                    path.parent().map(Path::to_path_buf).unwrap_or(path)
                 } else {
                     path
                 }
@@ -496,5 +611,60 @@ mod tests {
         unsafe {
             env::remove_var("OPENCODE_DIR");
         }
+    }
+
+    #[test]
+    fn new_agent_cache_targets_are_discovered_for_a_synthetic_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for rel in [
+            ".copilot/sessions",
+            ".copilot/logs",
+            ".claude/todos",
+            ".claude/shell-snapshots",
+            ".claude/debug",
+            ".gemini/history",
+            ".gemini/tmp",
+            ".cline/history",
+            ".roo/history",
+            ".amp/logs",
+            ".augment/logs",
+            ".jetbrains/ai",
+            ".cursor/todos",
+            ".codex/log",
+            ".codex/history",
+        ] {
+            std::fs::create_dir_all(home.join(rel)).unwrap();
+        }
+
+        let targets = agent_session_targets_for_home(home);
+        let descriptions: Vec<RuleDescription> =
+            targets.iter().map(|target| target.description).collect();
+        for expected in [
+            RuleDescription::R175,
+            RuleDescription::R176,
+            RuleDescription::R177,
+            RuleDescription::R178,
+            RuleDescription::R179,
+            RuleDescription::R180,
+            RuleDescription::R181,
+            RuleDescription::R182,
+            RuleDescription::R183,
+            RuleDescription::R184,
+            RuleDescription::R185,
+            RuleDescription::R186,
+            RuleDescription::R187,
+            RuleDescription::R188,
+            RuleDescription::R189,
+        ] {
+            assert!(
+                descriptions.contains(&expected),
+                "missing agent target {expected:?}"
+            );
+        }
+        // Nonexistent locations must not produce phantom entries.
+        let empty = tempfile::tempdir().unwrap();
+        let none = agent_session_targets_for_home(empty.path());
+        assert!(none.iter().all(|t| t.path.exists()));
     }
 }
