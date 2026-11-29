@@ -50,6 +50,24 @@ mod tests {
     use crate::settings::AppSettings;
     use std::path::PathBuf;
 
+    /// Scan only the fixture directory.
+    ///
+    /// Global cache rules resolve against the real home, and on Windows
+    /// `$TEMP` / `%LOCALAPPDATA%\Temp` are single rule items that contain the
+    /// `tempfile` root — `drop_nested_items` would then prune every fixture
+    /// item below it. Tests must not depend on what the host home contains.
+    fn isolated_settings(root: &std::path::Path) -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.include_system_cleanup = false;
+        settings.include_agent_heuristics = false;
+        settings.scan_paths = vec![root.to_path_buf()];
+        settings.disabled_rule_ids = crate::settings::global_cache_rules()
+            .iter()
+            .map(|rule| rule.description.id())
+            .collect();
+        settings
+    }
+
     #[test]
     fn scanner_finds_node_modules_pattern() {
         let temp = tempfile::tempdir().unwrap();
@@ -62,11 +80,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
         assert!(
             report.items.iter().any(|i| i.name == "node_modules"),
             "items: {:?}",
@@ -86,11 +100,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
 
         let paths: Vec<_> = report
             .items
@@ -137,11 +147,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
-        let report = Scanner::new(settings).scan(|_| {});
+        let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
 
         let names: Vec<_> = report.items.iter().map(|i| i.name.as_str()).collect();
         assert!(

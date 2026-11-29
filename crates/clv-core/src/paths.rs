@@ -249,34 +249,41 @@ fn is_protected_windows_path(path: &Path) -> bool {
         return false;
     }
 
-    let lowered = path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>();
+    // Only `Normal` components carry a path name. Keeping `Prefix` (`C:`) and
+    // `RootDir` (`\`) in the list made `components()[1]` the root separator,
+    // so `C:\Windows\System32` never matched and nothing was protected.
+    let parts = windows_path_parts(path);
 
-    if lowered
+    if parts
         .iter()
         .any(|part| part == "$recycle.bin" || part == "system volume information")
     {
         return true;
     }
 
-    // Block OS install roots on any drive: X:\Windows, X:\Program Files, X:\ProgramData
-    if lowered.len() >= 2 {
-        if let Some(root) = lowered.first() {
-            if root.len() == 2 && root.ends_with(':') {
-                let second = lowered[1].as_str();
-                if matches!(
-                    second,
-                    "windows" | "program files" | "program files (x86)" | "programdata"
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
+    // Block OS install roots on any drive: X:\Windows, X:\Program Files.
+    // `ProgramData` is deliberately absent: `windows_apps` and
+    // `orphans_windows` enumerate `%PROGRAMDATA%\<vendor>` as app residue, so
+    // protecting it would filter those items out of the Clean page.
+    parts.first().is_some_and(|first| {
+        matches!(
+            first.as_str(),
+            "windows" | "program files" | "program files (x86)"
+        )
+    })
+}
 
-    false
+/// Lower-cased `Normal` components of a Windows path. Drive prefixes (`C:`,
+/// `\\?\C:`) and root separators are not path names and are dropped.
+#[cfg(target_os = "windows")]
+fn windows_path_parts(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -343,6 +350,28 @@ mod tests {
         if let Some(temp) = env_temp_dir() {
             assert!(!is_protected_system_path(&temp));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_protection_uses_named_components() {
+        assert!(is_protected_system_path(Path::new(r"C:\Windows\System32")));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files\Acme"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"D:\Program Files (x86)\Acme"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\$Recycle.Bin\S-1-5-21"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\System Volume Information"
+        )));
+        // Shared app data, deliberately scannable: the apps view and orphan
+        // scan enumerate `%PROGRAMDATA%\<vendor>` residue for cleanup.
+        assert!(!is_protected_system_path(Path::new(r"C:\ProgramData\Acme")));
+        assert!(!is_protected_system_path(Path::new(r"C:\Users\me\project")));
     }
 
     #[test]

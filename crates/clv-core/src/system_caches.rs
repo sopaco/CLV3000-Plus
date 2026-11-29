@@ -450,7 +450,11 @@ fn review_whole_paths(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-#[cfg(test)]
+// The fixtures below assume the macOS/Linux `~/Library` layout. Windows uses a
+// deliberately different root table (`cache_root` returns `None` and
+// `browser_roots` reads `%LOCALAPPDATA%`), so these assertions cannot apply
+// there; keep them on the targets whose layout they describe.
+#[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
     use chrono::Duration;
@@ -464,6 +468,7 @@ mod tests {
 
     const SIZE: usize = 2 * 1024 * 1024;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn browser_scan_lists_only_allow_listed_cache_folders() {
         let temp = tempfile::tempdir().unwrap();
