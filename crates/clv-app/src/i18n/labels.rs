@@ -155,6 +155,12 @@ pub fn scan_category_label(lang: Language, category: CleanupCategory) -> &'stati
         OrphanResidue => tr(lang, "游离残留", "Orphan Residue", "孤立残留"),
         RegistryLeftover => tr(lang, "注册表残留", "Registry Residue", "レジストリ残留"),
         AppShortcut => tr(lang, "快捷方式", "Shortcut", "ショートカット"),
+        InstallerCache => tr(
+            lang,
+            "安装包缓存",
+            "Installer Cache",
+            "インストーラー キャッシュ",
+        ),
     }
 }
 
@@ -179,6 +185,12 @@ pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static s
         CleanupBucket::OrphanResidue => {
             tr(lang, "卸载残留", "App Leftovers", "アンインストール残骸")
         }
+        CleanupBucket::InstallerCache => tr(
+            lang,
+            "安装包缓存",
+            "Installer Cache",
+            "インストーラー キャッシュ",
+        ),
         CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
     }
 }
@@ -223,6 +235,12 @@ pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str
             "应用卸载后遗留的数据目录，确认不再需要即可清理",
             "Data left behind by uninstalled apps — clean once you no longer need it",
             "アンインストール済みアプリの残存データ。不要なら削除できます",
+        ),
+        CleanupBucket::InstallerCache => tr(
+            lang,
+            "Windows Installer 缓存的安装包，没有任何已安装产品或补丁引用它们；清理后修复/卸载可能需要原始安装介质",
+            "Cached Windows Installer packages nothing references — a later repair or uninstall may need the original media",
+            "Windows Installer キャッシュのうち、どの製品・パッチからも参照されていないパッケージ。後で修復・アンインストールに元のメディアが必要になる場合があります",
         ),
         CleanupBucket::AppResidue => tr(
             lang,

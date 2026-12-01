@@ -274,6 +274,7 @@ pub fn hero_banner(
                     .justify_between()
                     .items_center()
                     .gap_10()
+                    .flex_wrap()
                     .child(health_ring(score, status, accent, scanning, i18n))
                     .child(
                         div()
@@ -367,6 +368,7 @@ pub fn quick_tile(
     value: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     tint: Hsla,
+    focus: &gpui_kit::FocusHandle,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let value: SharedString = value.into();
@@ -384,6 +386,8 @@ pub fn quick_tile(
         .bg(colors::glass_bg_soft())
         .cursor_pointer()
         .shadow_md()
+        .track_focus(focus)
+        .focus(|s| s.border_color(colors::accent_blue()))
         .on_click(on_click)
         .hover(|s| {
             s.bg(colors::glass_bg_hover())
@@ -476,6 +480,7 @@ pub fn nav_icon(
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hovered = window.use_keyed_state(id, cx, |_, _| false);
+    let focus = super::focus_id(window, cx, id);
     let is_hovered = *hovered.read(cx);
     let icon_color = if active {
         colors::accent_blue()
@@ -512,6 +517,8 @@ pub fn nav_icon(
         .gap(px(4.))
         .cursor_pointer()
         .rounded(corner_md())
+        .track_focus(&focus)
+        .focus(super::focus_ring)
         .on_click(on_click)
         .when(!active, |el| {
             el.hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.25)))
@@ -561,7 +568,17 @@ pub fn brand_logo(size: f32) -> impl IntoElement {
         .shadow_lg()
 }
 
-pub fn sidebar_logo() -> impl IntoElement {
+/// Sidebar brand mark. Clicking it returns to the dashboard — the usual
+/// "logo = home" convention.
+///
+/// It used to open the GitHub releases page with no hint at all, so a click
+/// launched an external browser out of nowhere.
+pub fn sidebar_logo(
+    window: &mut Window,
+    cx: &mut App,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let focus = super::focus_id(window, cx, "sidebar-logo");
     div()
         .id("sidebar-logo")
         .w_full()
@@ -570,9 +587,9 @@ pub fn sidebar_logo() -> impl IntoElement {
         .flex_col()
         .items_center()
         .cursor_pointer()
-        .on_click(|_, _, _| {
-            let _ = open::that("https://github.com/sopaco/CLV3000-Plus/releases");
-        })
+        .track_focus(&focus)
+        .focus(super::focus_ring)
+        .on_click(on_click)
         .child(brand_logo(48.))
 }
 

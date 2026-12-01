@@ -187,5 +187,7 @@
   "JetBrains AI Assistant 本地缓存": ["JetBrains AI Assistant local cache", "JetBrains AI Assistant のローカルキャッシュ"],
   "Cursor 待办与任务记录（todos）": ["Cursor todo and task records (todos)", "Cursor の TODO・タスク記録（todos）"],
   "Codex CLI 日志目录": ["Codex CLI log directory", "Codex CLI のログディレクトリ"],
-  "Codex CLI 命令历史": ["Codex CLI command history", "Codex CLI のコマンド履歴"]
+  "Codex CLI 命令历史": ["Codex CLI command history", "Codex CLI のコマンド履歴"],
+  "Windows Installer 缓存中的无主安装包，没有任何已安装产品或补丁引用它": ["Orphaned installer package in the Windows Installer cache; no installed product or patch references it", "Windows Installer キャッシュ内の孤立したインストーラーパッケージ。インストール済みの製品やパッチから参照されていません"],
+  "Windows Installer 缓存中已被取代的补丁包，Windows 已记录更新的补丁": ["Superseded patch package in the Windows Installer cache; Windows records a newer patch", "Windows Installer キャッシュ内の置き換え済みパッチパッケージ。Windows はより新しいパッチを記録しています"]
 }

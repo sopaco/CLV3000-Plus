@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clv-core = { path = "../clv-core" }
 directories.workspace = true
 serde.workspace = true
@@ -24,5 +25,9 @@ plist = "1"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }

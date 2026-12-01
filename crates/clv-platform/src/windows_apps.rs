@@ -185,6 +185,9 @@ mod windows_impl {
             registry_residue: collect_registry_residue(),
             shortcuts: collect_shortcuts(),
             residue_roots: collect_residue_roots(),
+            // Collected by the Clean-page scan only; the apps view does not
+            // need it, so `collect_windows_scan_inputs` leaves it empty.
+            installer_cache: clv_core::InstallerCacheCensus::default(),
         }
     }
 

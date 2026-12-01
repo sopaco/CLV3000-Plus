@@ -41,7 +41,12 @@ pub fn spawn_cleanup(
             .partition(|item| item.category == CleanupCategory::RegistryLeftover);
 
         let allowed_roots = clv_core::cleanup::cleanup_allowed_roots(&settings);
-        let executor = CleanupExecutor::new(settings).with_allowed_roots(allowed_roots);
+        let executor = CleanupExecutor::new(settings)
+            .with_allowed_roots(allowed_roots)
+            // Installer packages are proven from records that can change
+            // between scan and click, so every one is re-asked immediately
+            // before it is removed. Non-Windows builds refuse the category.
+            .with_installer_verifier(clv_platform::verify_installer_item);
         let mut result = executor.execute_cancellable(&file_items, &cancel, |progress| {
             let _ = tx.try_send(CleanupEvent::Progress(progress));
         });

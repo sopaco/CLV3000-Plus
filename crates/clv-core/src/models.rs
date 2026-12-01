@@ -1,4 +1,5 @@
 use crate::category::CleanupCategory;
+use crate::installer_cache::InstallerCacheSummary;
 use crate::messages::{AgentReasonPart, RuleDescription};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub enum CleanupBucket {
     /// 应用清理页专属：以应用为中心识别的本体与 Library 关联残留。
     /// 不进入主清理视图的过滤器，只在应用清理页展示。
     AppResidue,
+    /// Windows Installer 缓存：`C:\Windows\Installer` 下已无产品/补丁引用的
+    /// `.msi` / `.msp` 文件。独占一个过滤器，因为证据链（产品/补丁记录）与
+    /// 普通系统缓存不同。
+    InstallerCache,
 }
 
 pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
@@ -64,6 +69,7 @@ pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
             | CleanupCategory::BrowserCache
             | CleanupCategory::ExpensiveCache
             | CleanupCategory::OrphanResidue
+            | CleanupCategory::InstallerCache
     ) {
         return item.category.cleanup_bucket();
     }
@@ -171,6 +177,10 @@ pub struct ScanReport {
     /// Skipped paths and the reason they were skipped (capped by the scanner).
     #[serde(default)]
     pub errors: Vec<ScanError>,
+    /// Windows Installer cache outcome: how much was offered, how much was
+    /// deliberately left alone, and why the source was skipped when it was.
+    #[serde(default)]
+    pub installer_cache: InstallerCacheSummary,
 }
 
 impl ScanReport {

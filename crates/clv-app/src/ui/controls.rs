@@ -1,11 +1,10 @@
 //! Shared control sizing — Windows-like click targets.
 
 use crate::prelude::*;
+use crate::theme::corner_control;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 
-/// Standard corner radius — slightly rounded (matches `theme::corner_control`).
-pub const BTN_RADIUS: f32 = 6.;
 /// Standard button height (≈ Windows default control).
 pub const BTN_H: f32 = 38.;
 /// Primary / CTA button height.
@@ -33,7 +32,7 @@ pub fn std_button(btn: Button) -> Button {
         .min_w(px(96.))
         .px(px(18.))
         .py(px(8.))
-        .rounded(px(BTN_RADIUS))
+        .rounded(corner_control())
         .cursor_pointer()
 }
 
@@ -44,6 +43,6 @@ pub fn lg_button(btn: Button) -> Button {
         .min_w(px(128.))
         .px(px(24.))
         .py(px(10.))
-        .rounded(px(BTN_RADIUS))
+        .rounded(corner_control())
         .cursor_pointer()
 }

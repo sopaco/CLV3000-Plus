@@ -23,7 +23,14 @@ pub fn spawn_scan(settings: AppSettings, cancel: Arc<AtomicBool>) -> ScanSpawn {
     std::thread::spawn(move || {
         // Registry / AppData inputs are a platform concern. On non-Windows
         // hosts this returns an empty value, so the injection is a no-op.
-        let windows = clv_platform::collect_windows_scan_inputs();
+        let mut windows = clv_platform::collect_windows_scan_inputs();
+        // The Installer cache census is only needed by the Clean-page scan,
+        // never by the apps view, so it is collected here rather than inside
+        // `collect_windows_scan_inputs`. Skipped entirely when the feature is
+        // off, and empty on non-Windows hosts.
+        if settings.include_installer_cache {
+            windows.installer_cache = clv_platform::collect_installer_cache_census();
+        }
         let scanner = Scanner::new(settings).with_windows_inputs(windows);
         let report = scanner.scan_cancellable(
             |progress| {

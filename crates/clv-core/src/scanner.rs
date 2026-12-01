@@ -1,8 +1,8 @@
 use crate::category::CleanupCategory;
 use crate::locale::{
-    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_orphan_residue,
-    scan_phase_preparing, scan_phase_scanning_path, scan_phase_scanning_projects,
-    scan_phase_system_caches,
+    resolve_language, scan_phase_agent_sessions, scan_phase_discovering,
+    scan_phase_installer_cache, scan_phase_orphan_residue, scan_phase_preparing,
+    scan_phase_scanning_path, scan_phase_scanning_projects, scan_phase_system_caches,
 };
 use crate::messages::{AgentReasonPart, RuleDescription};
 use crate::models::{RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack};
@@ -225,6 +225,7 @@ impl Scanner {
         let mut agent_roots: HashSet<PathBuf> = HashSet::new();
         let mut large_files: Vec<crate::large_files::LargeFileEntry> = Vec::new();
         let mut cancelled = false;
+        let mut installer_summary = crate::installer_cache::InstallerCacheSummary::default();
 
         on_progress.emit(ctx.progress(scan_phase_preparing(lang), None, 0, 0), true);
 
@@ -286,6 +287,23 @@ impl Scanner {
             self.add_discovered_items(
                 orphans,
                 scan_phase_orphan_residue(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
+        }
+
+        if !cancelled && !ctx.past_deadline() && self.settings.include_installer_cache {
+            let installer = self.installer_cache_report(cancel);
+            installer_summary = installer.summary.clone();
+            self.add_discovered_items(
+                installer.items,
+                scan_phase_installer_cache(lang),
                 &mut items,
                 &mut seen_paths,
                 &mut bytes_found,
@@ -377,6 +395,7 @@ impl Scanner {
             sizes_truncated,
             budget_exceeded: ctx.budget_exceeded,
             errors: std::mem::take(&mut ctx.errors),
+            installer_cache: installer_summary,
         };
 
         if self.settings.include_agent_heuristics {
@@ -411,6 +430,29 @@ impl Scanner {
             };
             let roots = crate::orphans::default_app_roots(&home);
             crate::orphans::discover_orphan_residue(&home, &roots, cancel, Utc::now())
+        }
+    }
+
+    /// Windows Installer cache: root-level `.msi` / `.msp` packages that no
+    /// installed product or patch references. The decision chain lives in
+    /// `clv-core::installer_cache`; the platform layer only supplies the census.
+    /// Non-Windows hosts have no such folder and report nothing.
+    fn installer_cache_report(
+        &self,
+        cancel: &AtomicBool,
+    ) -> crate::installer_cache::InstallerCacheReport {
+        #[cfg(target_os = "windows")]
+        {
+            crate::installer_cache::classify(
+                &self.windows_inputs.installer_cache,
+                Utc::now(),
+                cancel,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cancel;
+            crate::installer_cache::InstallerCacheReport::default()
         }
     }
 

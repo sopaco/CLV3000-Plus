@@ -1,5 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
 
 pub fn user_home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
@@ -159,6 +161,66 @@ fn expand_windows_percent_vars(input: &str) -> Option<String> {
     Some(result)
 }
 
+/// Root of the Windows Installer cache (`%SystemRoot%\Installer`), resolved
+/// from the environment instead of guessed. `None` on non-Windows hosts.
+#[cfg(target_os = "windows")]
+pub fn windows_installer_root() -> Option<PathBuf> {
+    // Both variables are set for any normal session. If neither is, the cache
+    // location is unknown and the caller must not guess: a wrong root would
+    // either protect the wrong tree or hand an unvetted path to the executor.
+    //
+    // Cached: the path-protection gate runs once per directory entry while
+    // walking, and `%SystemRoot%` does not change during a process's lifetime.
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        env::var_os("SystemRoot")
+            .or_else(|| env::var_os("windir"))
+            .map(PathBuf::from)
+            .filter(|root| !root.as_os_str().is_empty())
+            .map(|root| root.join("Installer"))
+    })
+    .clone()
+}
+
+/// True for a root-level `.msi` / `.msp` directly inside `installer_root`.
+///
+/// The `{GUID}` subfolders under `Installer` hold live cached component files
+/// and are deliberately **not** matched: only the package files the cache
+/// index references are eligible.
+pub fn is_package_in_installer_root(path: &Path, installer_root: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let extension_ok = name
+        .rsplit_once('.')
+        .map(|(_, extension)| {
+            extension.eq_ignore_ascii_case("msi") || extension.eq_ignore_ascii_case("msp")
+        })
+        .unwrap_or(false);
+    if !extension_ok {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    // `fs::canonicalize` hands back a `\\?\` verbatim path on Windows, so a
+    // plain string comparison against `%SystemRoot%\Installer` would fail and
+    // the package would fall back to "belongs to the OS". Normalise both sides.
+    normalized_installer_path(parent) == normalized_installer_path(installer_root)
+}
+
+fn normalized_installer_path(path: &Path) -> String {
+    let lowered = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let stripped = lowered.strip_prefix("\\\\?\\").unwrap_or(&lowered);
+    let stripped = stripped.strip_prefix("\\??\\").unwrap_or(stripped);
+    stripped.trim_end_matches('\\').to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_installer_cache_package(path: &Path) -> bool {
+    windows_installer_root().is_some_and(|root| is_package_in_installer_root(path, &root))
+}
+
 /// System paths that must never be scanned or deleted.
 pub fn is_protected_system_path(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
@@ -245,38 +307,46 @@ fn is_destructive_unix_path(path: &Path) -> bool {
 
 #[cfg(target_os = "windows")]
 fn is_protected_windows_path(path: &Path) -> bool {
+    use std::path::Component;
+
     if is_windows_user_temp(path) {
         return false;
     }
 
-    let lowered = path
+    // The Windows Installer cache is a normal, user-reviewable cache for its
+    // root-level package files. `{GUID}` subfolders are live component files
+    // and stay protected.
+    if is_windows_installer_cache_package(path) {
+        return false;
+    }
+
+    // Work on the *normal* components only. A drive path's component list
+    // starts with `Prefix("C:")` and `RootDir`, so indexing positions directly
+    // would compare `"\\"` against `"windows"` and let the whole OS tree
+    // through.
+    let normal = path
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
-    if lowered
+    if normal
         .iter()
         .any(|part| part == "$recycle.bin" || part == "system volume information")
     {
         return true;
     }
 
-    // Block OS install roots on any drive: X:\Windows, X:\Program Files, X:\ProgramData
-    if lowered.len() >= 2 {
-        if let Some(root) = lowered.first() {
-            if root.len() == 2 && root.ends_with(':') {
-                let second = lowered[1].as_str();
-                if matches!(
-                    second,
-                    "windows" | "program files" | "program files (x86)" | "programdata"
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    // Block OS install roots on any drive: X:\Windows, X:\Program Files,
+    // X:\ProgramData.
+    normal.first().is_some_and(|first| {
+        matches!(
+            first.as_str(),
+            "windows" | "program files" | "program files (x86)" | "programdata"
+        )
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -372,5 +442,48 @@ mod tests {
         assert!(!is_destructive_system_path(Path::new(
             "/var/folders/xy/T/com.example/cache"
         )));
+    }
+
+    #[test]
+    fn installer_cache_matches_only_root_package_files() {
+        let root = Path::new(r"C:\Windows\Installer");
+        assert!(is_package_in_installer_root(
+            Path::new(r"C:\Windows\Installer\1a2b3c.msi"),
+            root
+        ));
+        assert!(is_package_in_installer_root(
+            Path::new(r"C:\Windows\Installer\1a2b3c.MSP"),
+            root
+        ));
+        // The `{GUID}` subfolders hold live cached component files.
+        assert!(!is_package_in_installer_root(
+            Path::new(r"C:\Windows\Installer\{90160000-000F-0000-1000-0000000FF1CE}\x.msi"),
+            root
+        ));
+        assert!(!is_package_in_installer_root(
+            Path::new(r"C:\Windows\Installer\readme.txt"),
+            root
+        ));
+        assert!(!is_package_in_installer_root(
+            Path::new(r"C:\Windows\System32\foo.msi"),
+            root
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn installer_cache_root_packages_are_not_destructive() {
+        let Some(root) = windows_installer_root() else {
+            return;
+        };
+        let package = root.join("deadbeef.msi");
+        assert!(!is_destructive_system_path(&package));
+        // Component folders and non-package files keep the OS protection.
+        assert!(is_destructive_system_path(
+            &root
+                .join("{90160000-000F-0000-1000-0000000FF1CE}")
+                .join("x.msi")
+        ));
+        assert!(is_destructive_system_path(&root.join("readme.txt")));
     }
 }

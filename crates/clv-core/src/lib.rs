@@ -3,6 +3,7 @@ pub mod agent_sessions;
 pub mod apps;
 pub mod category;
 pub mod cleanup;
+pub mod installer_cache;
 pub mod large_files;
 pub mod locale;
 pub mod messages;
@@ -25,6 +26,11 @@ pub use cleanup::{
     CleanupExecutor, CleanupHistory, CleanupHistoryRecord, CleanupProgress, CleanupReport,
     FailedCleanupItem, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots, cross_volume_bytes,
     persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed, trash_usage,
+};
+pub use installer_cache::{
+    InstallerCacheCensus, InstallerCacheFile, InstallerCacheReport, InstallerCacheSkipReason,
+    InstallerCacheSummary, InstallerPatchRecord, InstallerPatchState, InstallerProductRecord,
+    classify as classify_installer_cache, still_removable,
 };
 pub use large_files::{LARGE_FILE_THRESHOLD_BYTES, LargeFileEntry};
 pub use locale::{

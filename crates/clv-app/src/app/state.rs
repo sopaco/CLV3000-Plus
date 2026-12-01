@@ -100,11 +100,14 @@ pub enum CleanupScope {
     SystemCache,
     /// Conservative orphan residue from `clv_core::orphans`.
     OrphanResidue,
+    /// Windows Installer cache (`C:\Windows\Installer`) packages no installed
+    /// product or patch references.
+    InstallerCache,
 }
 
 impl CleanupScope {
     /// Sidebar order; also the index into `cleanup_scope_counts()`.
-    pub const ORDER: [Self; 7] = [
+    pub const ORDER: [Self; 8] = [
         Self::All,
         Self::ProjectBuildCache,
         Self::SharedToolCache,
@@ -112,6 +115,7 @@ impl CleanupScope {
         Self::AiGenerated,
         Self::SystemCache,
         Self::OrphanResidue,
+        Self::InstallerCache,
     ];
 
     pub fn bucket(self) -> Option<CleanupBucket> {
@@ -123,6 +127,7 @@ impl CleanupScope {
             Self::AiGenerated => Some(CleanupBucket::AiGenerated),
             Self::SystemCache => Some(CleanupBucket::SystemCache),
             Self::OrphanResidue => Some(CleanupBucket::OrphanResidue),
+            Self::InstallerCache => Some(CleanupBucket::InstallerCache),
         }
     }
 
@@ -143,7 +148,7 @@ impl CleanupScope {
 pub struct CleanupViewStats {
     pub indices: Vec<usize>,
     /// Per-scope counts, indexed by `CleanupScope::ORDER`.
-    pub scope_counts: [usize; 7],
+    pub scope_counts: [usize; 8],
     pub selected_count: usize,
     pub selected_bytes: u64,
     pub hidden_selected_count: usize,
@@ -166,6 +171,10 @@ pub struct AppStore {
     pub cleanup_freed_bytes: u64,
     pub cleanup_current_path: Option<String>,
     pub status_message: Option<String>,
+    /// Text last sampled by the status-bar auto-dismiss ticker, and when it
+    /// first appeared. UI bookkeeping only — never persisted.
+    status_notice_seen: Option<String>,
+    status_notice_since: std::time::Instant,
     /// Source dimension of the Clean-page filter (single-select).
     pub cleanup_scope: CleanupScope,
     /// Risk dimension, composes with any scope instead of replacing it.
@@ -208,8 +217,35 @@ pub struct AppStore {
 }
 
 impl AppStore {
+    /// How long a transient status-bar notice stays visible.
+    ///
+    /// Long enough to read, short enough that a one-off "Saved" / "Scan done"
+    /// notice cannot permanently mask the standing scan summary.
+    pub const STATUS_NOTICE_TTL: Duration = Duration::from_secs(8);
+
     pub fn i18n(&self) -> I18n {
         I18n::from_settings(&self.settings)
+    }
+
+    /// Dismiss a transient status-bar notice once [`Self::STATUS_NOTICE_TTL`]
+    /// has elapsed.
+    ///
+    /// Driven by a 1s ticker rather than a per-assignment timer: comparing
+    /// against the last sampled text means none of the ~30 `status_message`
+    /// assignment sites has to remember to arm anything.
+    pub fn tick_status_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(msg) = self.status_message.as_deref() else {
+            self.status_notice_seen = None;
+            return;
+        };
+        if self.status_notice_seen.as_deref() != Some(msg) {
+            self.status_notice_seen = Some(msg.to_string());
+            self.status_notice_since = std::time::Instant::now();
+        } else if self.status_notice_since.elapsed() >= Self::STATUS_NOTICE_TTL {
+            self.status_message = None;
+            self.status_notice_seen = None;
+            cx.notify();
+        }
     }
 
     pub fn language(&self) -> Language {
@@ -274,7 +310,18 @@ impl AppStore {
             cleanup_freed_bytes: 0,
             cleanup_current_path: None,
             status_message: None,
-            cleanup_scope: CleanupScope::from_index(ui.scope_index),
+            status_notice_seen: None,
+            status_notice_since: std::time::Instant::now(),
+            cleanup_scope: {
+                let scope = CleanupScope::from_index(ui.scope_index);
+                // A session saved while an installer cache existed must not
+                // restore an invisible filter on a host without one.
+                if !cfg!(target_os = "windows") && scope == CleanupScope::InstallerCache {
+                    CleanupScope::All
+                } else {
+                    scope
+                }
+            },
             safe_only: ui.safe_only,
             search_query: ui.search_query.clone(),
             disk_total: 0,
@@ -725,7 +772,7 @@ impl AppStore {
         let query = self.search_query.trim().to_lowercase();
         let scope_bucket = self.cleanup_scope.bucket();
 
-        let mut scope_counts = [0usize; 7];
+        let mut scope_counts = [0usize; 8];
         let mut protected_hidden_count = 0usize;
         let mut indices = Vec::new();
 
@@ -791,7 +838,7 @@ impl AppStore {
         }
     }
 
-    pub fn cleanup_scope_counts(&self) -> [usize; 7] {
+    pub fn cleanup_scope_counts(&self) -> [usize; 8] {
         self.cleanup_view_stats().scope_counts
     }
 
@@ -1232,12 +1279,23 @@ impl AppStore {
                             store.scan_current_path = None;
                             store.selected_item_ids = default_selected_item_ids(&report.items);
                             let cancelled = report.cancelled;
+                            // `report` is moved into `last_report` below, so
+                            // snapshot the completeness flags first. The core
+                            // type documents a budget-limited report as
+                            // deliberately incomplete — it must never read as a
+                            // clean "Scan complete".
+                            let budget_exceeded = report.budget_exceeded;
+                            let error_count = report.errors.len();
                             store.last_report = Some(report);
                             if let Some(current) = &store.last_report {
                                 let _ = save_last_scan(current);
                             }
                             store.status_message = Some(if cancelled {
                                 store.i18n().scan_cancelled().into()
+                            } else if budget_exceeded {
+                                store.i18n().scan_budget_exceeded().into()
+                            } else if error_count > 0 {
+                                store.i18n().scan_complete_with_errors(error_count)
                             } else {
                                 store.i18n().scan_complete().into()
                             });
@@ -1621,6 +1679,7 @@ fn scope_count_index(bucket: CleanupBucket) -> Option<usize> {
         CleanupBucket::AiGenerated => Some(4),
         CleanupBucket::SystemCache => Some(5),
         CleanupBucket::OrphanResidue => Some(6),
+        CleanupBucket::InstallerCache => Some(7),
         // App-residue entries live in the apps view's own report.
         CleanupBucket::AppResidue => None,
     }

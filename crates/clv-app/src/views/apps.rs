@@ -14,7 +14,7 @@ use clv_core::{
     ScanItem, format_bytes,
 };
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{AnyElement, ScrollStrategy, Stateful, UniformListScrollHandle};
 use std::path::Path;
 
@@ -200,7 +200,7 @@ impl Render for AppsView {
                                         div()
                                             .w(px(280.))
                                             .flex_shrink_0()
-                                            .child(ui::std_input(Input::new(&search_input))),
+                                            .child(ui::search_field(&search_input)),
                                     )
                                     .child(
                                         div()
@@ -1109,7 +1109,16 @@ fn related_item_row(
                         .text_color(colors::text_secondary())
                         .child(size),
                 )
-                .child(ui::risk_badge(item.risk, lang)),
+                .child(ui::risk_badge(item.risk, lang))
+                // Right-click works on the row, but nothing advertises it.
+                // Registry keys carry a synthetic path, so they get no menu.
+                .when(item.category != CleanupCategory::RegistryLeftover, |this| {
+                    this.child(ui::row_actions_menu(
+                        eid(format!("app-more-{item_id}")),
+                        &path,
+                        i18n,
+                    ))
+                }),
         );
 
     // Wrap the context menu in an owned div: `ContextMenu<E>` composes as a

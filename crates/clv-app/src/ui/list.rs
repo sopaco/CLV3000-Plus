@@ -2,7 +2,8 @@
 
 use crate::prelude::*;
 use clv_core::Language;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::{
     ElementId, ListSizingBehavior, Subscription, UniformListScrollHandle, uniform_list,
 };
@@ -68,6 +69,18 @@ where
         lang,
     });
     state
+}
+
+/// Standard search box: leading magnifier icon and a clear (×) button, at the
+/// shared control height so it lines up with adjacent buttons.
+pub fn search_field(state: &Entity<InputState>) -> Input {
+    super::std_input(Input::new(state))
+        .cleanable(true)
+        .prefix(
+            Icon::new(IconName::Search)
+                .with_size(px(16.))
+                .text_color(crate::theme::colors::text_muted()),
+        )
 }
 
 /// Scrollable virtualized list pane for **fixed-height** rows.

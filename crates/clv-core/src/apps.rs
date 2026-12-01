@@ -281,6 +281,11 @@ pub struct WindowsScanInputs {
     pub registry_residue: Vec<RegistryResidueCandidate>,
     pub shortcuts: Vec<ShortcutCandidate>,
     pub residue_roots: Vec<ResidueRoot>,
+    /// Windows Installer cache census: every cached `.msi` / `.msp`, the
+    /// product and patch records that reference them, and the gates that say
+    /// whether the census can be trusted. Empty on non-Windows hosts.
+    #[serde(default)]
+    pub installer_cache: crate::installer_cache::InstallerCacheCensus,
 }
 
 impl WindowsScanInputs {

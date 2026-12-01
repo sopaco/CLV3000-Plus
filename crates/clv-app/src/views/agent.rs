@@ -5,7 +5,7 @@ use crate::theme::colors;
 use crate::ui::SearchInput;
 use clv_core::{AgentProject, RiskLevel, agent_reason_matches_query, format_agent_reason};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{ScrollStrategy, UniformListScrollHandle};
 use std::sync::Arc;
 
@@ -320,7 +320,7 @@ impl Render for AgentView {
                             .child(
                                 div()
                                     .w(px(280.))
-                                    .child(ui::std_input(Input::new(&search_input))),
+                                    .child(ui::search_field(&search_input)),
                             )
                             .child(
                                 ui::action_button(

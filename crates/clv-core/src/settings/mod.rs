@@ -58,6 +58,11 @@ pub struct AppSettings {
     /// user's `~/Library` and standard app roots; disable for very slow volumes.
     #[serde(default = "default_include_system_cleanup")]
     pub include_system_cleanup: bool,
+    /// Windows-only: read `C:\Windows\Installer` and offer packages that no
+    /// installed product or patch references. The scan is read-only; cleanup
+    /// needs administrator rights and stays `Caution`/unselected.
+    #[serde(default = "default_include_installer_cache")]
+    pub include_installer_cache: bool,
     pub auto_scan_weekly: bool,
     pub onboarding_done: bool,
     #[serde(default)]
@@ -87,6 +92,10 @@ fn default_include_system_cleanup() -> bool {
     true
 }
 
+fn default_include_installer_cache() -> bool {
+    true
+}
+
 fn default_scan_budget_ms() -> u64 {
     120_000
 }
@@ -104,6 +113,7 @@ impl Default for AppSettings {
             soft_delete_days: 7,
             include_agent_heuristics: true,
             include_system_cleanup: true,
+            include_installer_cache: true,
             auto_scan_weekly: false,
             onboarding_done: false,
             language: LanguagePreference::default(),

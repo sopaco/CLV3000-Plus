@@ -22,7 +22,11 @@ impl OnboardingView {
 }
 
 impl Render for OnboardingView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode_focus = [
+            ui::focus_id(window, cx, "mode-simple"),
+            ui::focus_id(window, cx, "mode-expert"),
+        ];
         let store = self.store.clone();
         let i18n = self.store.read(cx).i18n();
         let step = self.step;
@@ -40,10 +44,12 @@ impl Render for OnboardingView {
             .justify_center()
             .relative()
             .overflow_hidden()
+            .p_6()
             .child(ui::glow_orb_public(200., colors::accent_cyan(), 40., 60.))
             .child(
                 ui::glass_card()
-                    .w(px(580.))
+                    .w_full()
+                    .max_w(px(580.))
                     .p_8()
                     .flex()
                     .flex_col()
@@ -109,6 +115,7 @@ impl Render for OnboardingView {
                                 i18n.simple_mode_title(),
                                 i18n.simple_mode_desc(),
                                 !expert,
+                                &mode_focus[0],
                                 cx,
                                 |this, _, _, cx| {
                                     this.expert = false;
@@ -120,6 +127,7 @@ impl Render for OnboardingView {
                                 i18n.expert_mode_onboard_title(),
                                 i18n.expert_mode_onboard_desc(),
                                 expert,
+                                &mode_focus[1],
                                 cx,
                                 |this, _, _, cx| {
                                     this.expert = true;
@@ -143,7 +151,7 @@ impl Render for OnboardingView {
                                     .child(i18n.onboard_custom_paths_hint()),
                             )
                             .child(
-                                ui::glass_card()
+                                ui::soft_card()
                                     .p_4()
                                     .text_base()
                                     .text_color(colors::text_primary())
@@ -255,11 +263,13 @@ fn mode_option(
     title: &'static str,
     desc: &'static str,
     selected: bool,
+    focus: &gpui_kit::FocusHandle,
     cx: &mut Context<OnboardingView>,
     on_click: impl Fn(&mut OnboardingView, &gpui_kit::ClickEvent, &mut Window, &mut Context<OnboardingView>) + 'static,
 ) -> impl IntoElement {
-    ui::glass_card()
+    ui::soft_card()
         .p_4()
+        .border_1()
         .border_color(if selected {
             colors::accent_cyan()
         } else {
@@ -268,6 +278,8 @@ fn mode_option(
         .when(selected, |el| el.bg(colors::accent_blue_bg()))
         .cursor_pointer()
         .id(id)
+        .track_focus(focus)
+        .focus(|s| s.border_color(colors::accent_cyan()))
         .on_click(cx.listener(on_click))
         .child(
             div()

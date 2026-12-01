@@ -196,6 +196,8 @@ pub enum RuleDescription {
     R187,
     R188,
     R189,
+    R190,
+    R191,
 }
 
 impl RuleDescription {
@@ -389,6 +391,8 @@ impl RuleDescription {
         Self::R187,
         Self::R188,
         Self::R189,
+        Self::R190,
+        Self::R191,
     ];
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -1497,6 +1501,18 @@ impl RuleDescription {
                 "Codex CLI 命令历史",
                 "Codex CLI command history",
                 "Codex CLI のコマンド履歴",
+            ),
+            R190 => tr(
+                lang,
+                "Windows Installer 缓存中的无主安装包，没有任何已安装产品或补丁引用它",
+                "Orphaned installer package in the Windows Installer cache; no installed product or patch references it",
+                "Windows Installer キャッシュ内の孤立したインストーラーパッケージ。インストール済みの製品やパッチから参照されていません",
+            ),
+            R191 => tr(
+                lang,
+                "Windows Installer 缓存中已被取代的补丁包，Windows 已记录更新的补丁",
+                "Superseded patch package in the Windows Installer cache; Windows records a newer patch",
+                "Windows Installer キャッシュ内の置き換え済みパッチパッケージ。Windows はより新しいパッチを記録しています",
             ),
         }
     }

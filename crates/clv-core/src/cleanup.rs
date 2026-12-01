@@ -1,3 +1,4 @@
+use crate::category::CleanupCategory;
 use crate::models::{RiskLevel, ScanItem};
 use crate::paths::{is_destructive_system_path, user_home_dir};
 use crate::settings::{AppSettings, trash_dir};
@@ -7,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
@@ -298,6 +300,13 @@ pub fn cleanup_allowed_roots(settings: &AppSettings) -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     roots.push(PathBuf::from("/Applications"));
+    // Cached installer packages live outside every user root. Only root-level
+    // `.msi` / `.msp` files pass `is_destructive_system_path`, so this grants
+    // the allow-list entry without opening the live `{GUID}` subfolders.
+    #[cfg(target_os = "windows")]
+    if let Some(root) = crate::paths::windows_installer_root() {
+        roots.push(root);
+    }
     roots
 }
 
@@ -338,7 +347,15 @@ pub struct CleanupExecutor {
     /// these roots. Production passes the configured scan roots plus the
     /// per-user roots that global and app-residue rules legitimately target.
     allowed_roots: Vec<PathBuf>,
+    /// Live re-check for Windows Installer cache items. The scan may be hours
+    /// old; an install that started in between can turn an orphaned package
+    /// into a live one. Supplied by `clv-platform`, which owns the MSI API.
+    /// When absent, installer items are refused (fail-closed).
+    installer_verifier: Option<InstallerVerifier>,
 }
+
+/// Re-asks Windows whether a cached installer package is still unreferenced.
+type InstallerVerifier = Arc<dyn Fn(&ScanItem) -> Result<(), String> + Send + Sync>;
 
 impl CleanupExecutor {
     pub fn new(settings: AppSettings) -> Self {
@@ -346,6 +363,7 @@ impl CleanupExecutor {
             settings,
             trash_root: None,
             allowed_roots: Vec::new(),
+            installer_verifier: None,
         }
     }
 
@@ -365,6 +383,17 @@ impl CleanupExecutor {
             .into_iter()
             .filter(|root| root.is_absolute() && root.components().count() >= 2)
             .collect();
+        self
+    }
+
+    /// Supplies the live Windows Installer re-check. Without it, items in the
+    /// installer-cache category are refused rather than deleted on a stale
+    /// scan.
+    pub fn with_installer_verifier<F>(mut self, verifier: F) -> Self
+    where
+        F: Fn(&ScanItem) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.installer_verifier = Some(Arc::new(verifier));
         self
     }
 
@@ -439,6 +468,16 @@ impl CleanupExecutor {
             }
         }
         Ok(())
+    }
+
+    /// `Some(reason)` when an installer-cache item must be kept. No verifier
+    /// configured means keep: the platform check is the only evidence that
+    /// Windows still does not reference the package.
+    fn installer_refusal(&self, item: &ScanItem) -> Option<String> {
+        match &self.installer_verifier {
+            Some(verifier) => verifier(item).err(),
+            None => Some("the live installer check is not available".into()),
+        }
     }
 
     pub fn execute<F>(&self, items: &[ScanItem], on_progress: F) -> CleanupReport
@@ -534,6 +573,28 @@ impl CleanupExecutor {
                     freed_bytes: report.freed_bytes,
                 });
                 continue;
+            }
+
+            // Installer-cache items are proven from records that change
+            // between scan and click. Re-ask Windows now; a package that
+            // became live is kept, never deleted on yesterday's verdict.
+            if item.category == CleanupCategory::InstallerCache {
+                if let Some(reason) = self.installer_refusal(item) {
+                    tracing::warn!(
+                        "cleanup: refused installer package {} ({reason})",
+                        item.path.display()
+                    );
+                    report
+                        .protected
+                        .push((item.path.clone(), format!("installer re-check: {reason}")));
+                    on_progress(CleanupProgress {
+                        completed: index + 1,
+                        total,
+                        current_path: item.path.clone(),
+                        freed_bytes: report.freed_bytes,
+                    });
+                    continue;
+                }
             }
 
             // Dry run still runs every safety check, but never touches the
@@ -1417,5 +1478,61 @@ mod tests {
         let mut perms = fs::metadata(&locked).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&locked, perms).unwrap();
+    }
+
+    fn installer_item(path: PathBuf) -> ScanItem {
+        ScanItem {
+            category: CleanupCategory::InstallerCache,
+            risk: RiskLevel::Caution,
+            description: RuleDescription::R190,
+            ..scan_item(path)
+        }
+    }
+
+    #[test]
+    fn installer_items_are_refused_without_a_live_verifier() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("orphan.msi");
+        fs::write(&src, "x".repeat(1024)).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.soft_delete = false;
+        let report = CleanupExecutor::new(settings).execute(&[installer_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert!(src.exists());
+        assert_eq!(report.protected.len(), 1);
+    }
+
+    #[test]
+    fn installer_items_are_refused_when_the_recheck_says_keep() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("live.msi");
+        fs::write(&src, "x".repeat(1024)).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.soft_delete = false;
+        let report = CleanupExecutor::new(settings)
+            .with_installer_verifier(|_| Err("still referenced".into()))
+            .execute(&[installer_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn installer_items_are_removed_when_the_recheck_agrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("orphan.msi");
+        fs::write(&src, "x".repeat(1024)).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.soft_delete = false;
+        let report = CleanupExecutor::new(settings)
+            .with_installer_verifier(|_| Ok(()))
+            .execute(&[installer_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 1);
+        assert!(!src.exists());
     }
 }

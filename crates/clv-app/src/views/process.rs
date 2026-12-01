@@ -6,7 +6,7 @@ use crate::ui::SearchInput;
 use clv_core::format_bytes;
 use clv_platform::{ProcessEnumerator, ProcessInfo, ProcessSort};
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{ScrollStrategy, Subscription, UniformListScrollHandle};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,18 @@ impl ProcessView {
             .list(sort)
     }
 
+    /// Adopt an enumeration result and prune selections for PIDs that no
+    /// longer exist.
+    ///
+    /// The process list refreshes every 2s; without this a process that exits
+    /// on its own stays "selected" and the batch kill would keep targeting a
+    /// dead PID.
+    fn adopt_processes(&mut self, processes: Vec<ProcessInfo>) {
+        let live: HashSet<u32> = processes.iter().map(|proc| proc.pid).collect();
+        self.selected.retain(|pid| live.contains(pid));
+        self.all_processes = processes;
+    }
+
     fn filtered_processes(&self) -> Vec<ProcessInfo> {
         let query = self.search_query.trim().to_lowercase();
         if query.is_empty() {
@@ -149,7 +161,7 @@ impl ProcessView {
                     return;
                 }
                 view.enumerator = Some(enumerator);
-                view.all_processes = processes;
+                view.adopt_processes(processes);
                 cx.notify();
                 view.spawn_poll_loop(cx);
             })
@@ -182,7 +194,7 @@ impl ProcessView {
                 if view.poll_generation != poll_gen || !view.visible {
                     return;
                 }
-                view.all_processes = processes;
+                view.adopt_processes(processes);
                 cx.notify();
             })
             .ok();
@@ -225,7 +237,7 @@ impl ProcessView {
                         if !view.visible || view.poll_generation != poll_gen {
                             false
                         } else {
-                            view.all_processes = processes;
+                            view.adopt_processes(processes);
                             cx.notify();
                             true
                         }
@@ -387,7 +399,7 @@ impl Render for ProcessView {
                                 .child(
                                     div()
                                         .w(px(240.))
-                                        .child(ui::std_input(Input::new(&search_input))),
+                                        .child(ui::search_field(&search_input)),
                                 )
                                 .child(sort_button(
                                     "sort-mem",

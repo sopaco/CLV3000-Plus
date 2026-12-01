@@ -63,6 +63,20 @@ impl ClvApp {
         })
         .detach();
 
+        // Transient status-bar notices ("Settings saved", "Scan cancelled", …)
+        // expire on their own. Without this they stay forever and permanently
+        // hide the standing "can be freed" summary.
+        let store_for_status = store.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                store_for_status.update(cx, |store, cx| store.tick_status_notice(cx));
+            }
+        })
+        .detach();
+
         // OS appearance flips (Windows: WM_SETTINGCHANGE/ImmersiveColorSet,
         // macOS: effectiveAppearance change) land here. Only "follow system"
         // re-resolves; explicit skins stay untouched. apply_theme reads the
@@ -259,7 +273,12 @@ impl Render for ClvApp {
                     .bg(ui::sidebar_gradient())
                     .border_r_1()
                     .border_color(colors::panel_divider())
-                    .child(ui::sidebar_logo())
+                    .child(ui::sidebar_logo(window, cx, {
+                        let store = self.store.clone();
+                        move |_, _, cx| {
+                            store.update(cx, |s, cx| s.set_page(AppPage::Dashboard, cx));
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()

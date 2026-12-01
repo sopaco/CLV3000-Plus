@@ -3,16 +3,23 @@ use crate::i18n::{self, I18n};
 use crate::prelude::*;
 use crate::theme::{colors, corner_md, corner_sm};
 use crate::ui::SearchInput;
-use clv_core::{CleanupBucket, CleanupHistoryRecord, Language, ScanItem};
+use clv_core::{
+    CleanupBucket, CleanupHistoryRecord, InstallerCacheSkipReason, Language, ScanItem, format_bytes,
+};
 use gpui_kit::component::Icon;
 use gpui_kit::component::dialog::DialogButtonProps;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{ScrollStrategy, Stateful, UniformListScrollHandle};
 use std::path::Path;
 
 /// Virtualized row slot — card body + gap between rows.
-const CLEANUP_ROW_H: f32 = 108.;
-const CLEANUP_CARD_H: f32 = 96.;
+///
+/// `uniform_list` needs a fixed row height, so the numbers have to fit the
+/// tallest real content: `p_4` (32) + path/size line (36) + `gap_1` (4) +
+/// risk/meta line (~26) = ~98. The old 96 card clipped the meta line by a
+/// couple of pixels once the compact risk badge landed.
+const CLEANUP_ROW_H: f32 = 112.;
+const CLEANUP_CARD_H: f32 = 100.;
 const CLEANUP_PATH_ROW_H: f32 = 36.;
 
 pub struct CleanupView {
@@ -154,14 +161,18 @@ impl CleanupView {
                                     .child(ui::risk_badge(item.risk, lang))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_base()
                                             .text_color(colors::text_muted())
+                                            .truncate()
                                             .child(i18n::tech_stack_label(lang, item.stack)),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .text_base()
                                             .text_color(colors::text_muted())
+                                            .truncate()
                                             .child(i18n::scan_category_label(lang, item.category)),
                                     ),
                             ),
@@ -171,11 +182,13 @@ impl CleanupView {
                             .flex()
                             .flex_shrink_0()
                             .items_center()
+                            .gap_1()
                             .h(px(CLEANUP_PATH_ROW_H))
                             .child(
                                 ui::std_button(Button::new(exp_id).ghost().label(i18n.details()))
                                     .on_click(cx.listener({
                                         let ok_text = i18n.dialog_ok();
+                                        let detail_path = item_path.clone();
                                         move |_, _, window, cx| {
                                             open_item_detail_dialog(
                                                 window,
@@ -183,11 +196,18 @@ impl CleanupView {
                                                 ok_text,
                                                 &item_name,
                                                 &item_description,
-                                                &item_path,
+                                                &detail_path,
                                             );
                                         }
                                     })),
-                            ),
+                            )
+                            // Visible entry point for Open Location / Copy Path;
+                            // right-click still works, but nothing advertised it.
+                            .child(ui::row_actions_menu(
+                                eid(format!("more-{id}")),
+                                &item_path,
+                                i18n,
+                            )),
                     ),
             ),
         )
@@ -197,6 +217,18 @@ impl CleanupView {
 impl Render for CleanupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let search_input = self.ensure_search_input(window, cx);
+        // Focus handles are keyed window state; create them before the
+        // long-lived `store_ref` borrow freezes `cx`.
+        let filter_focus = CleanupScope::ORDER
+            .iter()
+            .map(|scope| {
+                ui::focus_id(
+                    window,
+                    cx,
+                    SharedString::from(format!("focus-filter-{}", scope.index())),
+                )
+            })
+            .collect::<Vec<_>>();
         let store_ref = self.store.read(cx);
         let i18n = store_ref.i18n();
         let lang = store_ref.language();
@@ -223,6 +255,12 @@ impl Render for CleanupView {
             .last_report
             .as_ref()
             .is_some_and(|r| r.sizes_truncated);
+        // A budget-limited report is deliberately incomplete; surface it next
+        // to the truncated-size hint instead of only in the transient status.
+        let budget_exceeded = store_ref
+            .last_report
+            .as_ref()
+            .is_some_and(|r| r.budget_exceeded);
         // Most recent cleanup record drives the "view failure details" entry.
         let last_failure = store_ref.cleanup_history.records.last().cloned();
         let has_failure_details = last_failure
@@ -234,6 +272,15 @@ impl Render for CleanupView {
         let scope_hint = active_scope
             .bucket()
             .map(|bucket| i18n::cleanup_scope_hint(lang, bucket));
+        let installer_summary = store_ref
+            .last_report
+            .as_ref()
+            .map(|report| report.installer_cache.clone())
+            .unwrap_or_default();
+        let installer_skipped = installer_summary.skipped;
+        // Both skip reasons share one banner, so name the busier one here to
+        // keep the text a single expression.
+        let installer_busy = installer_skipped == Some(InstallerCacheSkipReason::InstallerBusy);
 
         div()
             .size_full()
@@ -285,6 +332,12 @@ impl Render for CleanupView {
                         CleanupScope::ORDER
                             .iter()
                             .enumerate()
+                            .filter(|(_, scope)| {
+                                // The installer cache only exists on Windows; an
+                                // always-empty filter would just be noise.
+                                cfg!(target_os = "windows")
+                                    || **scope != CleanupScope::InstallerCache
+                            })
                             .map(|(index, &scope)| {
                                 filter_row(
                                     scope,
@@ -293,6 +346,7 @@ impl Render for CleanupView {
                                     scope == active_scope,
                                     &store,
                                     &scroll_handle,
+                                    &filter_focus[index],
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -434,7 +488,7 @@ impl Render for CleanupView {
                             .child(
                                 div()
                                     .w_full()
-                                    .child(ui::std_input(Input::new(&search_input))),
+                                    .child(ui::search_field(&search_input)),
                             )
                             .when(scope_hint.is_some(), |header| {
                                 header.child(
@@ -452,7 +506,89 @@ impl Render for CleanupView {
                                                 .child(scope_hint.unwrap_or_default()),
                                         ),
                                 )
-                            }),
+                            })
+                            .when(
+                                installer_skipped == Some(InstallerCacheSkipReason::NotElevated),
+                                |header| {
+                                    header.child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .gap_3()
+                                            .items_center()
+                                            .rounded(corner_sm())
+                                            .bg(colors::accent_blue_bg())
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(colors::text_secondary())
+                                                    .child(i18n.installer_cache_not_elevated()),
+                                            )
+                                            .child(
+                                                ui::std_button(
+                                                    Button::new("installer-restart-elevated")
+                                                        .label(
+                                                            i18n.installer_cache_restart_elevated(),
+                                                        ),
+                                                )
+                                                .on_click(|_, _, _| {
+                                                    let _ = clv_platform::relaunch_elevated();
+                                                }),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(
+                                matches!(
+                                    installer_skipped,
+                                    Some(
+                                        InstallerCacheSkipReason::CensusIncomplete
+                                            | InstallerCacheSkipReason::InstallerBusy
+                                    )
+                                ),
+                                |header| {
+                                    header.child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .items_center()
+                                            .rounded(corner_sm())
+                                            .bg(colors::accent_blue_bg())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(colors::warn_orange())
+                                                    .child(if installer_busy {
+                                                        i18n.installer_cache_busy()
+                                                    } else {
+                                                        i18n.installer_cache_incomplete()
+                                                    }),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(
+                                installer_summary.left_alone_files > 0
+                                    && (installer_summary.orphaned_files > 0
+                                        || installer_summary.superseded_files > 0),
+                                |header| {
+                                    header.child(
+                                        div()
+                                            .w_full()
+                                            .px_3()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(colors::text_muted())
+                                            .child(i18n.installer_cache_left_alone(
+                                                installer_summary.left_alone_files,
+                                                &format_bytes(installer_summary.left_alone_bytes),
+                                            )),
+                                    )
+                                },
+                            ),
                     )
                     .child(ui::panel_divider())
                     .child(ui::list_body(
@@ -610,6 +746,14 @@ impl Render for CleanupView {
                                         },
                                     ),
                             )
+                            .when(budget_exceeded, |col| {
+                                col.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors::warn_orange())
+                                        .child(i18n.scan_budget_exceeded()),
+                                )
+                            })
                             .when(sizes_truncated, |row| {
                                 row.child(
                                     div()
@@ -836,6 +980,7 @@ fn scope_label(i18n: &I18n, lang: Language, scope: CleanupScope) -> SharedString
         CleanupScope::AiGenerated => CleanupBucket::AiGenerated,
         CleanupScope::SystemCache => CleanupBucket::SystemCache,
         CleanupScope::OrphanResidue => CleanupBucket::OrphanResidue,
+        CleanupScope::InstallerCache => CleanupBucket::InstallerCache,
     };
     i18n::cleanup_bucket_label(lang, bucket).into()
 }
@@ -862,6 +1007,7 @@ fn filter_row(
     active: bool,
     store: &Entity<AppStore>,
     scroll_handle: &UniformListScrollHandle,
+    focus: &gpui_kit::FocusHandle,
 ) -> Stateful<Div> {
     let id = eid(format!("filter-scope-{}", scope.index()));
     let label: SharedString = label.into();
@@ -891,6 +1037,8 @@ fn filter_row(
         .justify_between()
         .rounded(corner_sm())
         .cursor_pointer()
+        .track_focus(focus)
+        .focus(ui::focus_ring)
         .child(
             div()
                 .flex_1()

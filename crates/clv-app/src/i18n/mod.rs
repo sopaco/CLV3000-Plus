@@ -1363,6 +1363,25 @@ impl I18n {
         self.t("扫描完成", "Scan complete", "スキャン完了")
     }
 
+    /// Shown instead of [`Self::scan_complete`] when the scan deadline stopped
+    /// traversal early: the report is deliberately partial.
+    pub fn scan_budget_exceeded(&self) -> &'static str {
+        self.t(
+            "扫描超出时间预算，结果可能不完整",
+            "Scan hit the time budget; results may be incomplete",
+            "スキャンが時間予算を超えたため、結果が不完全な可能性があります",
+        )
+    }
+
+    /// Shown when the scan finished but some paths could not be read.
+    pub fn scan_complete_with_errors(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("扫描完成，但有 {count} 处路径读取失败"),
+            Language::En => format!("Scan complete, but {count} path(s) could not be read"),
+            Language::Ja => format!("スキャン完了。ただし {count} 件のパスを読み取れませんでした"),
+        }
+    }
+
     pub fn select_items_first(&self) -> &'static str {
         self.t(
             "请先选择要清理的项目",
@@ -1827,6 +1846,56 @@ impl I18n {
         )
     }
 
+    pub fn installer_cache_not_elevated(&self) -> &'static str {
+        self.t(
+            "未以管理员身份运行：安装包缓存已统计大小，但不会列出可清理项",
+            "Not running as administrator: the installer cache was measured but no items are offered",
+            "管理者として実行していないため、インストーラー キャッシュはサイズのみ集計し、削除候補は表示しません",
+        )
+    }
+
+    pub fn installer_cache_incomplete(&self) -> &'static str {
+        self.t(
+            "安装包清单未能完整读取，本次不提供任何安装包缓存清理项",
+            "The installer inventory could not be read completely; no installer-cache items are offered this scan",
+            "インストーラーの一覧を完全に読み取れなかったため、今回は削除候補を表示しません",
+        )
+    }
+
+    pub fn installer_cache_busy(&self) -> &'static str {
+        self.t(
+            "安装或更新正在进行（或系统等待重启），本次不提供安装包缓存清理项",
+            "An install or update is in progress (or a reboot is pending); no installer-cache items are offered",
+            "インストール／更新の実行中（または再起動待ち）のため、削除候補を表示しません",
+        )
+    }
+
+    pub fn installer_cache_restart_elevated(&self) -> &'static str {
+        self.t(
+            "以管理员身份重启",
+            "Restart as administrator",
+            "管理者として再起動",
+        )
+    }
+
+    pub fn installer_cache_left_alone(&self, files: usize, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("另有 {files} 个安装包（{bytes}）仍被引用，已原样保留")
+            }
+            Language::En => {
+                format!(
+                    "{files} installer packages ({bytes}) are still referenced and were left untouched"
+                )
+            }
+            Language::Ja => {
+                format!(
+                    "{files} 個のインストーラー パッケージ（{bytes}）は参照中のためそのまま保持しました"
+                )
+            }
+        }
+    }
+
     pub fn restore(&self) -> &'static str {
         self.t("还原", "Restore", "復元")
     }
@@ -2186,6 +2255,22 @@ impl I18n {
             "读取 ~/Library 等系统缓存目录；在较慢的磁盘上可关闭以缩短扫描时间",
             "Read ~/Library and other system cache folders; disable on slow volumes to speed up scans",
             "~/Library などのシステムキャッシュを読み込みます。低速なディスクではオフにすると高速化できます",
+        )
+    }
+
+    pub fn settings_installer_cache_label(&self) -> &'static str {
+        self.t(
+            "扫描 Windows Installer 缓存",
+            "Scan the Windows Installer cache",
+            "Windows Installer キャッシュをスキャン",
+        )
+    }
+
+    pub fn settings_installer_cache_desc(&self) -> &'static str {
+        self.t(
+            "检查 C:\\Windows\\Installer 下已无产品或补丁引用的 .msi / .msp；需管理员权限才能清理",
+            "Find cached .msi / .msp packages no product or patch references; administrator rights are needed to clean them",
+            "どの製品・パッチからも参照されていない .msi / .msp を検出します。削除には管理者権限が必要です",
         )
     }
 

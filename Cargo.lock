@@ -950,6 +950,7 @@ name = "clv-platform"
 version = "1.2.5"
 dependencies = [
  "anyhow",
+ "chrono",
  "clv-core",
  "directories",
  "libc",

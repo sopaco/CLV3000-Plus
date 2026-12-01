@@ -59,6 +59,9 @@ pub enum CleanupCategory {
     RegistryLeftover,
     /// Windows: Start Menu / Desktop `.lnk` shortcuts (M2).
     AppShortcut,
+    /// Windows: cached `.msi` / `.msp` packages in `C:\Windows\Installer` that
+    /// no installed product or patch references any more.
+    InstallerCache,
 }
 
 impl CleanupCategory {
@@ -72,6 +75,10 @@ impl CleanupCategory {
             // Orphan residue is a first-class Clean-page bucket; the apps
             // view keeps its own AppEntry report untouched.
             Self::OrphanResidue => CleanupBucket::OrphanResidue,
+            // Windows Installer cache: its own bucket because the evidence
+            // (product/patch records) and the review story differ from
+            // ordinary system caches.
+            Self::InstallerCache => CleanupBucket::InstallerCache,
             Self::Toolchain
             | Self::VirtualEnv
             | Self::TestEnv

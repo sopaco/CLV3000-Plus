@@ -9,7 +9,7 @@ use clv_core::{
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::{Subscription, Window};
+use gpui_kit::{Stateful, Subscription, Window};
 
 pub struct SettingsView {
     store: Entity<AppStore>,
@@ -301,7 +301,13 @@ impl Render for SettingsView {
                         i18n.settings_title(),
                         i18n.settings_subtitle(),
                     ))
-                    .child(theme_selector(&i18n, settings.theme, store.clone(), cx))
+                    .child(theme_selector(
+                        &i18n,
+                        settings.theme,
+                        store.clone(),
+                        window,
+                        cx,
+                    ))
                     .child(language_selector(
                         &i18n,
                         settings.language,
@@ -528,12 +534,18 @@ impl Render for SettingsView {
                                     ),
                             )
                             .children(path_rows)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors::warn_orange())
-                                    .child(i18n.settings_scan_paths_empty_hint()),
-                            ),
+                            // Neutral explanatory hint, only relevant when the
+                            // list is actually empty. It used to render in
+                            // warning orange at all times, which made a normal
+                            // state look like an error.
+                            .when(settings.scan_paths.is_empty(), |card: Div| {
+                                card.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors::text_muted())
+                                        .child(i18n.settings_scan_paths_empty_hint()),
+                                )
+                            }),
                     )
                     .child(textarea_card(
                         i18n.settings_exclude_paths_title(),
@@ -562,7 +574,7 @@ impl Render for SettingsView {
                                     .text_color(colors::text_primary())
                                     .child(i18n.settings_advanced_title()),
                             )
-                            .child(ui::setting_row(
+                            .child(ui::setting_row_inline(
                                 i18n.settings_system_cleanup_label(),
                                 i18n.settings_system_cleanup_desc(),
                                 Switch::new("system-cleanup")
@@ -582,7 +594,27 @@ impl Render for SettingsView {
                                         }
                                     }),
                             ))
-                            .child(ui::setting_row(
+                            .child(ui::setting_row_inline(
+                                i18n.settings_installer_cache_label(),
+                                i18n.settings_installer_cache_desc(),
+                                Switch::new("installer-cache")
+                                    .checked(settings.include_installer_cache)
+                                    .cursor_pointer()
+                                    .on_click({
+                                        let store = store.clone();
+                                        move |checked, _, cx| {
+                                            store.update(cx, |s, cx| {
+                                                s.update_settings(
+                                                    |settings| {
+                                                        settings.include_installer_cache = *checked
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
+                            ))
+                            .child(ui::setting_row_inline(
                                 i18n.settings_dry_run_label(),
                                 i18n.settings_dry_run_desc(),
                                 Switch::new("dry-run")
@@ -756,7 +788,13 @@ impl Render for SettingsView {
     }
 }
 
-fn theme_selector(i18n: &I18n, current: ThemePreference, store: Entity<AppStore>, cx: &App) -> Div {
+fn theme_selector(
+    i18n: &I18n,
+    current: ThemePreference,
+    store: Entity<AppStore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     const THEMES: [ThemePreference; 6] = [
         ThemePreference::System,
         ThemePreference::Defender,
@@ -784,12 +822,24 @@ fn theme_selector(i18n: &I18n, current: ThemePreference, store: Entity<AppStore>
                 .child(i18n.theme_section_desc()),
         )
         .child(
-            div().flex().flex_col().gap_2().children(
-                THEMES
-                    .into_iter()
-                    .map(|theme| theme_option(theme, current == theme, i18n, store.clone(), cx)),
-            ),
+            div().flex().flex_wrap().gap_2().children(THEMES.into_iter().map(|theme| {
+                // The focus handle has to be created here, where `cx` is still
+                // mutable; `theme_option` only needs the resolved handle.
+                let focus = ui::focus_id(window, cx, theme_id(theme));
+                theme_option(theme, current == theme, i18n, store.clone(), focus, cx)
+            })),
         )
+}
+
+fn theme_id(theme: ThemePreference) -> &'static str {
+    match theme {
+        ThemePreference::System => "theme-system",
+        ThemePreference::Defender => "theme-defender",
+        ThemePreference::Blossom => "theme-blossom",
+        ThemePreference::Neon => "theme-neon",
+        ThemePreference::Aurora => "theme-aurora",
+        ThemePreference::Fluent => "theme-fluent",
+    }
 }
 
 fn theme_option(
@@ -797,16 +847,10 @@ fn theme_option(
     active: bool,
     i18n: &I18n,
     store: Entity<AppStore>,
+    focus: gpui_kit::FocusHandle,
     cx: &App,
-) -> impl IntoElement {
-    let id = match theme {
-        ThemePreference::System => "theme-system",
-        ThemePreference::Defender => "theme-defender",
-        ThemePreference::Blossom => "theme-blossom",
-        ThemePreference::Neon => "theme-neon",
-        ThemePreference::Aurora => "theme-aurora",
-        ThemePreference::Fluent => "theme-fluent",
-    };
+) -> Stateful<Div> {
+    let id = theme_id(theme);
     // "跟随系统"卡片的色板与说明要反映当前解析到的皮肤，让用户预览实际效果。
     let system_dark = appearance_is_dark(cx.window_appearance());
     let swatch_skin = resolve_theme(theme, system_dark);
@@ -835,13 +879,16 @@ fn theme_option(
 
     div()
         .id(id)
-        .w_full()
+        .flex_1()
+        .min_w(px(280.))
         .p_3()
         .rounded(px(6.))
         .border_1()
         .border_color(border)
         .bg(bg)
         .cursor_pointer()
+        .track_focus(&focus)
+        .focus(|s| s.border_color(colors::accent_blue()))
         .on_click({
             let store = store.clone();
             move |_, _, cx| {

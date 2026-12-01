@@ -89,6 +89,23 @@ impl Render for LargeFilesView {
                             i18n.large_files_empty_title(),
                             i18n.large_files_empty_hint(),
                         )
+                        // The empty state used to be a dead end: it explained
+                        // why the list was empty but offered no way to fill it.
+                        .child(
+                            ui::action_button(
+                                "lf-rescan",
+                                i18n.rescan(),
+                                Some(ui::ACTION_SCAN),
+                                true,
+                                cx,
+                            )
+                            .on_click({
+                                let store = store_entity.clone();
+                                move |_, _, cx| {
+                                    store.update(cx, |s, cx| s.start_scan(cx));
+                                }
+                            }),
+                        )
                         .into_any_element()
                     } else {
                         ui::glass_card()

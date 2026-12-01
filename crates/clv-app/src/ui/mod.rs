@@ -16,7 +16,7 @@ use crate::i18n::{self, I18n};
 use crate::prelude::*;
 use crate::theme::{colors, corner_sm};
 use clv_core::RiskLevel;
-use gpui_kit::component::menu::{self, ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::menu::{self, ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::{
     Animation, AnimationExt, ClipboardItem, ElementId, InteractiveElement, Stateful, ease_in_out,
@@ -29,6 +29,28 @@ use std::time::Duration;
 pub fn surface_pressable(el: Stateful<Div>) -> Stateful<Div> {
     el.hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.55)))
         .active(|s| s.bg(colors::accent_blue_bg_pressed().opacity(0.75)))
+}
+
+/// Persistent focus handle for a hand-rolled clickable surface.
+///
+/// Pair with [`focus_ring`]: `track_focus` makes the element reachable with
+/// Tab, and GPUI turns Enter / Space on a focused element into its `on_click`.
+/// The handle must survive re-renders — a fresh one per frame would drop the
+/// keyboard focus immediately — hence keyed window state.
+pub fn focus_id(
+    window: &mut Window,
+    cx: &mut App,
+    id: impl Into<gpui_kit::ElementId>,
+) -> gpui_kit::FocusHandle {
+    window
+        .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone()
+}
+
+/// Visible keyboard-focus ring for surfaces that are not gpui-kit buttons.
+pub fn focus_ring(style: gpui_kit::StyleRefinement) -> gpui_kit::StyleRefinement {
+    style.border_1().border_color(colors::accent_blue())
 }
 
 /// Vertical scroll region — place inside a `flex_1 min_h_0` parent.
@@ -245,6 +267,50 @@ where
     })
 }
 
+/// Visible "more actions" trigger for a path-bearing row.
+///
+/// Right-click still opens the same Open Location / Copy Path menu (see
+/// [`ctx_menu`]), but nothing in the UI advertises that, so new users never
+/// find it. This ellipsis button is the discoverable entry point.
+pub fn row_actions_menu(
+    id: impl Into<SharedString>,
+    path: &std::path::Path,
+    i18n: &I18n,
+) -> impl IntoElement {
+    let open_target = folder_open_target(path);
+    let path_text = path.display().to_string();
+    let open_label = i18n.open_location();
+    let copy_label = i18n.copy_path();
+
+    let trigger = Button::new(id.into())
+        .icon(Icon::new(IconName::EllipsisVertical).with_size(px(16.)))
+        .ghost()
+        .w(px(32.))
+        .h(px(28.))
+        .cursor_pointer();
+
+    trigger.dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+        // The menu builder is `Fn` (it can run on every open), so the captured
+        // path values are cloned per invocation instead of being moved out.
+        let open_target = open_target.clone();
+        let path_text = path_text.clone();
+        menu.item(
+            PopupMenuItem::new(open_label)
+                .icon(Icon::new(ACTION_OPEN_FOLDER))
+                .on_click(move |_, _, _| {
+                    open::that(&open_target).ok();
+                }),
+        )
+        .item(
+            PopupMenuItem::new(copy_label)
+                .icon(Icon::new(IconName::Copy))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_text.clone()));
+                }),
+        )
+    })
+}
+
 /// Open a directory as-is; for a file, open its parent folder.
 pub fn folder_open_target(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_dir() {
@@ -297,29 +363,36 @@ pub fn risk_badge(risk: RiskLevel, lang: clv_core::Language) -> Div {
 }
 
 pub fn setting_row(label: &str, desc: &str, control: Switch) -> Div {
-    card().p_4().child(
-        h_flex()
-            .justify_between()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::text_primary())
-                            .child(label.to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_base()
-                            .text_color(colors::text_secondary())
-                            .child(desc.to_string()),
-                    ),
-            )
-            .child(control),
-    )
+    card().p_4().child(setting_row_inline(label, desc, control))
+}
+
+/// Same label / description / control row **without** card chrome.
+///
+/// Use this when the row already sits inside a card — nesting `card()` inside
+/// another card stacks two borders + two shadows and reads as a visual seam.
+pub fn setting_row_inline(label: &str, desc: &str, control: Switch) -> Div {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::text_primary())
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(colors::text_secondary())
+                        .child(desc.to_string()),
+                ),
+        )
+        .child(control)
 }

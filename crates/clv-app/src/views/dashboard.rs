@@ -84,7 +84,16 @@ impl DashboardView {
 }
 
 impl Render for DashboardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus handles are keyed window state, so they must be created before
+        // the long-lived `store` borrow below (which freezes `cx`).
+        let tile_focus = [
+            ui::focus_id(window, cx, "tile-disk"),
+            ui::focus_id(window, cx, "tile-clean"),
+            ui::focus_id(window, cx, "tile-agent"),
+            ui::focus_id(window, cx, "tile-large-files"),
+            ui::focus_id(window, cx, "tile-startup"),
+        ];
         let store = self.store.read(cx);
         let i18n = store.i18n();
         let reclaimable = store
@@ -236,6 +245,7 @@ impl Render for DashboardView {
                                 disk_tile_value,
                                 disk_tile_hint,
                                 colors::accent_cyan(),
+                                &tile_focus[0],
                                 {
                                     let store = store_entity.clone();
                                     move |_, window, cx| {
@@ -255,6 +265,7 @@ impl Render for DashboardView {
                                 reclaimable.clone(),
                                 i18n.cleanable_items_count(item_count),
                                 colors::safe_green(),
+                                &tile_focus[1],
                                 {
                                     let store = store_entity.clone();
                                     move |_, _, cx| {
@@ -270,6 +281,7 @@ impl Render for DashboardView {
                                 agent_count.to_string(),
                                 i18n.approx_size(&agent_bytes),
                                 colors::accent_secondary(),
+                                &tile_focus[2],
                                 {
                                     let store = store_entity.clone();
                                     move |_, _, cx| {
@@ -285,6 +297,7 @@ impl Render for DashboardView {
                                 large_file_count.to_string(),
                                 i18n.large_files_tile_hint(),
                                 colors::warn_orange(),
+                                &tile_focus[3],
                                 {
                                     let store = store_entity.clone();
                                     move |_, _, cx| {
@@ -300,6 +313,7 @@ impl Render for DashboardView {
                                 store.startup_count.to_string(),
                                 i18n.manage_startup(),
                                 colors::warn_orange(),
+                                &tile_focus[4],
                                 {
                                     let store = store_entity.clone();
                                     move |_, _, cx| {

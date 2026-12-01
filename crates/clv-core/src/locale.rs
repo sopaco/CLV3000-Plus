@@ -141,6 +141,16 @@ pub(crate) fn scan_phase_orphan_residue(lang: Language) -> String {
     .to_string()
 }
 
+pub(crate) fn scan_phase_installer_cache(lang: Language) -> String {
+    tr(
+        lang,
+        "检查 Windows Installer 缓存",
+        "Checking the Windows Installer cache",
+        "Windows Installer キャッシュを確認中",
+    )
+    .to_string()
+}
+
 pub fn tr<'a>(lang: Language, zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
     match lang {
         Language::Zh => zh,
