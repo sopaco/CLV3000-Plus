@@ -72,6 +72,14 @@ pub fn verify_installer_item(item: &ScanItem) -> Result<(), String> {
 /// Relaunches this executable through the shell's `runas` verb so the user can
 /// approve an elevation prompt. The current process is left running: the user
 /// chooses whether to close it.
+///
+/// **Blocking, modal call — never run it on the GPUI main thread.** The shell
+/// keeps pumping the caller's message queue while the elevation prompt is
+/// pending, so calling this from inside an event handler re-enters gpui's
+/// window procedure while the application's `RefCell` is already borrowed by
+/// the dispatch. That re-entrancy aborts the process (`AsyncApp::update_entity`
+/// panics on an already-borrowed `App`). Callers must use
+/// `cx.background_spawn(..)`, the same rule as [`crate::pick_folders`].
 pub fn relaunch_elevated() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -96,6 +104,7 @@ mod windows_impl {
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenMutexW, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -195,6 +204,17 @@ mod windows_impl {
             std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
         let exe = wide(&exe.to_string_lossy());
         let verb = wide("runas");
+        // The elevated instance starts from scratch, so ask it to rescan right
+        // away: the administrator-only installer-cache items only appear once
+        // the census runs with an elevated token.
+        let params = wide("--scan");
+        // Shell verbs are documented to require COM. The usual caller is a
+        // `background_spawn` worker, whose thread has no apartment yet; joining
+        // one here (and leaving it on return) keeps the call self-contained.
+        // A negative HRESULT means COM was already initialized with another
+        // threading model, which is fine for the shell.
+        // Safety: plain COM initialization for the current thread.
+        let com = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         // Safety: all pointers outlive the call and the strings are NUL
         // terminated.
         let result = unsafe {
@@ -202,16 +222,24 @@ mod windows_impl {
                 ptr::null_mut(),
                 verb.as_ptr(),
                 exe.as_ptr(),
-                ptr::null(),
+                params.as_ptr(),
                 ptr::null(),
                 SW_SHOW_NORMAL,
             )
         } as isize;
-        // ShellExecuteW returns a value > 32 on success.
+        if com >= 0 {
+            // Safety: balanced with the successful `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+        // ShellExecuteW returns a value > 32 on success; anything else is one of
+        // the `SE_ERR_*` codes, which makes "cancelled" distinguishable from a
+        // real failure (e.g. SE_ERR_ACCESSDENIED = 5).
         if result > 32 {
             Ok(())
         } else {
-            Err("the elevation prompt was cancelled or refused".into())
+            Err(format!(
+                "the elevation prompt was cancelled or refused (shell error {result})"
+            ))
         }
     }
 

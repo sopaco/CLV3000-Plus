@@ -685,8 +685,42 @@ impl Render for CleanupView {
                                                         ),
                                                 )
                                                 .flex_shrink_0()
-                                                .on_click(|_, _, _| {
-                                                    let _ = clv_platform::relaunch_elevated();
+                                                .on_click({
+                                                    // `ShellExecuteW("runas")` is modal: the
+                                                    // shell keeps pumping messages while the
+                                                    // UAC prompt is up. Running it here would
+                                                    // re-enter gpui's window procedure while
+                                                    // this click dispatch still holds the App
+                                                    // borrow, and the next foreground task to
+                                                    // resume aborts the process. Elevate on a
+                                                    // worker instead and report the outcome.
+                                                    let store = store.clone();
+                                                    move |_, _, cx| {
+                                                        let store = store.clone();
+                                                        cx.spawn(async move |cx| {
+                                                            let result = cx
+                                                                .background_spawn(async {
+                                                                    clv_platform::relaunch_elevated()
+                                                                })
+                                                                .await;
+                                                            let _ = store.update(
+                                                                cx,
+                                                                |store, cx| {
+                                                                    let i18n = store.i18n();
+                                                                    store.status_message =
+                                                                        Some(match result {
+                                                                            Ok(()) => i18n
+                                                                                .installer_cache_elevation_started()
+                                                                                .to_string(),
+                                                                            Err(e) => i18n
+                                                                                .installer_cache_elevation_failed(&e),
+                                                                        });
+                                                                    cx.notify();
+                                                                },
+                                                            );
+                                                        })
+                                                        .detach();
+                                                    }
                                                 }),
                                             ),
                                     )

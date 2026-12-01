@@ -105,6 +105,9 @@ fn main() {
     let theme = settings.theme;
     // 开机自启（LaunchAgent / HKCU Run）以该参数启动：常驻托盘、不开主窗口。
     let minimized = std::env::args().any(|arg| arg == "--minimized");
+    // 提权重启（"以管理员身份重启"）以该参数启动：开窗后立即扫描，让只有
+    // 管理员令牌才能列出的安装包缓存项直接出现。
+    let scan_on_start = std::env::args().any(|arg| arg == "--scan");
     let application = gpui_kit::application().with_assets(assets::Assets);
     application.on_reopen(|app| {
         // Fired when the app is re-activated — typically by clicking the dock
@@ -120,6 +123,11 @@ fn main() {
         init_shortcuts(cx);
         let _ = tray_pending();
         let pending = tray_pending();
+        // Must be set before `build_root_view` runs; `ClvApp::new` consumes it
+        // when it decides whether to scan on startup.
+        if scan_on_start {
+            tray::request_scan();
+        }
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor()

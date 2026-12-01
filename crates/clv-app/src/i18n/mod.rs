@@ -2215,6 +2215,24 @@ impl I18n {
         )
     }
 
+    /// Shown after the `runas` verb was accepted: the elevated instance opens
+    /// its own window, so the current one can be closed.
+    pub fn installer_cache_elevation_started(&self) -> &'static str {
+        self.t(
+            "已请求以管理员身份重新启动：若出现 UAC 提示请允许，新窗口打开后即可关闭当前窗口",
+            "Restarting as administrator: accept the UAC prompt, then close this window once the new one opens",
+            "管理者として再起動しています。UAC の確認を許可し、新しいウィンドウが開いたらこのウィンドウを閉じてください",
+        )
+    }
+
+    pub fn installer_cache_elevation_failed(&self, reason: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("无法以管理员身份重启：{reason}"),
+            Language::En => format!("Could not restart as administrator: {reason}"),
+            Language::Ja => format!("管理者として再起動できませんでした: {reason}"),
+        }
+    }
+
     pub fn installer_cache_left_alone(&self, files: usize, bytes: &str) -> String {
         match self.lang {
             Language::Zh => {
