@@ -25,9 +25,9 @@
 //! * The apps view's `match_windows_residue` attributes AppData folders to
 //!   *installed* apps. This module only reports folders matching *no*
 //!   installed app, so the two reports cannot claim the same path.
-//! * Machine-wide `ProgramData` children are skipped: the platform's
-//!   `is_protected_system_path` treats the whole root as protected, and a
-//!   shared system location is not a safe thing to offer as app residue.
+//! * Machine-wide `ProgramData` children are skipped by an explicit name
+//!   check, regardless of path protection: a shared system location is not a
+//!   safe thing to offer as app residue.
 //! * Everything is [`RiskLevel::Caution`] and never pre-selected, with 90-day
 //!   and 1 MB gates. No confidence model is introduced — `RiskLevel` already
 //!   carries rind's `suggested` semantics in this codebase.

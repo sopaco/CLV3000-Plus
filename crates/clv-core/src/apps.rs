@@ -1712,12 +1712,36 @@ mod tests {
     // ── Orphaned residue (M1.5) ─────────────────────────────────────────
 
     /// Backdate a path's mtime so it passes the 90-day staleness gate.
+    ///
+    /// The orphan gate reads the slot entry's own mtime (not its descendants),
+    /// so this must work on directories too. Windows `CreateFileW` rejects a
+    /// directory unless `FILE_FLAG_BACKUP_SEMANTICS` is set, and a read-only
+    /// handle lacks the `FILE_WRITE_ATTRIBUTES` right `set_times` needs — both
+    /// are handled by [`open_for_times`].
     fn set_old_mtime(path: &Path, days_ago: i64) {
         let old = std::time::SystemTime::now()
             - std::time::Duration::from_secs(days_ago as u64 * 24 * 3600);
-        let file = std::fs::File::open(path).unwrap();
+        let file = open_for_times(path);
         file.set_times(std::fs::FileTimes::new().set_modified(old))
             .unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn open_for_times(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES | FILE_FLAG_BACKUP_SEMANTICS
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn open_for_times(path: &Path) -> std::fs::File {
+        std::fs::File::open(path).unwrap()
     }
 
     fn write_heavy_entry(dir: &Path, name: &str, bytes: usize) -> PathBuf {
