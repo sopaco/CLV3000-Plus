@@ -1870,6 +1870,17 @@ impl I18n {
                 Language::Ja => format!("、{} 件失敗（{}：{}）", report.failed.len(), name, reason),
             });
         }
+        if report.elevation_required {
+            failed_suffix.push_str(&match self.lang {
+                Language::Zh => "，部分项目需要管理员权限，请以管理员身份重启后重试",
+                Language::En => {
+                    ", some items need administrator rights; restart as administrator and retry"
+                }
+                Language::Ja => {
+                    "、一部の項目は管理者権限が必要です。管理者として再起動してから再試行してください"
+                }
+            });
+        }
         if !report.protected.is_empty() {
             let kept = report.protected.len();
             failed_suffix.push_str(&match self.lang {
@@ -2238,6 +2249,34 @@ impl I18n {
             "以管理员身份重启",
             "Restart as administrator",
             "管理者として再起動",
+        )
+    }
+
+    /// Guidance shown when a cleanup could not remove an item solely because
+    /// the process is not elevated. Paired with
+    /// [`Self::installer_cache_restart_elevated`] as the action.
+    pub fn cleanup_elevation_required(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("{count} 项需要管理员权限才能清理。请以管理员身份重启后重试。")
+            }
+            Language::En => format!(
+                "{count} item(s) need administrator rights to be removed. Restart as administrator to retry."
+            ),
+            Language::Ja => format!(
+                "{count} 件の削除には管理者権限が必要です。管理者として再起動してから再試行してください。"
+            ),
+        }
+    }
+
+    /// Count-free variant used after a cleanup already ran: the failure list
+    /// mixes elevation denials with unrelated errors, so quoting the total
+    /// failure count as "needs administrator rights" would overstate it.
+    pub fn cleanup_elevation_required_hint(&self) -> &'static str {
+        self.t(
+            "上次清理中有项目因缺少管理员权限而未能删除。请以管理员身份重启后重试。",
+            "Some items were left behind because this process is not elevated. Restart as administrator and retry.",
+            "前回のクリーンアップでは、管理者権限がないために削除できなかった項目があります。管理者として再起動してから再試行してください。",
         )
     }
 

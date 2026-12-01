@@ -33,6 +33,19 @@ fn bulk_selectable_ids<'a>(items: impl IntoIterator<Item = &'a ScanItem>) -> Vec
         .collect()
 }
 
+/// Items whose removal a normal token cannot perform. The Windows Installer
+/// cache and machine-wide `HKLM` residue both need an elevated process; the
+/// UI uses this to offer the restart-as-administrator flow **before** a
+/// cleanup burns through and reports failures.
+fn item_needs_elevation(item: &ScanItem) -> bool {
+    item.category == clv_core::CleanupCategory::InstallerCache
+        || item
+            .path
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("HKLM")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Dashboard,
@@ -180,6 +193,9 @@ pub struct AppStore {
     pub selected_item_ids: HashSet<String>,
     pub scanning: bool,
     pub cleaning: bool,
+    /// Whether this process holds an elevated token. Immutable for the
+    /// process lifetime: the only way to change it is a relaunch.
+    pub elevated: bool,
     pub scan_phase: String,
     pub scan_items_found: usize,
     pub scan_bytes_found: u64,
@@ -332,6 +348,7 @@ impl AppStore {
             selected_item_ids,
             scanning: false,
             cleaning: false,
+            elevated: clv_platform::is_elevated(),
             scan_phase: String::new(),
             scan_items_found: 0,
             scan_bytes_found: 0,
@@ -1503,6 +1520,62 @@ impl AppStore {
             })
     }
 
+    /// True when the latest cleanup left something behind only because this
+    /// process is not elevated. Drives the post-failure guidance banner.
+    pub fn last_cleanup_needs_elevation(&self) -> bool {
+        !self.elevated
+            && self
+                .cleanup_history
+                .records
+                .last()
+                .is_some_and(|record| record.elevation_required)
+    }
+
+    /// True when the current Clean-page selection contains items a normal
+    /// token cannot remove. Shown before the user starts a doomed cleanup.
+    pub fn visible_selection_needs_elevation(&self) -> bool {
+        self.items_need_elevation(&self.visible_selected_items())
+    }
+
+    /// How many of `items` a normal token cannot remove. Zero when the
+    /// process is already elevated.
+    pub fn elevation_required_count(&self, items: &[ScanItem]) -> usize {
+        if self.elevated {
+            return 0;
+        }
+        items
+            .iter()
+            .filter(|item| item_needs_elevation(item))
+            .count()
+    }
+
+    /// True when `items` contains at least one entry a normal token cannot
+    /// remove. Also used by confirmation dialogs to warn before starting.
+    pub fn items_need_elevation(&self, items: &[ScanItem]) -> bool {
+        self.elevation_required_count(items) > 0
+    }
+
+    /// Relaunch through the UAC prompt from a worker thread. `runas` is modal
+    /// and re-enters the caller's message loop, so it must never run inside a
+    /// GPUI event handler (see `clv_platform::relaunch_elevated`).
+    pub fn request_elevation(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_spawn(async { clv_platform::relaunch_elevated() })
+                .await;
+            weak.update(cx, |store, cx| {
+                let i18n = store.i18n();
+                store.status_message = Some(match result {
+                    Ok(()) => i18n.installer_cache_elevation_started().to_string(),
+                    Err(e) => i18n.installer_cache_elevation_failed(&e),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_cleanup(&mut self, selected: Vec<ScanItem>, cx: &mut Context<Self>) -> bool {
         if selected.is_empty() {
             self.status_message = Some(self.i18n().select_items_first().into());
@@ -1868,5 +1941,30 @@ mod tests {
             selected.iter().map(|item| item.size_bytes).sum::<u64>(),
             44_100_000_000
         );
+    }
+
+    /// The pre-clean guidance may only promise an elevated retry for items an
+    /// elevated token can actually help with: machine-wide `HKLM` residue and
+    /// the Windows Installer cache. `HKCU` and ordinary caches are removable
+    /// either way, so warning about them would train users to ignore the hint.
+    #[test]
+    fn elevation_classification_covers_hklm_and_installer_cache_only() {
+        let mut hklm = scan_item("hklm", 0, RiskLevel::Protected);
+        hklm.path = PathBuf::from(r"HKLM\SOFTWARE\DemoApp");
+        hklm.category = CleanupCategory::RegistryLeftover;
+
+        let mut hkcu = scan_item("hkcu", 0, RiskLevel::Caution);
+        hkcu.path = PathBuf::from(r"HKCU\Software\DemoApp");
+        hkcu.category = CleanupCategory::RegistryLeftover;
+
+        let mut installer = scan_item("installer", 2048, RiskLevel::Caution);
+        installer.category = CleanupCategory::InstallerCache;
+
+        let plain_cache = scan_item("cache", 2048, RiskLevel::Safe);
+
+        assert!(item_needs_elevation(&hklm));
+        assert!(!item_needs_elevation(&hkcu));
+        assert!(item_needs_elevation(&installer));
+        assert!(!item_needs_elevation(&plain_cache));
     }
 }

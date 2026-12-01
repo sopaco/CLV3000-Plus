@@ -47,6 +47,7 @@ pub fn spawn_cleanup(
         let allowed_roots = clv_core::cleanup::cleanup_allowed_roots(&settings);
         let executor = CleanupExecutor::new(settings)
             .with_allowed_roots(allowed_roots)
+            .with_elevated(clv_platform::is_elevated())
             // Installer packages are proven from records that can change
             // between scan and click, so every one is re-asked immediately
             // before it is removed. Non-Windows builds refuse the category.
@@ -64,6 +65,9 @@ pub fn spawn_cleanup(
                 }
             } else {
                 let registry = clv_platform::clean_registry_keys(&registry_items);
+                // HKLM keys need an elevated token; propagate the flag so the
+                // result can offer "restart as administrator".
+                result.elevation_required |= registry.elevation_required;
                 for backup in registry.succeeded {
                     result.success_count += 1;
                     result

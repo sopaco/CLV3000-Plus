@@ -329,6 +329,19 @@ impl Render for CleanupView {
         let has_failure_details = last_failure
             .as_ref()
             .is_some_and(|r| r.failed_count > 0 || r.protected_count > 0);
+        let elevated = store_ref.elevated;
+        // Two ways a user lands here without the rights a cleanup needs: the
+        // previous run already failed on a machine-wide item, or the current
+        // selection includes one. Both offer the same restart action.
+        let elevation_banner_text = if store_ref.last_cleanup_needs_elevation() {
+            // Past failures mix elevation denials with unrelated errors, so do
+            // not quote the failure count as if all of it were a rights issue.
+            Some(i18n.cleanup_elevation_required_hint().to_string())
+        } else if store_ref.visible_selection_needs_elevation() {
+            Some(i18n.cleanup_elevation_required(selected_count.max(1)))
+        } else {
+            None
+        };
         let scan_meta = store_ref.last_report.as_ref().map(|report| {
             let time = report
                 .scanned_at
@@ -458,9 +471,7 @@ impl Render for CleanupView {
                     })
                     .when(
                         protected_hidden_count == 0 && protected_total_count > 0,
-                        |sidebar| {
-                            sidebar.child(protected_bulk_note(&i18n, protected_total_count))
-                        },
+                        |sidebar| sidebar.child(protected_bulk_note(&i18n, protected_total_count)),
                     ),
             )
             .child(ui::panel_divider().h_full().w(px(1.)))
@@ -623,94 +634,85 @@ impl Render for CleanupView {
                                                     .label(i18n.disable_dry_run_and_clean()),
                                             )
                                             .flex_shrink_0()
-                                            .disabled(selected_count == 0 || cleaning || !has_report)
-                                            .on_click({
-                                                let store = store.clone();
-                                                move |_, window, cx| {
-                                                    // Leave preview mode before opening
-                                                    // the dialog so it describes a real
-                                                    // cleanup, not another dry run.
-                                                    store.update(cx, |s, cx| {
-                                                        s.update_settings(
-                                                            |settings| settings.dry_run = false,
+                                            .disabled(
+                                                selected_count == 0 || cleaning || !has_report,
+                                            )
+                                            .on_click(
+                                                {
+                                                    let store = store.clone();
+                                                    move |_, window, cx| {
+                                                        // Leave preview mode before opening
+                                                        // the dialog so it describes a real
+                                                        // cleanup, not another dry run.
+                                                        store.update(cx, |s, cx| {
+                                                            s.update_settings(
+                                                                |settings| settings.dry_run = false,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        open_cleanup_confirmation(
+                                                            window,
                                                             cx,
+                                                            store.clone(),
+                                                            selected_count,
+                                                            selected_bytes,
+                                                            false,
                                                         );
-                                                    });
-                                                    open_cleanup_confirmation(
-                                                        window,
-                                                        cx,
-                                                        store.clone(),
-                                                        selected_count,
-                                                        selected_bytes,
-                                                        false,
-                                                    );
-                                                }
-                                            }),
+                                                    }
+                                                },
+                                            ),
                                         ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .child(ui::search_field(&search_input)),
-                            )
-                            .child(
-                                {
-                                    // The filtered count lives here instead of
-                                    // the pill row: at 1024 the button group
-                                    // left it truncated to "当前筛选 16…".
-                                    let mut row = h_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .items_center()
-                                        .child(
+                            .child(div().w_full().child(ui::search_field(&search_input)))
+                            .child({
+                                // The filtered count lives here instead of
+                                // the pill row: at 1024 the button group
+                                // left it truncated to "当前筛选 16…".
+                                let mut row = h_flex().w_full().gap_3().items_center().child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text_secondary())
+                                        .child(if has_report {
+                                            i18n.items_filtered_summary(count)
+                                        } else {
+                                            i18n.not_scanned_yet().to_string()
+                                        }),
+                                );
+                                if let Some((time, roots, duration, skipped, errors)) = scan_meta {
+                                    let summary =
+                                        i18n.scan_summary(&time, roots, &duration, skipped);
+                                    row = row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(colors::text_muted())
+                                            .child(summary),
+                                    );
+                                    if skipped > 0 {
+                                        row = row.child(
                                             div()
+                                                .id("cleanup-skipped")
                                                 .flex_shrink_0()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::text_secondary())
-                                                .child(if has_report {
-                                                    i18n.items_filtered_summary(count)
-                                                } else {
-                                                    i18n.not_scanned_yet().to_string()
+                                                .text_color(colors::warn_orange())
+                                                .cursor_pointer()
+                                                .child(i18n.scan_skipped_view())
+                                                .on_click(move |_, window, cx| {
+                                                    open_scan_skipped_dialog(
+                                                        window, cx, &i18n, &errors,
+                                                    );
                                                 }),
                                         );
-                                    if let Some((time, roots, duration, skipped, errors)) =
-                                        scan_meta
-                                    {
-                                        let summary = i18n.scan_summary(
-                                            &time, roots, &duration, skipped,
-                                        );
-                                        row = row.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(colors::text_muted())
-                                                .child(summary),
-                                        );
-                                        if skipped > 0 {
-                                            row = row.child(
-                                                div()
-                                                    .id("cleanup-skipped")
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(colors::warn_orange())
-                                                    .cursor_pointer()
-                                                    .child(i18n.scan_skipped_view())
-                                                    .on_click(move |_, window, cx| {
-                                                        open_scan_skipped_dialog(
-                                                            window, cx, &i18n, &errors,
-                                                        );
-                                                    }),
-                                            );
-                                        }
                                     }
-                                    row
-                                },
-                            )
+                                }
+                                row
+                            })
                             .when(scope_hint.is_some(), |header| {
                                 header.child(
                                     h_flex()
@@ -757,46 +759,52 @@ impl Render for CleanupView {
                                                 )
                                                 .flex_shrink_0()
                                                 .on_click({
-                                                    // `ShellExecuteW("runas")` is modal: the
-                                                    // shell keeps pumping messages while the
-                                                    // UAC prompt is up. Running it here would
-                                                    // re-enter gpui's window procedure while
-                                                    // this click dispatch still holds the App
-                                                    // borrow, and the next foreground task to
-                                                    // resume aborts the process. Elevate on a
-                                                    // worker instead and report the outcome.
                                                     let store = store.clone();
                                                     move |_, _, cx| {
-                                                        let store = store.clone();
-                                                        cx.spawn(async move |cx| {
-                                                            let result = cx
-                                                                .background_spawn(async {
-                                                                    clv_platform::relaunch_elevated()
-                                                                })
-                                                                .await;
-                                                            store.update(
-                                                                cx,
-                                                                |store, cx| {
-                                                                    let i18n = store.i18n();
-                                                                    store.status_message =
-                                                                        Some(match result {
-                                                                            Ok(()) => i18n
-                                                                                .installer_cache_elevation_started()
-                                                                                .to_string(),
-                                                                            Err(e) => i18n
-                                                                                .installer_cache_elevation_failed(&e),
-                                                                        });
-                                                                    cx.notify();
-                                                                },
-                                                            );
-                                                        })
-                                                        .detach();
+                                                        store.update(cx, |s, cx| {
+                                                            s.request_elevation(cx);
+                                                        });
                                                     }
                                                 }),
                                             ),
                                     )
                                 },
                             )
+                            .when_some(elevation_banner_text, |header, text| {
+                                let store = store.clone();
+                                header.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_3()
+                                        .items_center()
+                                        .rounded(corner_sm())
+                                        .bg(colors::accent_blue_bg())
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(colors::text_secondary())
+                                                .child(text),
+                                        )
+                                        .child(
+                                            ui::std_button(
+                                                Button::new("cleanup-restart-elevated")
+                                                    .label(i18n.installer_cache_restart_elevated()),
+                                            )
+                                            .flex_shrink_0()
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    store.update(cx, |s, cx| {
+                                                        s.request_elevation(cx);
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
+                            })
                             .when(
                                 matches!(
                                     installer_skipped,
@@ -957,7 +965,7 @@ impl Render for CleanupView {
                                                 .child(i18n.view_failed_details())
                                                 .on_click(move |_, window, cx| {
                                                     open_failed_details_dialog(
-                                                        window, cx, &i18n, &record,
+                                                        window, cx, &i18n, &record, elevated,
                                                     );
                                                 }),
                                         )
@@ -1095,11 +1103,14 @@ fn open_failed_details_dialog(
     cx: &mut App,
     i18n: &I18n,
     record: &CleanupHistoryRecord,
+    elevated: bool,
 ) {
     let title = i18n.cleanup_failed_details_title();
     let ok_text = i18n.dialog_ok();
     let failed_section = i18n.cleanup_failed_section(record.failed_count);
     let protected_section = i18n.cleanup_protected_section(record.protected_count);
+    let elevation_hint =
+        (!elevated && record.elevation_required).then(|| i18n.cleanup_elevation_required_hint());
     let no_failures = i18n.cleanup_no_failures();
     let failed: Vec<(String, String)> = record
         .failed
@@ -1145,6 +1156,14 @@ fn open_failed_details_dialog(
                     .text_sm()
                     .text_color(colors::warn_orange())
                     .child(protected_section.clone()),
+            );
+        }
+        if let Some(hint) = &elevation_hint {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors::accent_blue())
+                    .child(*hint),
             );
         }
         if failed_count == 0 && protected_count == 0 {

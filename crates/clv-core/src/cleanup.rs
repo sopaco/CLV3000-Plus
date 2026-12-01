@@ -32,6 +32,10 @@ pub struct CleanupReport {
     /// processes. Reported separately from `failed` because the app cannot fix
     /// it: the user must delete them in Finder or with admin rights.
     pub protected: Vec<(PathBuf, String)>,
+    /// True when at least one item failed only because the process lacks the
+    /// elevated token needed to remove it. The UI turns this into a concrete
+    /// "restart as administrator" action instead of a dead-end error.
+    pub elevation_required: bool,
     pub trashed: Vec<PathBuf>,
     pub trashed_entries: Vec<TrashedEntry>,
     /// True when the executor only reported what it would remove. In that
@@ -81,6 +85,10 @@ pub struct CleanupHistoryRecord {
     /// Items skipped because the OS protects them (macOS sandbox containers).
     #[serde(default)]
     pub protected_count: usize,
+    /// The cleanup failed for at least one item solely because the process
+    /// was not elevated. Older records deserialize to `false`.
+    #[serde(default)]
+    pub elevation_required: bool,
 }
 
 /// One failed cleanup item, persisted in the cleanup history.
@@ -338,6 +346,7 @@ pub fn persist_cleanup_history(report: &CleanupReport) -> anyhow::Result<()> {
             })
             .collect(),
         protected_count: report.protected.len(),
+        elevation_required: report.elevation_required,
     };
     let mut history = CleanupHistory::load();
     history.append(record);
@@ -358,6 +367,11 @@ pub struct CleanupExecutor {
     /// into a live one. Supplied by `clv-platform`, which owns the MSI API.
     /// When absent, installer items are refused (fail-closed).
     installer_verifier: Option<InstallerVerifier>,
+    /// Whether this process holds an elevated token. Only used to classify a
+    /// permission-denied failure as "retry as administrator" instead of a
+    /// dead-end error; it never weakens a safety check. Defaults to `true` so
+    /// unit tests and non-Windows hosts do not advertise an elevation flow.
+    elevated: bool,
 }
 
 /// Re-asks Windows whether a cached installer package is still unreferenced.
@@ -370,7 +384,16 @@ impl CleanupExecutor {
             trash_root: None,
             allowed_roots: Vec::new(),
             installer_verifier: None,
+            elevated: true,
         }
+    }
+
+    /// Tells the executor whether the process holds an elevated token. A
+    /// permission-denied removal is then reported as needing elevation, which
+    /// the UI turns into a "restart as administrator" action.
+    pub fn with_elevated(mut self, elevated: bool) -> Self {
+        self.elevated = elevated;
+        self
     }
 
     /// Points the recycle area at `root` instead of the per-user one. Tests use
@@ -508,6 +531,7 @@ impl CleanupExecutor {
             successful_paths: Vec::new(),
             failed: Vec::new(),
             protected: Vec::new(),
+            elevation_required: false,
             trashed: Vec::new(),
             trashed_entries: Vec::new(),
             dry_run: self.settings.dry_run,
@@ -552,6 +576,9 @@ impl CleanupExecutor {
 
             if let Err(reason) = self.validate_item(item) {
                 tracing::warn!("cleanup: refused {} ({reason})", item.path.display());
+                if !self.elevated && text_needs_elevation(&reason) {
+                    report.elevation_required = true;
+                }
                 report.protected.push((
                     item.path.clone(),
                     format!("pre-delete validation: {reason}"),
@@ -574,6 +601,9 @@ impl CleanupExecutor {
                     "cleanup: refused {} after revalidation: {e}",
                     item.path.display()
                 );
+                if needs_elevation(self.elevated, &e) {
+                    report.elevation_required = true;
+                }
                 report
                     .protected
                     .push((item.path.clone(), format!("pre-delete revalidation: {e}")));
@@ -596,6 +626,9 @@ impl CleanupExecutor {
                     "cleanup: refused installer package {} ({reason})",
                     item.path.display()
                 );
+                if !self.elevated && text_needs_elevation(&reason) {
+                    report.elevation_required = true;
+                }
                 report
                     .protected
                     .push((item.path.clone(), format!("installer re-check: {reason}")));
@@ -638,22 +671,57 @@ impl CleanupExecutor {
                         });
                     }
                 }
-                Err(e) => {
-                    let message = e.to_string();
-                    if is_os_protected_path(&item.path) && is_permission_denied(&e) {
+                // Windows refuses to move or delete a directory while another
+                // process holds a handle inside it (`ERROR_ACCESS_DENIED`), and
+                // the live TEMP folder is permanently in use — by the browser,
+                // by installers, often by the app itself. Removing what is not
+                // locked is exactly what the user asked for, so degrade to a
+                // per-entry sweep instead of failing the whole item.
+                Err(e) if item.path.is_dir() && is_dir_in_use(&e) => {
+                    let mut sweep = Sweep::default();
+                    self.sweep_dir(&item.path, &mut sweep);
+                    if sweep.removed == 0 && sweep.skipped > 0 {
                         tracing::warn!(
-                            "cleanup: OS-protected item kept {}: {message}",
+                            "cleanup: nothing inside {} was removable either: {e}",
                             item.path.display()
                         );
-                        report.protected.push((item.path.clone(), message));
+                        self.record_failure(&mut report, item, &e);
                     } else {
-                        tracing::warn!(
-                            "cleanup: failed to remove {}: {message}",
-                            item.path.display()
+                        // Either some entries went away, or nothing was left
+                        // inside (an overlapping rule already swept it).
+                        tracing::info!(
+                            "cleanup: {} is in use; removed {} entries ({} kept open), {} bytes",
+                            item.path.display(),
+                            sweep.removed,
+                            sweep.skipped,
+                            sweep.freed_bytes
                         );
-                        report.failed.push((item.path.clone(), message));
+                        report.freed_bytes += sweep.freed_bytes;
+                        report.success_count += 1;
+                        report.successful_paths.push(item.path.clone());
+                        // One index write for the whole sweep: hundreds of
+                        // staged moves would otherwise rewrite it per entry.
+                        let moves: Vec<(PathBuf, PathBuf, u64)> = sweep
+                            .trashed
+                            .iter()
+                            .map(|(original, trash_path, bytes, _)| {
+                                (trash_path.clone(), original.clone(), *bytes)
+                            })
+                            .collect();
+                        self.record_trash_moves(&moves);
+                        for (original, trash_path, bytes, name) in sweep.trashed {
+                            report.trashed.push(trash_path.clone());
+                            report.trashed_entries.push(TrashedEntry {
+                                original,
+                                trash_path,
+                                size_bytes: bytes,
+                                name,
+                                kind: TrashedEntryKind::File,
+                            });
+                        }
                     }
                 }
+                Err(e) => self.record_failure(&mut report, item, &e),
             }
 
             on_progress(CleanupProgress {
@@ -673,32 +741,183 @@ impl CleanupExecutor {
         }
 
         if self.settings.soft_delete {
-            let trash = self
-                .trash_root()
-                .ok_or_else(|| anyhow::anyhow!("no trash dir"))?;
-            fs::create_dir_all(&trash)?;
-            let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "item".into());
-            let dest = trash.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
-            move_entry(path, &dest)?;
-            // Provenance is written after a successful move. If it fails, the
-            // entry is still restorable through CleanupHistory, and the
-            // age-based purge will keep it rather than guessing from mtime.
-            if let Err(e) = record_trash_entry(&trash, &dest, path, size) {
-                tracing::warn!(
-                    "trash provenance for {} could not be written: {e}",
-                    dest.display()
-                );
-            }
-            Ok(Some(dest))
+            self.move_to_trash(path, size).map(Some)
         } else {
             force_remove(path)?;
             Ok(None)
         }
     }
+
+    /// Moves one entry into the recycle area and records its provenance.
+    fn move_to_trash(&self, path: &Path, size: u64) -> anyhow::Result<PathBuf> {
+        let dest = self.stage_trash_move(path)?;
+        if let Some(trash) = self.trash_root()
+            && let Err(e) = record_trash_entry(&trash, &dest, path, size)
+        {
+            tracing::warn!(
+                "trash provenance for {} could not be written: {e}",
+                dest.display()
+            );
+        }
+        Ok(dest)
+    }
+
+    /// Moves `path` into the recycle area without touching the provenance
+    /// index: a directory sweep stages hundreds of moves and records them in
+    /// one batch, instead of rewriting the whole index once per entry.
+    fn stage_trash_move(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        let trash = self
+            .trash_root()
+            .ok_or_else(|| anyhow::anyhow!("no trash dir"))?;
+        fs::create_dir_all(&trash)?;
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "item".into());
+        let dest = trash.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
+        move_entry(path, &dest)?;
+        // Provenance is written by the caller after a successful move. If it
+        // fails, the entry is still restorable through CleanupHistory, and the
+        // age-based purge will keep it rather than guessing from mtime.
+        Ok(dest)
+    }
+
+    /// Records a batch of staged moves in one index write.
+    fn record_trash_moves(&self, moves: &[(PathBuf, PathBuf, u64)]) {
+        if moves.is_empty() {
+            return;
+        }
+        let Some(trash) = self.trash_root() else {
+            return;
+        };
+        let mut index = load_trash_index(&trash);
+        for (dest, original, size) in moves {
+            index.entries.insert(
+                dest.clone(),
+                TrashIndexEntry {
+                    timestamp: Utc::now(),
+                    original: original.clone(),
+                    size_bytes: *size,
+                },
+            );
+        }
+        if let Err(e) = save_trash_index(&trash, &index) {
+            tracing::warn!(
+                "trash provenance for {} moved entries could not be written: {e}",
+                moves.len()
+            );
+        }
+    }
+
+    /// Classifies a failed removal. Kept in one place so the in-place sweep
+    /// fallback and the ordinary path cannot drift apart.
+    fn record_failure(&self, report: &mut CleanupReport, item: &ScanItem, error: &anyhow::Error) {
+        let message = error.to_string();
+        let permission_denied = is_permission_denied(error);
+        if needs_elevation(self.elevated, error) {
+            // Retrying as administrator is the only action that can remove this
+            // item, so surface that instead of a bare "failed" count.
+            report.elevation_required = true;
+        }
+        if is_os_protected_path(&item.path) && permission_denied {
+            tracing::warn!(
+                "cleanup: OS-protected item kept {}: {message}",
+                item.path.display()
+            );
+            report.protected.push((item.path.clone(), message));
+        } else {
+            tracing::warn!(
+                "cleanup: failed to remove {}: {message}",
+                item.path.display()
+            );
+            report.failed.push((item.path.clone(), message));
+        }
+    }
+
+    /// Removes every entry inside `dir` that no process holds open, leaving
+    /// `dir` itself in place.
+    ///
+    /// Windows refuses to rename or delete a directory while a handle inside
+    /// it is open (`ERROR_ACCESS_DENIED`), and the live TEMP folder is always
+    /// in use — by the browser, by installers, often by this very process.
+    /// Sweeping the contents is what a "clean TEMP" user actually wants, and a
+    /// locked sub-directory is swept in turn instead of blocking its siblings.
+    fn sweep_dir(&self, dir: &Path, sweep: &mut Sweep) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::debug!("cleanup: cannot list {} ({e})", dir.display());
+                sweep.skipped += 1;
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                sweep.skipped += 1;
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                sweep.skipped += 1;
+                continue;
+            };
+            // Never follow a link (or a Windows reparse point): the target is
+            // outside this item's scope, so deleting it would be a data loss
+            // bug, not a cleanup.
+            if is_link_or_reparse(&meta) {
+                sweep.skipped += 1;
+                continue;
+            }
+            let size = if meta.is_dir() {
+                tree_size(&path)
+            } else {
+                meta.len()
+            };
+            // Soft delete stages the move here; the caller records every
+            // staged move in one index write once the sweep is done.
+            let moved = if self.settings.soft_delete {
+                self.stage_trash_move(&path).map(Some)
+            } else {
+                force_remove(&path)
+                    .map(|()| None)
+                    .map_err(anyhow::Error::from)
+            };
+            match moved {
+                Ok(trash_path) => {
+                    sweep.freed_bytes += size;
+                    sweep.removed += 1;
+                    if let Some(trash_path) = trash_path {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "item".into());
+                        sweep.trashed.push((path, trash_path, size, name));
+                    }
+                }
+                Err(e) if meta.is_dir() && is_dir_in_use(&e) => {
+                    self.sweep_dir(&path, sweep);
+                }
+                Err(e) => {
+                    tracing::debug!("cleanup: kept {} ({e})", path.display());
+                    sweep.skipped += 1;
+                }
+            }
+        }
+    }
+}
+
+/// What a [`CleanupExecutor::sweep_dir`] pass actually reclaimed. `removed`
+/// counts entries, not bytes, so the caller can tell "nothing at all could be
+/// deleted" (report the original error) from a genuine partial cleanup.
+#[derive(Debug, Default)]
+struct Sweep {
+    freed_bytes: u64,
+    removed: usize,
+    skipped: usize,
+    /// `(original, trash path, bytes, name)` for entries moved into the
+    /// recycle area; empty when hard deletion is configured.
+    trashed: Vec<(PathBuf, PathBuf, u64, String)>,
 }
 
 /// Total size of `items` that live on a different volume than the recycle area.
@@ -767,6 +986,65 @@ fn is_permission_denied(error: &anyhow::Error) -> bool {
         // EPERM (1), EACCES (13) on Unix, ERROR_ACCESS_DENIED (5) on Windows.
         .is_some_and(|code| matches!(code, 1 | 5 | 13))
         || error.to_string().contains("Operation not permitted")
+}
+
+/// A permission denial is actionable when the process can be relaunched with
+/// an elevated token. Non-Windows hosts pass `elevated = true`, so the
+/// elevation flow is never advertised where it does not exist.
+fn needs_elevation(elevated: bool, error: &anyhow::Error) -> bool {
+    !elevated && is_permission_denied(error)
+}
+
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) and
+/// `ERROR_LOCK_VIOLATION` (33): the Windows errors a directory removal returns
+/// while another process holds a handle inside it. Elevation does not help
+/// here, so these are the errors worth retrying entry by entry.
+fn is_dir_in_use(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .map(|e| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        })
+        .unwrap_or(false)
+}
+
+/// Total size of the regular files below `path`, without following links.
+fn tree_size(path: &Path) -> u64 {
+    walkdir::WalkDir::new(path)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Symbolic links and Windows reparse points (junctions, mount points).
+/// Deleting what they point at would escape the scanned item's scope.
+#[cfg(windows)]
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// The string-carrying check paths (`validate_item`, installer re-check) lose
+/// the `io::Error`, so recognise the same denials from their message instead.
+fn text_needs_elevation(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("os error 5")
+        || lower.contains("os error 13")
+        || lower.contains("administrator rights are required")
+        || lower.contains("requires administrator")
 }
 
 fn clear_readonly_tree(root: &Path) -> io::Result<()> {
@@ -1254,6 +1532,184 @@ mod tests {
         let record: CleanupHistoryRecord = serde_json::from_str(json).unwrap();
         assert!(record.failed.is_empty());
         assert_eq!(record.protected_count, 0);
+        assert!(!record.elevation_required);
+    }
+
+    #[test]
+    fn permission_denials_flag_elevation_only_when_unelevated() {
+        let denied = anyhow::Error::new(io::Error::from_raw_os_error(5));
+        assert!(needs_elevation(false, &denied));
+        assert!(!needs_elevation(true, &denied));
+
+        // A lock or a genuinely missing file is not an elevation problem.
+        let locked = anyhow::Error::new(io::Error::from_raw_os_error(32));
+        assert!(!needs_elevation(false, &locked));
+
+        assert!(text_needs_elevation(
+            "cannot stat path: Access is denied. (os error 5)"
+        ));
+        assert!(!text_needs_elevation("path turned into a symbolic link"));
+    }
+
+    /// The live `%TEMP%` folder cannot be renamed while any process holds a
+    /// handle inside it, and elevation does not change that. Those errors must
+    /// be recognised as "in use" so the executor sweeps the contents instead
+    /// of reporting a dead-end failure.
+    #[test]
+    fn busy_directory_errors_are_recognised() {
+        for code in [5, 32, 33] {
+            assert!(
+                is_dir_in_use(&anyhow::Error::new(io::Error::from_raw_os_error(code))),
+                "os error {code} should count as a busy directory"
+            );
+        }
+        assert!(!is_dir_in_use(&anyhow::Error::new(
+            io::Error::from_raw_os_error(2)
+        )));
+        assert!(!is_dir_in_use(&anyhow::anyhow!("no trash dir")));
+    }
+
+    /// The fallback keeps the folder (Windows and every running app expect
+    /// `%TEMP%` to exist) and moves each entry into the recycle area, so the
+    /// undo list still restores exactly what was taken.
+    #[test]
+    fn sweep_removes_contents_and_keeps_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("Temp");
+        let trash = temp.path().join("trash");
+        fs::create_dir_all(live.join("nested")).unwrap();
+        fs::write(live.join("a.tmp"), vec![b'x'; 1000]).unwrap();
+        fs::write(live.join("nested/b.tmp"), vec![b'x'; 2000]).unwrap();
+
+        let executor = CleanupExecutor::new(AppSettings::default())
+            .with_trash_root(trash.clone())
+            .with_elevated(true);
+
+        let mut sweep = Sweep::default();
+        executor.sweep_dir(&live, &mut sweep);
+
+        assert!(live.is_dir(), "the swept directory itself must survive");
+        assert!(!live.join("a.tmp").exists());
+        assert!(!live.join("nested/b.tmp").exists());
+        assert_eq!(sweep.removed, 2);
+        assert_eq!(sweep.skipped, 0);
+        assert_eq!(sweep.freed_bytes, 3000);
+        assert_eq!(sweep.trashed.len(), 2);
+        for (_, trash_path, _, _) in &sweep.trashed {
+            assert!(trash_path.exists(), "backup must exist for undo");
+        }
+
+        // The executor records every staged move in one index write.
+        let moves: Vec<(PathBuf, PathBuf, u64)> = sweep
+            .trashed
+            .iter()
+            .map(|(original, trash_path, bytes, _)| (trash_path.clone(), original.clone(), *bytes))
+            .collect();
+        executor.record_trash_moves(&moves);
+        assert_eq!(load_trash_index(&trash).entries.len(), 2);
+    }
+
+    /// A second pass over an already emptied folder is a success, not another
+    /// failure: two rules can point at the same directory (`$TEMP` and
+    /// `$LOCALAPPDATA/Temp`), and the first sweep leaves it empty.
+    #[test]
+    fn sweep_of_an_empty_directory_reports_nothing_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("Temp");
+        fs::create_dir_all(&live).unwrap();
+
+        let executor = CleanupExecutor::new(AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        })
+        .with_elevated(true);
+
+        let mut sweep = Sweep::default();
+        executor.sweep_dir(&live, &mut sweep);
+
+        assert_eq!(sweep.removed, 0);
+        assert_eq!(sweep.skipped, 0);
+        assert!(live.is_dir());
+    }
+
+    /// End-to-end regression for the reported `%TEMP%` failure: renaming a
+    /// directory with an open handle inside it returns `os error 5`, so the
+    /// whole item used to be reported as failed even when elevated. The
+    /// executor must sweep the unlocked entries and keep the folder.
+    #[cfg(windows)]
+    #[test]
+    fn in_use_directory_is_swept_instead_of_failing() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("Temp");
+        let trash = temp.path().join("trash");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("locked.tmp"), b"x").unwrap();
+        fs::write(live.join("free.tmp"), b"yy").unwrap();
+
+        // Open `locked.tmp` without `FILE_SHARE_DELETE`: Windows then refuses
+        // to rename `live` itself, which is exactly what happens to a live
+        // `%TEMP%` folder.
+        let wide: Vec<u16> = live
+            .join("locked.tmp")
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Safety: the path is NUL terminated and the handle is closed below.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "could not open the fixture");
+
+        let executor = CleanupExecutor::new(AppSettings::default())
+            .with_trash_root(trash)
+            .with_elevated(true);
+        let report = executor.execute(&[scan_item(live.clone())], |_| {});
+
+        // Safety: balanced with the `CreateFileW` above.
+        unsafe { CloseHandle(handle) };
+
+        assert!(report.failed.is_empty(), "failures: {:?}", report.failed);
+        assert_eq!(report.success_count, 1);
+        assert!(live.is_dir(), "the live directory itself must survive");
+        assert!(!live.join("free.tmp").exists(), "unlocked entry is gone");
+        assert!(live.join("locked.tmp").exists(), "locked entry is kept");
+        assert!(
+            report
+                .trashed_entries
+                .iter()
+                .any(|e| e.original.file_name().is_some_and(|n| n == "free.tmp")),
+            "the swept entry must stay restorable"
+        );
+    }
+
+    #[test]
+    fn history_record_round_trips_elevation_requirement() {
+        let json = r#"{
+            "timestamp": "2026-01-01T00:00:00Z",
+            "freed_bytes": 0,
+            "success_count": 0,
+            "failed_count": 1,
+            "failed": [{"path": "HKLM\\Software\\Demo", "reason": "denied"}],
+            "elevation_required": true
+        }"#;
+        let record: CleanupHistoryRecord = serde_json::from_str(json).unwrap();
+        assert!(record.elevation_required);
+        assert_eq!(record.failed.len(), 1);
     }
 
     #[test]
@@ -1316,6 +1772,7 @@ mod tests {
             }],
             failed: Vec::new(),
             protected_count: 0,
+            elevation_required: false,
         });
         history
     }

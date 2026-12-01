@@ -24,6 +24,10 @@ use std::path::PathBuf;
 pub struct RegistryCleanReport {
     pub succeeded: Vec<RegistryBackup>,
     pub failed: Vec<(String, String)>,
+    /// True when at least one key was skipped solely because the process does
+    /// not hold an elevated token. The UI uses this to offer "restart as
+    /// administrator" instead of leaving the user with a dead-end error.
+    pub elevation_required: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,10 +52,11 @@ pub fn collect_windows_scan_inputs() -> WindowsScanInputs {
     }
 }
 
-/// Exports and deletes `RegistryLeftover` items. `HKCU` keys are deleted after
-/// a `reg export` backup. Machine-wide `HKLM` keys require administrator
-/// privileges: they are skipped and reported in [`RegistryCleanReport::failed`]
-/// with an actionable message instead of being silently display-only.
+/// Exports and deletes `RegistryLeftover` items. Every key is backed up with
+/// `reg export` first. Machine-wide `HKLM` keys additionally require an
+/// elevated token: when the process lacks one they are skipped and reported in
+/// [`RegistryCleanReport::failed`] with `elevation_required` set, so the UI can
+/// offer the restart-as-administrator flow instead of silently failing.
 pub fn clean_registry_keys(items: &[ScanItem]) -> RegistryCleanReport {
     #[cfg(windows)]
     {
@@ -70,6 +75,7 @@ pub fn clean_registry_keys(items: &[ScanItem]) -> RegistryCleanReport {
                     )
                 })
                 .collect(),
+            elevation_required: false,
         }
     }
 }
@@ -111,6 +117,7 @@ pub fn run_uninstaller(uninstall_string: &str) -> anyhow::Result<i32> {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use crate::elevation::is_elevated;
     use clv_core::{
         RegistryAppRecord, RegistryHive, RegistryResidueCandidate, ResidueRoot, ShortcutCandidate,
     };
@@ -420,6 +427,7 @@ mod windows_impl {
             );
             return report;
         };
+        let elevated = is_elevated();
         for item in items {
             let raw = item.path.display().to_string();
             let Some((hive, _)) = parse_key_path(&raw) else {
@@ -428,13 +436,15 @@ mod windows_impl {
                     .push((raw, "unrecognized registry path".into()));
                 continue;
             };
-            if hive != RegistryHive::User {
+            if hive == RegistryHive::Machine && !elevated {
                 // HKLM is machine-wide: `reg delete` under a non-elevated
-                // process fails with access denied. Report a diagnosable
-                // result instead of a silent "display-only" note.
+                // process fails with access denied. Flag it so the caller can
+                // offer the restart-as-administrator flow instead of a
+                // dead-end failure message.
+                report.elevation_required = true;
                 report.failed.push((
                     raw,
-                    "HKLM (machine-wide) key requires administrator privileges; skipped. Re-run the app as administrator or remove this key manually".into(),
+                    "HKLM (machine-wide) key requires administrator privileges; restart the app as administrator and retry".into(),
                 ));
                 continue;
             }

@@ -411,6 +411,11 @@ impl AppsView {
         }
 
         let cta_enabled = !selected_items.is_empty() || binary_included;
+        let elevation_count = self
+            .store
+            .read(cx)
+            .elevation_required_count(&selected_items);
+        let elevation_needed = elevation_count > 0;
 
         div()
             .id("app-detail")
@@ -447,7 +452,42 @@ impl AppsView {
                     })
                     .children(groups.iter().map(|(category, items)| {
                         render_group(app, *category, items, i18n, lang, &store, cx)
-                    })),
+                    }))
+                    .when(elevation_needed, |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .gap_3()
+                                .items_center()
+                                .rounded(corner())
+                                .bg(colors::accent_blue_bg())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.cleanup_elevation_required(elevation_count)),
+                                )
+                                .child(
+                                    ui::std_button(
+                                        Button::new("apps-restart-elevated")
+                                            .label(i18n.installer_cache_restart_elevated()),
+                                    )
+                                    .flex_shrink_0()
+                                    .on_click({
+                                        let store = store.clone();
+                                        move |_, _, cx| {
+                                            store.update(cx, |s, cx| {
+                                                s.request_elevation(cx);
+                                            });
+                                        }
+                                    }),
+                                ),
+                        )
+                    }),
             ))
             // Footer: summary + CTA.
             .child(
@@ -1185,6 +1225,11 @@ fn confirm_app_cleanup(
         body.push_str("\n\n");
         body.push_str(i18n.dry_run_banner());
     }
+    let elevation_count = store.read(cx).elevation_required_count(&items);
+    if elevation_count > 0 {
+        body.push_str("\n\n");
+        body.push_str(&i18n.cleanup_elevation_required(elevation_count));
+    }
     let ok_text = if dry_run {
         i18n.cleanup_ok_dry_run()
     } else {
@@ -1238,6 +1283,11 @@ fn confirm_items_cleanup(
     if dry_run {
         body.push_str("\n\n");
         body.push_str(i18n.dry_run_banner());
+    }
+    let elevation_count = store.read(cx).elevation_required_count(items);
+    if elevation_count > 0 {
+        body.push_str("\n\n");
+        body.push_str(&i18n.cleanup_elevation_required(elevation_count));
     }
     let ok_text = if dry_run {
         i18n.cleanup_ok_dry_run()
