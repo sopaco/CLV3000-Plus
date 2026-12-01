@@ -22,8 +22,8 @@ libc = "0.2"
 plist = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-winreg = "0.55"
-windows-sys = { version = "0.59", features = [
+winreg = "0.56"
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_ApplicationInstallationAndServicing",

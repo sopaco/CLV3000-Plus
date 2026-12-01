@@ -75,21 +75,20 @@ fn tracked_window() -> Option<AnyWindowHandle> {
     MAIN_WINDOW
         .lock()
         .ok()
-        .and_then(|slot| slot.clone())
+        .and_then(|slot| *slot)
         .map(AnyWindowHandle::from)
 }
 
 fn ensure_main_window(cx: &mut App) {
     cx.activate(true);
-    if let Some(handle) = tracked_window() {
-        if handle
+    if let Some(handle) = tracked_window()
+        && handle
             .update(cx, |_, window, _| {
                 window.activate_window();
             })
             .is_ok()
-        {
-            return;
-        }
+    {
+        return;
     }
     match open_main_window(cx) {
         Ok(handle) => remember_window(handle),
@@ -137,7 +136,7 @@ fn main() {
                 if action.is_none() {
                     continue;
                 }
-                let _ = cx.update(|cx| match action {
+                cx.update(|cx| match action {
                     Some(TrayAction::Open) => ensure_main_window(cx),
                     Some(TrayAction::Scan) => ensure_main_window(cx),
                     Some(TrayAction::Quit) => cx.quit(),
@@ -166,7 +165,7 @@ fn window_options(cx: &App) -> WindowOptions {
         // 86px nav items + gaps + settings 98); 920 keeps a comfortable
         // margin and clamps gracefully to shorter displays (Bounds::centered
         // caps the request at the visible bounds).
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
         // Keep the three-column shell usable: below this the sidebar and the
         // detail pane start overlapping. 1366×768 laptops are the floor target
         // (only ~720px of usable height after the Windows taskbar), so the
@@ -188,7 +187,7 @@ fn build_root_view(window: &mut Window, cx: &mut App) -> Entity<Root> {
 
 fn open_main_window(app: &mut App) -> anyhow::Result<WindowHandle<Root>> {
     let handle = app.open_window(window_options(app), build_root_view)?;
-    remember_window(handle.clone());
+    remember_window(handle);
     Ok(handle)
 }
 
@@ -223,7 +222,7 @@ fn close_active_window(_: &CloseWindow, cx: &mut App) {
 /// always hands interceptors `action: None`, so the guard below only skips the
 /// work when a future version starts populating it.
 fn init_window_close_shortcuts(cx: &mut App) {
-    // gpui-pre 0.3.12 (gpui-kit 0.9) resolves `secondary-` only through
+    // gpui-pre 0.3.15 (gpui-kit 0.12) resolves `secondary-` only through
     // `Keystroke::parse_with_os`; `KeyBinding::new` uses the static parser and
     // panics at startup on it. Spell out the equivalent explicitly instead:
     // ⌘W on macOS, Ctrl+W on Windows/Linux. The `cmd-w` binding stays
@@ -442,14 +441,14 @@ fn install_panic_hook() {
             message
         );
         eprintln!("{summary}");
-        if let Some(dir) = clv_core::diagnostics_dir() {
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs())
-                    .unwrap_or(0);
-                let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
-            }
+        if let Some(dir) = clv_core::diagnostics_dir()
+            && std::fs::create_dir_all(&dir).is_ok()
+        {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
         }
         default_hook(info);
     }));

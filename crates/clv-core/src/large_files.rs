@@ -65,7 +65,7 @@ fn scan_large_files(roots: &[PathBuf]) -> Vec<LargeFileEntry> {
 }
 
 pub fn finalize_large_files(mut entries: Vec<LargeFileEntry>) -> Vec<LargeFileEntry> {
-    entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.size_bytes));
     entries.truncate(MAX_LARGE_FILES);
     entries
 }

@@ -73,6 +73,7 @@ impl CleanupView {
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         item: &ScanItem,
@@ -204,11 +205,7 @@ impl CleanupView {
                                     .min_w_0()
                                     .gap_3()
                                     .items_center()
-                                    .child(clickable_parent_path(
-                                        path_id,
-                                        &item_path,
-                                        parent_path,
-                                    ))
+                                    .child(clickable_parent_path(path_id, &item_path, parent_path))
                                     .when_some(idle, |row, idle| {
                                         row.child(
                                             div()
@@ -253,7 +250,7 @@ impl CleanupView {
                                                 &detail_i18n,
                                                 ok_text,
                                                 &detail_name,
-                                                &detail_description,
+                                                detail_description,
                                                 &detail_path,
                                                 detail_modified,
                                             );
@@ -532,6 +529,26 @@ impl Render for CleanupView {
                                             .gap_2()
                                             .flex_shrink_0()
                                             .child(
+                                                ui::ghost_pill(
+                                                    "cleanup-dry-run-toggle",
+                                                    i18n.dry_run_toggle(dry_run),
+                                                    dry_run,
+                                                    cx,
+                                                )
+                                                .on_click({
+                                                    let store = store.clone();
+                                                    move |_, _, cx| {
+                                                        let next = !dry_run;
+                                                        store.update(cx, |s, cx| {
+                                                            s.update_settings(
+                                                                |settings| settings.dry_run = next,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                            .child(
                                                 ui::action_button(
                                                     "rescan",
                                                     if has_report {
@@ -554,7 +571,11 @@ impl Render for CleanupView {
                                             .child(
                                                 ui::action_button(
                                                     "cleanup-run",
-                                                    i18n.clean_selected(),
+                                                    if dry_run {
+                                                        i18n.preview_selected()
+                                                    } else {
+                                                        i18n.clean_selected()
+                                                    },
                                                     Some(ui::ACTION_CLEAN),
                                                     true,
                                                     cx,
@@ -578,6 +599,56 @@ impl Render for CleanupView {
                                             ),
                                     ),
                             )
+                            .when(dry_run, |header| {
+                                header.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_3()
+                                        .items_center()
+                                        .rounded(corner_sm())
+                                        .bg(colors::accent_blue_bg())
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(colors::text_secondary())
+                                                .child(i18n.dry_run_banner()),
+                                        )
+                                        .child(
+                                            ui::std_button(
+                                                Button::new("cleanup-disable-dry-run")
+                                                    .label(i18n.disable_dry_run_and_clean()),
+                                            )
+                                            .flex_shrink_0()
+                                            .disabled(selected_count == 0 || cleaning || !has_report)
+                                            .on_click({
+                                                let store = store.clone();
+                                                move |_, window, cx| {
+                                                    // Leave preview mode before opening
+                                                    // the dialog so it describes a real
+                                                    // cleanup, not another dry run.
+                                                    store.update(cx, |s, cx| {
+                                                        s.update_settings(
+                                                            |settings| settings.dry_run = false,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    open_cleanup_confirmation(
+                                                        window,
+                                                        cx,
+                                                        store.clone(),
+                                                        selected_count,
+                                                        selected_bytes,
+                                                        false,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -703,7 +774,7 @@ impl Render for CleanupView {
                                                                     clv_platform::relaunch_elevated()
                                                                 })
                                                                 .await;
-                                                            let _ = store.update(
+                                                            store.update(
                                                                 cx,
                                                                 |store, cx| {
                                                                     let i18n = store.i18n();
@@ -819,7 +890,6 @@ impl Render for CleanupView {
                             .when(has_report && count > 0, |this| {
                                 let indices = indices.clone();
                                 let store = store.clone();
-                                let i18n = i18n;
                                 this.child(ui::uniform_list_pane(
                                     "cleanup-rows",
                                     count,
@@ -958,6 +1028,7 @@ impl Render for CleanupView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_item_detail_dialog(
     window: &mut Window,
     cx: &mut App,
@@ -1114,20 +1185,18 @@ fn open_scan_skipped_dialog(
         i18n.scan_skipped_other(),
     ];
     let mut groups: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut listed = 0usize;
-    for error in errors {
-        if listed >= MAX_LISTED {
-            break;
-        }
+    for error in errors.iter().take(MAX_LISTED) {
         let slot = if error.raw_os_error == Some(5) || error.raw_os_error == Some(13) {
             0
-        } else if error.kind.contains("read") || error.kind.contains("io") || error.kind.contains("metadata") {
+        } else if error.kind.contains("read")
+            || error.kind.contains("io")
+            || error.kind.contains("metadata")
+        {
             1
         } else {
             2
         };
         groups[slot].push(error.path.display().to_string());
-        listed += 1;
     }
 
     window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1497,7 +1566,9 @@ fn safety_toggle(
                 .text_color(colors::text_muted())
                 .child(i18n.filter_safe_only_hint()),
         )
-        .when_some(banner, |card, banner| card.child(div().pt_2().child(banner)))
+        .when_some(banner, |card, banner| {
+            card.child(div().pt_2().child(banner))
+        })
 }
 
 /// Protected items are hidden outside expert mode by the scan predicate. Say
@@ -1526,16 +1597,12 @@ fn protected_note(i18n: &I18n, count: usize) -> Div {
 /// Expert mode shows Protected rows, so "All" (16) vs "select all" (15) needs
 /// an explanation right where the counts are.
 fn protected_bulk_note(i18n: &I18n, count: usize) -> Div {
-    v_flex()
-        .px_2()
-        .pt_3()
-        .pb_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors::text_muted())
-                .child(i18n.protected_bulk_hint(count)),
-        )
+    v_flex().px_2().pt_3().pb_1().child(
+        div()
+            .text_xs()
+            .text_color(colors::text_muted())
+            .child(i18n.protected_bulk_hint(count)),
+    )
 }
 
 fn cleanup_empty_state(

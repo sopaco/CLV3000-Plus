@@ -10,7 +10,6 @@ members = [
 version = "1.2.5"
 edition = "2024"
 license = "MIT"
-authors = ["Sopaco"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -19,18 +18,17 @@ directories = "6"
 walkdir = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sysinfo = "0.39"
+sysinfo = "0.40"
 open = "5"
-thiserror = "2"
 tracing = { version = "0.1", features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 sys-locale = "0.3"
-rfd = "0.15"
-tray-icon = "0.19"
-muda = "0.15"
+rfd = "0.18"
+tray-icon = "0.27"
+muda = "0.22"
 
-gpui-kit = "0.9"
+gpui-kit = "0.12"
 
 [profile.release]
 lto = "fat"

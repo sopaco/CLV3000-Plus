@@ -371,24 +371,24 @@ pub fn scan_apps(
     }
 
     // 2. Stray bundles: shallow home walk outside the standard roots.
-    if !report.cancelled {
-        if let Some(home) = &home {
-            let standard: Vec<PathBuf> = default_app_roots(Some(home))
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect();
-            for bundle in scan_stray_bundles(home, &standard, cancel) {
-                if cancel.load(Ordering::Relaxed) {
-                    report.cancelled = true;
-                    break;
-                }
-                if let Some(entry) = build_app_entry(&bundle, AppSource::StrayBundle, options) {
-                    on_progress(AppScanProgress {
-                        current_path: Some(bundle),
-                        apps_found: apps.len() + 1,
-                    });
-                    apps.push(entry);
-                }
+    if !report.cancelled
+        && let Some(home) = &home
+    {
+        let standard: Vec<PathBuf> = default_app_roots(Some(home))
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        for bundle in scan_stray_bundles(home, &standard, cancel) {
+            if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
+                break;
+            }
+            if let Some(entry) = build_app_entry(&bundle, AppSource::StrayBundle, options) {
+                on_progress(AppScanProgress {
+                    current_path: Some(bundle),
+                    apps_found: apps.len() + 1,
+                });
+                apps.push(entry);
             }
         }
     }
@@ -396,10 +396,10 @@ pub fn scan_apps(
     // 3. Attribute Library residue to the apps found above; unmatched
     //    entries come back as orphan candidates.
     let mut orphan_candidates: Vec<OrphanCandidate> = Vec::new();
-    if !report.cancelled {
-        if let Some(library) = &library {
-            orphan_candidates = match_library_residue(library, &mut apps, cancel);
-        }
+    if !report.cancelled
+        && let Some(library) = &library
+    {
+        orphan_candidates = match_library_residue(library, &mut apps, cancel);
     }
 
     // 3.5 Orphaned residue (M1.5): unmatched entries past the triple gate
@@ -852,10 +852,10 @@ fn best_shortcut_app(
 ) -> Option<(usize, MatchQuality)> {
     if let Some(target) = &shortcut.target {
         for (index, app) in apps.iter().enumerate() {
-            if let Some(install) = &app.app_path {
-                if target.starts_with(install) {
-                    return Some((index, MatchQuality::Name));
-                }
+            if let Some(install) = &app.app_path
+                && target.starts_with(install)
+            {
+                return Some((index, MatchQuality::Name));
             }
         }
     }
@@ -1166,10 +1166,10 @@ fn best_match_for<'a>(
 
     let mut best: Option<(&AppTarget, MatchQuality)> = None;
     for target in targets {
-        if let Some(quality) = match_quality_for(entry_name, target) {
-            if best.is_none_or(|(_, b)| quality < b) {
-                best = Some((target, quality));
-            }
+        if let Some(quality) = match_quality_for(entry_name, target)
+            && best.is_none_or(|(_, b)| quality < b)
+        {
+            best = Some((target, quality));
         }
     }
     best
@@ -1178,10 +1178,10 @@ fn best_match_for<'a>(
 /// Match confidence of one entry name against one app.
 fn match_quality_for(entry_name: &str, target: &AppTarget) -> Option<MatchQuality> {
     for candidate in entry_match_names(entry_name) {
-        if let Some(bundle_id) = &target.bundle_id {
-            if candidate == bundle_id {
-                return Some(MatchQuality::BundleId);
-            }
+        if let Some(bundle_id) = &target.bundle_id
+            && candidate == bundle_id
+        {
+            return Some(MatchQuality::BundleId);
         }
         if normalized(candidate) == target.norm_name {
             return Some(MatchQuality::Name);
@@ -1212,8 +1212,8 @@ fn match_quality_for(entry_name: &str, target: &AppTarget) -> Option<MatchQualit
 fn entry_match_names(entry_name: &str) -> [&str; 2] {
     const EXTENSIONS: [&str; 3] = [".plist", ".savedState", ".binarycookies"];
     for ext in EXTENSIONS {
-        if entry_name.ends_with(ext) {
-            return [entry_name, &entry_name[..entry_name.len() - ext.len()]];
+        if let Some(stem) = entry_name.strip_suffix(ext) {
+            return [entry_name, stem];
         }
     }
     [entry_name, entry_name]

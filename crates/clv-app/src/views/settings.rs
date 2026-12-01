@@ -478,40 +478,44 @@ impl Render for SettingsView {
                                                 .label(i18n.settings_scan_paths_clear())
                                                 .danger(),
                                         )
-                                        .on_click(cx.listener({
-                                            let store = store.clone();
-                                            let i18n = i18n;
-                                            move |_view, _, window, cx| {
-                                                let title =
-                                                    i18n.settings_scan_paths_clear_confirm_title();
-                                                let body =
-                                                    i18n.settings_scan_paths_clear_confirm_body();
-                                                let ok_text = i18n.dialog_ok();
-                                                let cancel_text = i18n.dialog_cancel();
-                                                let view_entity = cx.entity();
-                                                let store_ok = store.clone();
-                                                window.open_alert_dialog(cx, move |alert, _, _| {
-                                                    let view_entity = view_entity.clone();
-                                                    let store_ok = store_ok.clone();
-                                                    alert
-                                                        .title(title)
-                                                        .child(body)
-                                                        .button_props(
-                                                            DialogButtonProps::default()
-                                                                .ok_text(ok_text)
-                                                                .cancel_text(cancel_text)
-                                                                .show_cancel(true),
-                                                        )
-                                                        .on_ok(move |_, _, cx| {
-                                                            store_ok.update(cx, |s, cx| {
-                                                                s.update_settings(
-                                                                    |settings| {
-                                                                        settings.scan_paths.clear()
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            view_entity.update(
+                                        .on_click(
+                                            cx.listener({
+                                                let store = store.clone();
+                                                move |_view, _, window, cx| {
+                                                    let title = i18n
+                                                        .settings_scan_paths_clear_confirm_title();
+                                                    let body = i18n
+                                                        .settings_scan_paths_clear_confirm_body();
+                                                    let ok_text = i18n.dialog_ok();
+                                                    let cancel_text = i18n.dialog_cancel();
+                                                    let view_entity = cx.entity();
+                                                    let store_ok = store.clone();
+                                                    window.open_alert_dialog(
+                                                        cx,
+                                                        move |alert, _, _| {
+                                                            let view_entity = view_entity.clone();
+                                                            let store_ok = store_ok.clone();
+                                                            alert
+                                                                .title(title)
+                                                                .child(body)
+                                                                .button_props(
+                                                                    DialogButtonProps::default()
+                                                                        .ok_text(ok_text)
+                                                                        .cancel_text(cancel_text)
+                                                                        .show_cancel(true),
+                                                                )
+                                                                .on_ok(move |_, _, cx| {
+                                                                    store_ok.update(cx, |s, cx| {
+                                                                        s.update_settings(
+                                                                            |settings| {
+                                                                                settings
+                                                                                    .scan_paths
+                                                                                    .clear()
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                    view_entity.update(
                                                                 cx,
                                                                 |view: &mut SettingsView, cx| {
                                                                     view.scan_paths_input = None;
@@ -520,11 +524,13 @@ impl Render for SettingsView {
                                                                     cx.notify();
                                                                 },
                                                             );
-                                                            true
-                                                        })
-                                                });
-                                            }
-                                        })),
+                                                                    true
+                                                                })
+                                                        },
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -666,7 +672,6 @@ impl Render for SettingsView {
                                     let days = soft_delete_days_input.clone();
                                     let budget = scan_budget_ms_input.clone();
                                     let depth = max_scan_depth_input.clone();
-                                    let i18n = i18n;
                                     move |_, _, cx| {
                                         let exclude_text = exclude.read(cx).value().to_string();
                                         let custom_text = custom.read(cx).value().to_string();
@@ -738,12 +743,23 @@ impl Render for SettingsView {
                             )
                             .child(
                                 ui::std_button(
+                                    Button::new("restore-last-cleanup")
+                                        .label(i18n.undo_last_cleanup()),
+                                )
+                                .on_click({
+                                    let store = store.clone();
+                                    move |_, _, cx| {
+                                        store.update(cx, |s, cx| s.undo_last_cleanup(cx));
+                                    }
+                                }),
+                            )
+                            .child(
+                                ui::std_button(
                                     Button::new("open-diagnostics")
                                         .label(i18n.open_diagnostics_dir()),
                                 )
                                 .on_click({
                                     let store = store.clone();
-                                    let i18n = i18n;
                                     move |_, _, cx| {
                                         if let Some(dir) = diagnostics_dir() {
                                             let _ = std::fs::create_dir_all(&dir);
@@ -822,12 +838,16 @@ fn theme_selector(
                 .child(i18n.theme_section_desc()),
         )
         .child(
-            div().flex().flex_wrap().gap_2().children(THEMES.into_iter().map(|theme| {
-                // The focus handle has to be created here, where `cx` is still
-                // mutable; `theme_option` only needs the resolved handle.
-                let focus = ui::focus_id(window, cx, theme_id(theme));
-                theme_option(theme, current == theme, i18n, store.clone(), focus, cx)
-            })),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(THEMES.into_iter().map(|theme| {
+                    // The focus handle has to be created here, where `cx` is still
+                    // mutable; `theme_option` only needs the resolved handle.
+                    let focus = ui::focus_id(window, cx, theme_id(theme));
+                    theme_option(theme, current == theme, i18n, store.clone(), focus, cx)
+                })),
         )
 }
 

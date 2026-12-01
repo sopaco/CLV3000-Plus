@@ -994,19 +994,11 @@ impl I18n {
     }
 
     pub fn select_all_visible(&self) -> &'static str {
-        self.t(
-            "全选当前筛选",
-            "Select current filter",
-            "絞り込みを全選択",
-        )
+        self.t("全选当前筛选", "Select current filter", "絞り込みを全選択")
     }
 
     pub fn deselect_all_visible(&self) -> &'static str {
-        self.t(
-            "取消当前筛选",
-            "Clear current filter",
-            "絞り込みを解除",
-        )
+        self.t("取消当前筛选", "Clear current filter", "絞り込みを解除")
     }
 
     pub fn items_filtered_summary(&self, total: usize) -> String {
@@ -1054,9 +1046,9 @@ impl I18n {
                 "将把 {count} 项（{size}）移入回收区，空间暂不释放；{days} 天后自动清除，可在清理历史中恢复"
             ),
             Language::Zh => format!("将永久删除 {count} 项（{size}），立即释放空间，且不可撤销"),
-            Language::En if dry_run => format!(
-                "Dry run for {count} item(s) ({size}); no files will be moved or deleted"
-            ),
+            Language::En if dry_run => {
+                format!("Dry run for {count} item(s) ({size}); no files will be moved or deleted")
+            }
             Language::En if soft_delete => format!(
                 "Move {count} item(s) ({size}) to the recovery area; space is not freed yet. Auto-purged after {days} days and restorable from cleanup history"
             ),
@@ -1085,6 +1077,41 @@ impl I18n {
 
     pub fn cleanup_ok_dry_run(&self) -> &'static str {
         self.t("开始试运行", "Run Dry Run", "試運転を開始")
+    }
+
+    /// Toolbar switch for the dry-run mode. Kept next to the cleanup CTA so the
+    /// user can leave preview mode without digging through Settings.
+    pub fn dry_run_toggle(&self, on: bool) -> &'static str {
+        match (self.lang, on) {
+            (Language::Zh, true) => "试运行：开",
+            (Language::Zh, false) => "试运行：关",
+            (Language::En, true) => "Dry run: on",
+            (Language::En, false) => "Dry run: off",
+            (Language::Ja, true) => "ドライラン：オン",
+            (Language::Ja, false) => "ドライラン：オフ",
+        }
+    }
+
+    /// Primary CTA label while dry-run is active — the button must not claim it
+    /// will delete anything when the executor is only previewing.
+    pub fn preview_selected(&self) -> &'static str {
+        self.t("预览选中项", "Preview Selected", "選択項目をプレビュー")
+    }
+
+    pub fn dry_run_banner(&self) -> &'static str {
+        self.t(
+            "试运行已开启：清理只会列出将要删除的内容，不会改动任何文件。",
+            "Dry run is on: cleanup only previews what would be removed; no files are changed.",
+            "ドライランが有効です。削除予定の内容を表示するだけで、ファイルは変更されません。",
+        )
+    }
+
+    pub fn disable_dry_run_and_clean(&self) -> &'static str {
+        self.t(
+            "关闭试运行并清理",
+            "Turn Off Dry Run & Clean",
+            "ドライランをオフにして削除",
+        )
     }
 
     pub fn empty_filter_title(&self) -> &'static str {
@@ -1617,20 +1644,14 @@ impl I18n {
         )
     }
 
-    pub fn scan_summary(
-        &self,
-        time: &str,
-        roots: usize,
-        duration: &str,
-        skipped: usize,
-    ) -> String {
+    pub fn scan_summary(&self, time: &str, roots: usize, duration: &str, skipped: usize) -> String {
         match self.lang {
             Language::Zh => {
                 format!("上次扫描 {time} · {roots} 个根目录 · 耗时 {duration} · 跳过 {skipped} 处")
             }
-            Language::En => format!(
-                "Last scan {time} · {roots} root(s) · {duration} · {skipped} skipped"
-            ),
+            Language::En => {
+                format!("Last scan {time} · {roots} root(s) · {duration} · {skipped} skipped")
+            }
             Language::Ja => format!(
                 "前回スキャン {time} · ルート {roots} 件 · {duration} · スキップ {skipped} 件"
             ),
@@ -1646,7 +1667,11 @@ impl I18n {
     }
 
     pub fn scan_skipped_empty(&self) -> &'static str {
-        self.t("没有跳过的路径", "No skipped paths", "スキップしたパスはありません")
+        self.t(
+            "没有跳过的路径",
+            "No skipped paths",
+            "スキップしたパスはありません",
+        )
     }
 
     pub fn scan_skipped_permission(&self) -> &'static str {
@@ -1678,7 +1703,8 @@ impl I18n {
     }
 
     /// Shown when the scan finished but some paths could not be read.
-    pub fn scan_complete_with_errors(&self, count: usize) -> String {        match self.lang {
+    pub fn scan_complete_with_errors(&self, count: usize) -> String {
+        match self.lang {
             Language::Zh => format!("扫描完成，但有 {count} 处路径读取失败"),
             Language::En => format!("Scan complete, but {count} path(s) could not be read"),
             Language::Ja => format!("スキャン完了。ただし {count} 件のパスを読み取れませんでした"),
@@ -2013,9 +2039,9 @@ impl I18n {
 
     pub fn large_files_empty_after_scan_hint(&self, threshold: &str) -> String {
         match self.lang {
-            Language::Zh => format!(
-                "已扫描的目录中没有大于 {threshold} 的单个文件；可重新扫描或调整扫描目录"
-            ),
+            Language::Zh => {
+                format!("已扫描的目录中没有大于 {threshold} 的单个文件；可重新扫描或调整扫描目录")
+            }
             Language::En => format!(
                 "No single file above {threshold} in the scanned directories; rescan or adjust scan paths"
             ),

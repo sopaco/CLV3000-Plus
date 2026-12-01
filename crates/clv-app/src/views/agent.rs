@@ -327,11 +327,7 @@ impl Render for AgentView {
                             .justify_between()
                             .items_center()
                             .gap_4()
-                            .child(
-                                div()
-                                    .w(px(280.))
-                                    .child(ui::search_field(&search_input)),
-                            )
+                            .child(div().w(px(280.)).child(ui::search_field(&search_input)))
                             .child(
                                 ui::action_button(
                                     "agent-scan",
@@ -364,8 +360,10 @@ impl Render for AgentView {
                     .px_6()
                     .pb_6()
                     .when(total == 0 && scanning, |this| {
-                        this.flex().items_center().justify_center().child(
-                            ui::empty_state_loading(
+                        this.flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::empty_state_loading(
                                 i18n.agent_empty_scanning_title(),
                                 i18n.scan_progress_detail(
                                     &scan_phase,
@@ -373,8 +371,7 @@ impl Render for AgentView {
                                     0,
                                     scan_path.as_deref(),
                                 ),
-                            ),
-                        )
+                            ))
                     })
                     .when(total == 0 && !scanning, |this| {
                         let (title, hint) = if has_report {
@@ -403,7 +400,6 @@ impl Render for AgentView {
                     })
                     .when(count > 0, |this| {
                         let projects = projects.clone();
-                        let i18n = i18n;
                         this.child(ui::uniform_list_pane(
                             "agent-rows",
                             count,

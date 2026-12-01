@@ -1157,10 +1157,8 @@ fn confirm_app_cleanup(
     let include_binary =
         app.app_path.is_some() && !app.is_running && app.risk != RiskLevel::Protected;
     let mut items = selected;
-    if include_binary {
-        if let Some(binary) = app.binary_scan_item() {
-            items.insert(0, binary);
-        }
+    if include_binary && let Some(binary) = app.binary_scan_item() {
+        items.insert(0, binary);
     }
     if items.is_empty() {
         return;
@@ -1171,7 +1169,7 @@ fn confirm_app_cleanup(
         i18n.app_confirm_cleanup_title()
     };
     let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
-    let body = if include_binary {
+    let mut body = if include_binary {
         i18n.app_confirm_uninstall_body(
             &app.name,
             items.len().saturating_sub(1),
@@ -1180,7 +1178,18 @@ fn confirm_app_cleanup(
     } else {
         i18n.app_confirm_cleanup_body(items.len(), &format_bytes(bytes))
     };
-    let ok_text = i18n.dialog_ok();
+    // The executor honours the global dry-run mode; the confirmation must not
+    // claim files will be removed when it is only going to preview them.
+    let dry_run = store.read(cx).settings.dry_run;
+    if dry_run {
+        body.push_str("\n\n");
+        body.push_str(i18n.dry_run_banner());
+    }
+    let ok_text = if dry_run {
+        i18n.cleanup_ok_dry_run()
+    } else {
+        i18n.dialog_ok()
+    };
     let cancel_text = i18n.dialog_cancel();
     let store_confirm = store.clone();
 
@@ -1224,8 +1233,17 @@ fn confirm_items_cleanup(
     }
     let title = i18n.app_confirm_cleanup_title();
     let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
-    let body = i18n.app_confirm_cleanup_body(items.len(), &format_bytes(bytes));
-    let ok_text = i18n.dialog_ok();
+    let mut body = i18n.app_confirm_cleanup_body(items.len(), &format_bytes(bytes));
+    let dry_run = store.read(cx).settings.dry_run;
+    if dry_run {
+        body.push_str("\n\n");
+        body.push_str(i18n.dry_run_banner());
+    }
+    let ok_text = if dry_run {
+        i18n.cleanup_ok_dry_run()
+    } else {
+        i18n.dialog_ok()
+    };
     let cancel_text = i18n.dialog_cancel();
     let items = items.to_vec();
     let store_confirm = store.clone();
@@ -1272,8 +1290,17 @@ fn confirm_clean_all_selected(
         return;
     }
     let title = i18n.app_confirm_clean_all_title();
-    let body = i18n.app_confirm_clean_all_body(count, &format_bytes(bytes));
-    let ok_text = i18n.dialog_ok();
+    let mut body = i18n.app_confirm_clean_all_body(count, &format_bytes(bytes));
+    let dry_run = store.read(cx).settings.dry_run;
+    if dry_run {
+        body.push_str("\n\n");
+        body.push_str(i18n.dry_run_banner());
+    }
+    let ok_text = if dry_run {
+        i18n.cleanup_ok_dry_run()
+    } else {
+        i18n.dialog_ok()
+    };
     let cancel_text = i18n.dialog_cancel();
     let store_confirm = store.clone();
 

@@ -106,54 +106,53 @@ pub fn discover_system_caches(
     let expired = |c: &AtomicBool| c.load(Ordering::Relaxed) || Instant::now() >= deadline;
 
     // 1. Per-app caches: one item per first-level child of the cache root.
-    if let Some(root) = cache_root(home) {
-        if !is_symlink_or_unreadable(&root) {
-            if let Ok(read) = std::fs::read_dir(&root) {
-                for entry in read.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES) {
-                    if expired(cancel) {
-                        return items;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.')
-                        || is_apple_name(&name)
-                        || claimed.contains(&name.to_ascii_lowercase())
-                    {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if !path.is_dir() || is_symlink_or_unreadable(&path) {
-                        continue;
-                    }
-                    if is_expensive_cache_name(&name) {
-                        push_item(
-                            &mut items,
-                            &mut seen,
-                            path,
-                            name,
-                            CleanupCategory::ExpensiveCache,
-                            RiskLevel::Caution,
-                            RuleDescription::R157,
-                            cancel,
-                        );
-                    } else {
-                        let modified = latest_change_bounded(&path, CHANGE_DEPTH, CHANGE_ENTRIES);
-                        let risk = if recently_written(modified, now) {
-                            RiskLevel::Caution
-                        } else {
-                            RiskLevel::Safe
-                        };
-                        push_item(
-                            &mut items,
-                            &mut seen,
-                            path,
-                            name,
-                            CleanupCategory::SystemAppCache,
-                            risk,
-                            RuleDescription::R155,
-                            cancel,
-                        );
-                    }
-                }
+    if let Some(root) = cache_root(home)
+        && !is_symlink_or_unreadable(&root)
+        && let Ok(read) = std::fs::read_dir(&root)
+    {
+        for entry in read.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES) {
+            if expired(cancel) {
+                return items;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || is_apple_name(&name)
+                || claimed.contains(&name.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() || is_symlink_or_unreadable(&path) {
+                continue;
+            }
+            if is_expensive_cache_name(&name) {
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    path,
+                    name,
+                    CleanupCategory::ExpensiveCache,
+                    RiskLevel::Caution,
+                    RuleDescription::R157,
+                    cancel,
+                );
+            } else {
+                let modified = latest_change_bounded(&path, CHANGE_DEPTH, CHANGE_ENTRIES);
+                let risk = if recently_written(modified, now) {
+                    RiskLevel::Caution
+                } else {
+                    RiskLevel::Safe
+                };
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    path,
+                    name,
+                    CleanupCategory::SystemAppCache,
+                    risk,
+                    RuleDescription::R155,
+                    cancel,
+                );
             }
         }
     }
@@ -334,12 +333,11 @@ fn recently_written(modified: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool
 fn claimed_cache_children() -> HashSet<String> {
     let mut out = HashSet::new();
     for rule in global_cache_rules() {
-        if let Some(rest) = rule.relative.strip_prefix("Library/Caches/") {
-            if let Some(first) = rest.split('/').next() {
-                if !first.is_empty() {
-                    out.insert(first.to_ascii_lowercase());
-                }
-            }
+        if let Some(rest) = rule.relative.strip_prefix("Library/Caches/")
+            && let Some(first) = rest.split('/').next()
+            && !first.is_empty()
+        {
+            out.insert(first.to_ascii_lowercase());
         }
     }
     out

@@ -57,19 +57,19 @@ pub fn detect_agent_projects(
         if !name_hit && !marker_hit {
             reason_parts = vec![AgentReasonPart::LongUnusedProject];
         }
-        if is_zombie || long_inactive {
-            if !reason_parts.iter().any(|p| {
+        if (is_zombie || long_inactive)
+            && !reason_parts.iter().any(|p| {
                 matches!(
                     p,
                     AgentReasonPart::InactiveOver30Days | AgentReasonPart::LongUnusedProject
                 )
-            }) {
-                reason_parts.push(if is_zombie {
-                    AgentReasonPart::InactiveOver30Days
-                } else {
-                    AgentReasonPart::LongUnusedProject
-                });
-            }
+            })
+        {
+            reason_parts.push(if is_zombie {
+                AgentReasonPart::InactiveOver30Days
+            } else {
+                AgentReasonPart::LongUnusedProject
+            });
         }
 
         let name = root
@@ -102,7 +102,7 @@ pub fn detect_agent_projects(
         });
     }
 
-    projects.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    projects.sort_by_key(|p| std::cmp::Reverse(p.total_bytes));
     projects
 }
 

@@ -16,7 +16,7 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
         return "…".to_string();
     }
     let keep = max_chars - 1;
-    let keep_start = (keep + 1) / 2;
+    let keep_start = keep.div_ceil(2);
     let keep_end = keep - keep_start;
     let chars: Vec<char> = text.chars().collect();
     let start = chars.iter().take(keep_start).collect::<String>();
@@ -63,13 +63,7 @@ pub fn middle_truncated_path(label: impl Into<SharedString>) -> impl IntoElement
     let char_len = label_str.chars().count();
 
     if char_len <= PATH_MIDDLE_ELLIPSIS_THRESHOLD {
-        path_text_style(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(label),
-        )
+        path_text_style(div().flex_1().min_w_0().truncate().child(label))
     } else {
         let (left, right) = split_path_near_middle(&label_str);
         let left: SharedString = left.into();
@@ -80,21 +74,9 @@ pub fn middle_truncated_path(label: impl Into<SharedString>) -> impl IntoElement
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .truncate()
-                        .child(left),
-                )
+                .child(div().flex_shrink(1.).min_w_0().truncate().child(left))
                 .child(div().flex_shrink_0().child("…"))
-                .child(
-                    div()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .truncate()
-                        .child(right),
-                ),
+                .child(div().flex_shrink(1.).min_w_0().truncate().child(right)),
         )
     }
 }

@@ -196,6 +196,12 @@ impl CleanupHistory {
     }
 }
 
+impl Default for CleanupHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn cleanup_history_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "clv3000", "plus")
         .map(|d| d.config_dir().join("cleanup_history.json"))
@@ -259,10 +265,10 @@ fn forget_trash_entries(trash: &Path, removed: &[PathBuf]) {
     for path in removed {
         index.entries.remove(path);
     }
-    if index.entries.len() != before {
-        if let Err(e) = save_trash_index(trash, &index) {
-            tracing::warn!("trash index cleanup failed: {e}");
-        }
+    if index.entries.len() != before
+        && let Err(e) = save_trash_index(trash, &index)
+    {
+        tracing::warn!("trash index cleanup failed: {e}");
     }
 }
 
@@ -426,15 +432,15 @@ impl CleanupExecutor {
         if is_destructive_system_path(path) {
             return Err("path belongs to the operating system".into());
         }
-        if let Some(home) = user_home_dir() {
-            if *path == home {
-                return Err("refusing to delete the home directory".into());
-            }
+        if let Some(home) = user_home_dir()
+            && *path == home
+        {
+            return Err("refusing to delete the home directory".into());
         }
-        if let Some(trash) = self.trash_root() {
-            if path.starts_with(&trash) {
-                return Err("path is inside the recycle area".into());
-            }
+        if let Some(trash) = self.trash_root()
+            && path.starts_with(&trash)
+        {
+            return Err("path is inside the recycle area".into());
         }
         if !self.allowed_roots.is_empty()
             && !self.allowed_roots.iter().any(|root| path.starts_with(root))
@@ -462,10 +468,10 @@ impl CleanupExecutor {
         // Only a handful of selected items reach here, so resolving is cheap;
         // the scanner deliberately avoids it because it walks millions of
         // entries and iCloud paths can block.
-        if let Ok(resolved) = fs::canonicalize(path) {
-            if is_destructive_system_path(&resolved) {
-                anyhow::bail!("resolved path escapes into a system location");
-            }
+        if let Ok(resolved) = fs::canonicalize(path)
+            && is_destructive_system_path(&resolved)
+        {
+            anyhow::bail!("resolved path escapes into a system location");
         }
         Ok(())
     }
@@ -529,7 +535,12 @@ impl CleanupExecutor {
             // bundle, deleted in an earlier pass). Counting its stale size as
             // "freed" would overstate the result, so only drop it from the UI.
             if !item.path.exists() {
-                report.successful_paths.push(item.path.clone());
+                // A dry run must not mutate anything, including the caller's
+                // report: the documented invariant is `successful_paths` is
+                // empty and the UI keeps the scan result intact.
+                if !self.settings.dry_run {
+                    report.successful_paths.push(item.path.clone());
+                }
                 on_progress(CleanupProgress {
                     completed: index + 1,
                     total,
@@ -578,23 +589,23 @@ impl CleanupExecutor {
             // Installer-cache items are proven from records that change
             // between scan and click. Re-ask Windows now; a package that
             // became live is kept, never deleted on yesterday's verdict.
-            if item.category == CleanupCategory::InstallerCache {
-                if let Some(reason) = self.installer_refusal(item) {
-                    tracing::warn!(
-                        "cleanup: refused installer package {} ({reason})",
-                        item.path.display()
-                    );
-                    report
-                        .protected
-                        .push((item.path.clone(), format!("installer re-check: {reason}")));
-                    on_progress(CleanupProgress {
-                        completed: index + 1,
-                        total,
-                        current_path: item.path.clone(),
-                        freed_bytes: report.freed_bytes,
-                    });
-                    continue;
-                }
+            if item.category == CleanupCategory::InstallerCache
+                && let Some(reason) = self.installer_refusal(item)
+            {
+                tracing::warn!(
+                    "cleanup: refused installer package {} ({reason})",
+                    item.path.display()
+                );
+                report
+                    .protected
+                    .push((item.path.clone(), format!("installer re-check: {reason}")));
+                on_progress(CleanupProgress {
+                    completed: index + 1,
+                    total,
+                    current_path: item.path.clone(),
+                    freed_bytes: report.freed_bytes,
+                });
+                continue;
             }
 
             // Dry run still runs every safety check, but never touches the
@@ -761,7 +772,7 @@ fn is_permission_denied(error: &anyhow::Error) -> bool {
 fn clear_readonly_tree(root: &Path) -> io::Result<()> {
     if root.is_dir() {
         for entry in walkdir::WalkDir::new(root).contents_first(true) {
-            clear_readonly(&entry?.path())?;
+            clear_readonly(entry?.path())?;
         }
     }
     clear_readonly(root)
@@ -779,6 +790,9 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
     };
     if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
         let mut perms = meta.permissions();
+        // On Windows clearing the readonly bit is exactly what we want before
+        // deleting; clippy's lint targets Unix where it would widen permissions.
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         fs::set_permissions(path, perms)?;
     }
@@ -1017,17 +1031,17 @@ pub fn restore_trashed(entry: &TrashedEntry) -> anyhow::Result<()> {
     if is_destructive_system_path(&entry.original) {
         anyhow::bail!("restore target is an operating-system path");
     }
-    if let Some(home) = user_home_dir() {
-        if entry.original == home {
-            anyhow::bail!("refusing to restore over the home directory");
-        }
+    if let Some(home) = user_home_dir()
+        && entry.original == home
+    {
+        anyhow::bail!("refusing to restore over the home directory");
     }
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
     }
     move_entry(&entry.trash_path, &entry.original)?;
     if let Some(trash) = entry.trash_path.parent() {
-        forget_trash_entries(trash, &[entry.trash_path.clone()]);
+        forget_trash_entries(trash, std::slice::from_ref(&entry.trash_path));
     }
     Ok(())
 }
@@ -1097,8 +1111,10 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("artifact"), "x".repeat(1024)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = true;
+        let settings = AppSettings {
+            soft_delete: true,
+            ..Default::default()
+        };
         // Hermetic recycle area: without this the executor would drop test
         // artifacts into the developer's real recycle area.
         let report = CleanupExecutor::new(settings)
@@ -1119,8 +1135,10 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("pkg.js"), "x".repeat(1024)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
         let report = CleanupExecutor::new(settings).execute(&[scan_item(src.clone())], |_| {});
 
         assert_eq!(report.success_count, 1);
@@ -1148,8 +1166,10 @@ mod tests {
     #[test]
     fn missing_paths_are_dropped_without_inflating_freed_bytes() {
         let missing = PathBuf::from("/definitely/missing/path/for/clv-test");
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
 
         let report = CleanupExecutor::new(settings).execute(&[scan_item(missing.clone())], |_| {});
 
@@ -1159,6 +1179,47 @@ mod tests {
         assert_eq!(report.freed_bytes, 0);
         assert_eq!(report.successful_paths, vec![missing]);
         assert!(report.failed.is_empty());
+    }
+
+    #[test]
+    fn dry_run_previews_without_touching_files_or_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("artifact"), "x".repeat(1024)).unwrap();
+
+        let settings = AppSettings {
+            soft_delete: false,
+            dry_run: true,
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(src.clone())], |_| {});
+
+        assert!(report.dry_run);
+        assert!(src.exists(), "dry run must not remove anything");
+        assert_eq!(report.success_count, 0);
+        // The UI keys "which rows to drop" off `successful_paths`; a dry run
+        // must leave it empty or the report would silently lose items.
+        assert!(report.successful_paths.is_empty());
+        assert_eq!(report.preview.len(), 1);
+        assert_eq!(report.preview[0].0, src);
+        assert!(report.freed_bytes > 0);
+    }
+
+    #[test]
+    fn dry_run_keeps_vanished_entries_out_of_successful_paths() {
+        let missing = PathBuf::from("/definitely/missing/path/for/clv-test");
+        let settings = AppSettings {
+            soft_delete: false,
+            dry_run: true,
+            ..Default::default()
+        };
+
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(missing)], |_| {});
+
+        assert!(report.dry_run);
+        assert!(report.successful_paths.is_empty());
+        assert_eq!(report.freed_bytes, 0);
     }
 
     #[test]
@@ -1397,8 +1458,10 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         let other = tempfile::tempdir().unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
         let report = CleanupExecutor::new(settings)
             .with_allowed_roots(vec![other.path().to_path_buf()])
             .execute(&[scan_item(src.clone())], |_| {});
@@ -1495,8 +1558,10 @@ mod tests {
         let src = temp.path().join("orphan.msi");
         fs::write(&src, "x".repeat(1024)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
         let report = CleanupExecutor::new(settings).execute(&[installer_item(src.clone())], |_| {});
 
         assert_eq!(report.success_count, 0);
@@ -1510,8 +1575,10 @@ mod tests {
         let src = temp.path().join("live.msi");
         fs::write(&src, "x".repeat(1024)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
         let report = CleanupExecutor::new(settings)
             .with_installer_verifier(|_| Err("still referenced".into()))
             .execute(&[installer_item(src.clone())], |_| {});
@@ -1526,8 +1593,10 @@ mod tests {
         let src = temp.path().join("orphan.msi");
         fs::write(&src, "x".repeat(1024)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.soft_delete = false;
+        let settings = AppSettings {
+            soft_delete: false,
+            ..Default::default()
+        };
         let report = CleanupExecutor::new(settings)
             .with_installer_verifier(|_| Ok(()))
             .execute(&[installer_item(src.clone())], |_| {});

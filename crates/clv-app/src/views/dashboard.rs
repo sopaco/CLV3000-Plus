@@ -117,18 +117,12 @@ impl Render for DashboardView {
             .map(|r| r.caution_reclaimable())
             .unwrap_or(0);
         let caution_bytes = format_bytes(caution_raw);
-        let agent_count = store
-            .last_report
-            .as_ref()
-            .map(|r| r.agent_projects.len());
+        let agent_count = store.last_report.as_ref().map(|r| r.agent_projects.len());
         let agent_bytes = store
             .last_report
             .as_ref()
             .map(|r| format_bytes(r.agent_projects.iter().map(|p| p.total_bytes).sum::<u64>()));
-        let large_file_count = store
-            .last_report
-            .as_ref()
-            .map(|r| r.large_files.len());
+        let large_file_count = store.last_report.as_ref().map(|r| r.large_files.len());
 
         let disk_pct = store.disk_used_percent();
         let disk_ready = store.disk_total > 0;
@@ -152,7 +146,10 @@ impl Render for DashboardView {
         let reclaim_summary = has_report.then(|| {
             i18n.reclaim_dual_summary(&safe_bytes, safe_count, &caution_bytes, caution_count)
         });
-        let guard = match (has_report, store.last_report.as_ref().and_then(|r| r.scanned_at)) {
+        let guard = match (
+            has_report,
+            store.last_report.as_ref().and_then(|r| r.scanned_at),
+        ) {
             (true, Some(at)) => i18n.hero_last_scan(&scan_timestamp_label(at)),
             (true, None) => i18n.hero_protection_idle().to_string(),
             _ => i18n.hero_not_scanned().to_string(),
@@ -218,35 +215,6 @@ impl Render for DashboardView {
                         &i18n,
                         cx,
                     ))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                ui::std_button(
-                                    Button::new("dashboard-undo-cleanup")
-                                        .label(i18n.undo_last_cleanup()),
-                                )
-                                .on_click({
-                                    let store = store_entity.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| s.undo_last_cleanup(cx));
-                                    }
-                                }),
-                            )
-                            .child(
-                                ui::std_button(
-                                    Button::new("dashboard-export-report")
-                                        .label(i18n.export_scan_report()),
-                                )
-                                .on_click({
-                                    let store = store_entity.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| s.export_scan_report(cx));
-                                    }
-                                }),
-                            ),
-                    )
                     .when_some(store.scan_reminder_days, |this, days| {
                         this.child(scan_reminder_banner(days, store_entity.clone(), &i18n, cx))
                     })
@@ -423,7 +391,8 @@ fn scan_timestamp_label(at: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {    let mut list = v_flex().gap_4();
+fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {
+    let mut list = v_flex().gap_4();
     for volume in volumes {
         let label = volume.label.clone();
         let used = format_bytes(volume.used_bytes);
@@ -453,6 +422,7 @@ fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {    let mut li
     list
 }
 
+#[allow(clippy::too_many_arguments)]
 fn system_status_card(
     disk_pct: f32,
     disk_total: u64,

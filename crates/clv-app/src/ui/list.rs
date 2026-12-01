@@ -37,10 +37,10 @@ pub fn ensure_search_input<V>(
 where
     V: Render + 'static,
 {
-    if let Some(cached) = slot {
-        if cached.lang == lang {
-            return cached.state.clone();
-        }
+    if let Some(cached) = slot
+        && cached.lang == lang
+    {
+        return cached.state.clone();
     }
 
     // On first build the view may already hold a restored query (the filter is
@@ -81,13 +81,11 @@ where
 /// Standard search box: leading magnifier icon and a clear (×) button, at the
 /// shared control height so it lines up with adjacent buttons.
 pub fn search_field(state: &Entity<InputState>) -> Input {
-    super::std_input(Input::new(state))
-        .cleanable(true)
-        .prefix(
-            Icon::new(IconName::Search)
-                .with_size(px(16.))
-                .text_color(crate::theme::colors::text_muted()),
-        )
+    super::std_input(Input::new(state)).cleanable(true).prefix(
+        Icon::new(IconName::Search)
+            .with_size(px(16.))
+            .text_color(crate::theme::colors::text_muted()),
+    )
 }
 
 /// Scrollable virtualized list pane for **fixed-height** rows.

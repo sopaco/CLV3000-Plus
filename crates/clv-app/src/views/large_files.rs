@@ -81,7 +81,7 @@ impl Render for LargeFilesView {
                     .gap_5()
                     .child(ui::page_header(
                         i18n.large_files_title(),
-                        &i18n.large_files_subtitle(&threshold),
+                        i18n.large_files_subtitle(&threshold),
                     ))
                     .child(if files.is_empty() {
                         let has_report = store.last_report.is_some();
@@ -97,24 +97,24 @@ impl Render for LargeFilesView {
                             )
                         };
                         ui::empty_state(IconName::Inbox, title, hint)
-                        // The empty state used to be a dead end: it explained
-                        // why the list was empty but offered no way to fill it.
-                        .child(
-                            ui::action_button(
-                                "lf-rescan",
-                                i18n.rescan(),
-                                Some(ui::ACTION_SCAN),
-                                true,
-                                cx,
+                            // The empty state used to be a dead end: it explained
+                            // why the list was empty but offered no way to fill it.
+                            .child(
+                                ui::action_button(
+                                    "lf-rescan",
+                                    i18n.rescan(),
+                                    Some(ui::ACTION_SCAN),
+                                    true,
+                                    cx,
+                                )
+                                .on_click({
+                                    let store = store_entity.clone();
+                                    move |_, _, cx| {
+                                        store.update(cx, |s, cx| s.start_scan(cx));
+                                    }
+                                }),
                             )
-                            .on_click({
-                                let store = store_entity.clone();
-                                move |_, _, cx| {
-                                    store.update(cx, |s, cx| s.start_scan(cx));
-                                }
-                            }),
-                        )
-                        .into_any_element()
+                            .into_any_element()
                     } else {
                         ui::glass_card()
                             .p_4()
@@ -165,7 +165,6 @@ impl Render for LargeFilesView {
                                         .on_click(
                                             cx.listener({
                                                 let store = store_entity.clone();
-                                                let i18n = i18n;
                                                 let selected = selected_for_batch;
                                                 let files = files_for_batch;
                                                 move |_view, _, window, cx| {
@@ -181,9 +180,20 @@ impl Render for LargeFilesView {
                                                         return;
                                                     }
                                                     let title = i18n.confirm_delete_files_title();
-                                                    let body =
+                                                    let mut body =
                                                         i18n.confirm_delete_files_body(count);
-                                                    let ok_text = i18n.dialog_ok();
+                                                    // The executor honours the global dry-run
+                                                    // mode; keep this confirmation honest.
+                                                    let dry_run = store.read(cx).settings.dry_run;
+                                                    if dry_run {
+                                                        body.push_str("\n\n");
+                                                        body.push_str(i18n.dry_run_banner());
+                                                    }
+                                                    let ok_text = if dry_run {
+                                                        i18n.cleanup_ok_dry_run()
+                                                    } else {
+                                                        i18n.dialog_ok()
+                                                    };
                                                     let cancel_text = i18n.dialog_cancel();
                                                     let view_entity = cx.entity();
                                                     let store_ok = store.clone();
@@ -323,13 +333,22 @@ fn file_row(
         .on_click({
             let store = store.clone();
             let i18n_title = i18n.confirm_delete_file_title();
-            let i18n_ok = i18n.dialog_ok();
             let i18n_cancel = i18n.dialog_cancel();
             let body = i18n.confirm_delete_file_body(&entry.name, &entry.size_human());
             move |_, window, cx| {
                 let store_ok = store.clone();
                 let item = large_file_as_item(&entry);
-                let body = body.clone();
+                let dry_run = store.read(cx).settings.dry_run;
+                let i18n_ok = if dry_run {
+                    i18n.cleanup_ok_dry_run()
+                } else {
+                    i18n.dialog_ok()
+                };
+                let mut body = body.clone();
+                if dry_run {
+                    body.push_str("\n\n");
+                    body.push_str(i18n.dry_run_banner());
+                }
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     alert
                         .title(i18n_title)

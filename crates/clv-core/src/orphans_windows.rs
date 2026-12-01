@@ -209,19 +209,20 @@ fn owner_tokens(inputs: &WindowsScanInputs) -> HashSet<String> {
         // An uninstall record whose install folder has vanished is the
         // evidence of a dead app, not an owner. Treating it as both would
         // veto its own residue (the same way rind excludes apps in the Trash).
-        if let Some(location) = &app.install_location {
-            if location.is_absolute() && !location.exists() {
-                continue;
-            }
+        if let Some(location) = &app.install_location
+            && location.is_absolute()
+            && !location.exists()
+        {
+            continue;
         }
         push_token(&mut out, &app.display_name);
         if let Some(publisher) = &app.publisher {
             push_token(&mut out, publisher);
         }
-        if let Some(location) = &app.install_location {
-            if let Some(folder) = location.file_name() {
-                push_token(&mut out, &folder.to_string_lossy());
-            }
+        if let Some(location) = &app.install_location
+            && let Some(folder) = location.file_name()
+        {
+            push_token(&mut out, &folder.to_string_lossy());
         }
     }
     out

@@ -865,10 +865,9 @@ mod tests {
                 "{pref:?}: 基础字号必须是统一的 16px rem 基准"
             );
             match pref {
-                ThemePreference::Fluent => assert_eq!(
-                    p.corner_card, 8.,
-                    "Fluent 卡片圆角必须是 Win11 标准的 8px"
-                ),
+                ThemePreference::Fluent => {
+                    assert_eq!(p.corner_card, 8., "Fluent 卡片圆角必须是 Win11 标准的 8px")
+                }
                 _ => assert_eq!(
                     p.corner_card, 0.,
                     "{pref:?}: 其余皮肤必须保持直角卡片（0px）零回归"

@@ -54,7 +54,7 @@ pub fn list_startup_items() -> Vec<StartupItem> {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::list_startup_items();
+        windows::list_startup_items()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -69,7 +69,7 @@ pub fn set_startup_enabled(id: &str, enabled: bool) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::set_startup_enabled(id, enabled);
+        windows::set_startup_enabled(id, enabled)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -92,7 +92,7 @@ pub fn set_self_startup(enabled: bool) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::set_self_startup(enabled);
+        windows::set_self_startup(enabled)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -110,7 +110,7 @@ pub fn self_startup_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::self_startup_enabled();
+        windows::self_startup_enabled()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -557,7 +557,7 @@ mod windows {
         if let Some(common) = common_startup_folder() {
             scan_startup_folder(&mut items, common, "启动文件夹（所有用户）");
         }
-        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        items.sort_by_key(|a| a.name.to_lowercase());
         items
     }
 
@@ -709,7 +709,7 @@ mod windows {
     }
 
     fn hex_to_bytes(s: &str) -> Option<Vec<u8>> {
-        if s.len() % 2 != 0 {
+        if !s.len().is_multiple_of(2) {
             return None;
         }
         (0..s.len())
@@ -766,8 +766,7 @@ mod windows {
         let payload = content
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .last()?;
+            .rfind(|line| !line.is_empty() && !line.starts_with('#'))?;
         if payload == "-" {
             return Some(None);
         }
@@ -802,7 +801,7 @@ mod windows {
         key.set_raw_value(
             name,
             &RegValue {
-                bytes,
+                bytes: bytes.into(),
                 vtype: RegType::REG_BINARY,
             },
         )
@@ -827,7 +826,7 @@ mod windows {
                         .set_raw_value(
                             name,
                             &RegValue {
-                                bytes,
+                                bytes: bytes.into(),
                                 vtype: RegType::REG_BINARY,
                             },
                         )

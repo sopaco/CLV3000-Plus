@@ -10,7 +10,8 @@ struct AppIcons;
 
 #[cfg(target_os = "macos")]
 pub fn apply_app_icon() {
-    let Some(bytes) = AppIcons::get("icons/icon_app.icns").or_else(|| AppIcons::get("icons/icon_app.png"))
+    let Some(bytes) =
+        AppIcons::get("icons/icon_app.icns").or_else(|| AppIcons::get("icons/icon_app.png"))
     else {
         return;
     };

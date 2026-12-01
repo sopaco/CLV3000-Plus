@@ -1,7 +1,7 @@
 use crate::app::state::AppStore;
 use crate::prelude::*;
 use crate::theme::{colors, corner_sm};
-use clv_core::{format_scan_paths, AppSettings};
+use clv_core::{AppSettings, format_scan_paths};
 
 pub struct OnboardingView {
     store: Entity<AppStore>,
@@ -79,21 +79,17 @@ impl Render for OnboardingView {
                                     ),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .children((0..3).map(|i| {
-                                div()
-                                    .flex_1()
-                                    .h(px(4.))
-                                    .rounded(corner_sm())
-                                    .bg(if i <= step {
-                                        colors::accent_cyan()
-                                    } else {
-                                        colors::border()
-                                    })
-                            })),
-                    )
+                    .child(h_flex().gap_2().children((0..3).map(|i| {
+                        div()
+                            .flex_1()
+                            .h(px(4.))
+                            .rounded(corner_sm())
+                            .bg(if i <= step {
+                                colors::accent_cyan()
+                            } else {
+                                colors::border()
+                            })
+                    })))
                     .child(if step == 0 {
                         v_flex()
                             .gap_3()
@@ -158,18 +154,22 @@ impl Render for OnboardingView {
                                     .child(paths_preview),
                             )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        ui::action_button(
-                                            "onboard-add-folders",
-                                            i18n.add_scan_folders(),
-                                            Some(crate::ui::ACTION_OPEN_FOLDER),
-                                            false,
-                                            cx,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let title = this.store.read(cx).i18n().pick_folders_title().to_string();
+                                h_flex().gap_2().child(
+                                    ui::action_button(
+                                        "onboard-add-folders",
+                                        i18n.add_scan_folders(),
+                                        Some(crate::ui::ACTION_OPEN_FOLDER),
+                                        false,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let title = this
+                                                .store
+                                                .read(cx)
+                                                .i18n()
+                                                .pick_folders_title()
+                                                .to_string();
                                             cx.spawn(async move |weak, cx| {
                                                 let picked = cx
                                                     .background_spawn(async move {
@@ -181,7 +181,11 @@ impl Render for OnboardingView {
                                                 }
                                                 weak.update(cx, |view, cx| {
                                                     for path in picked {
-                                                        if !view.custom_paths.iter().any(|p| p == &path) {
+                                                        if !view
+                                                            .custom_paths
+                                                            .iter()
+                                                            .any(|p| p == &path)
+                                                        {
                                                             view.custom_paths.push(path);
                                                         }
                                                     }
@@ -190,8 +194,9 @@ impl Render for OnboardingView {
                                                 .ok();
                                             })
                                             .detach();
-                                        })),
-                                    ),
+                                        },
+                                    )),
+                                ),
                             )
                             .into_any_element()
                     })
@@ -216,24 +221,28 @@ impl Render for OnboardingView {
                                     }))
                                     .into_any_element()
                             } else {
-                                ui::scan_cta_button("onboard-finish", i18n.start_health_scan(), false, cx)
-                                    .on_click({
-                                        let store = store.clone();
-                                        let expert = expert;
-                                        let paths = self.custom_paths.clone();
-                                        move |_, _, cx| {
-                                            let scan_paths = if paths.is_empty() {
-                                                AppSettings::default().scan_paths
-                                            } else {
-                                                paths.clone()
-                                            };
-                                            store.update(cx, |s, cx| {
-                                                s.finish_onboarding(expert, scan_paths, cx);
-                                                s.start_scan(cx);
-                                            });
-                                        }
-                                    })
-                                    .into_any_element()
+                                ui::scan_cta_button(
+                                    "onboard-finish",
+                                    i18n.start_health_scan(),
+                                    false,
+                                    cx,
+                                )
+                                .on_click({
+                                    let store = store.clone();
+                                    let paths = self.custom_paths.clone();
+                                    move |_, _, cx| {
+                                        let scan_paths = if paths.is_empty() {
+                                            AppSettings::default().scan_paths
+                                        } else {
+                                            paths.clone()
+                                        };
+                                        store.update(cx, |s, cx| {
+                                            s.finish_onboarding(expert, scan_paths, cx);
+                                            s.start_scan(cx);
+                                        });
+                                    }
+                                })
+                                .into_any_element()
                             }),
                     ),
             )
@@ -265,7 +274,12 @@ fn mode_option(
     selected: bool,
     focus: &gpui_kit::FocusHandle,
     cx: &mut Context<OnboardingView>,
-    on_click: impl Fn(&mut OnboardingView, &gpui_kit::ClickEvent, &mut Window, &mut Context<OnboardingView>) + 'static,
+    on_click: impl Fn(
+        &mut OnboardingView,
+        &gpui_kit::ClickEvent,
+        &mut Window,
+        &mut Context<OnboardingView>,
+    ) + 'static,
 ) -> impl IntoElement {
     ui::soft_card()
         .p_4()
@@ -296,11 +310,6 @@ fn mode_option(
                         })
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(colors::text_muted())
-                        .child(desc),
-                ),
+                .child(div().text_sm().text_color(colors::text_muted()).child(desc)),
         )
 }

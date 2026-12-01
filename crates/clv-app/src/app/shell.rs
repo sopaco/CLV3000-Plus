@@ -1,10 +1,10 @@
 //! Window shell — custom title bar aligned with CLV visual style.
 
-use super::{state::AppPage, ClvApp};
+use super::{ClvApp, state::AppPage};
 use crate::prelude::*;
 use crate::theme::colors;
-use gpui_kit::{linear_color_stop, linear_gradient};
 use gpui_kit::component::TitleBar;
+use gpui_kit::{linear_color_stop, linear_gradient};
 
 pub struct AppShell {
     app: Entity<ClvApp>,
@@ -22,7 +22,7 @@ impl Render for AppShell {
         let i18n = self.app.read(cx).i18n(cx);
         let page_title = page.title(&i18n);
 
-        // gpui-kit 0.9 renders dialog / notification / sheet layers through a
+        // gpui-kit 0.12 renders dialog / notification / sheet layers through a
         // `WindowState` RootPlugin registered by `gpui_kit::init` and mounted
         // by `Root::new`. Mounting them here as well would draw them twice.
         div()
@@ -45,18 +45,13 @@ impl Render for AppShell {
                                 .child("CLV3000 Plus"),
                         )
                         .when(page != AppPage::Onboarding, |this| {
-                            this.child(
-                                div()
-                                    .w(px(1.))
-                                    .h(px(14.))
-                                    .bg(colors::panel_divider()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors::text_secondary())
-                                    .child(page_title),
-                            )
+                            this.child(div().w(px(1.)).h(px(14.)).bg(colors::panel_divider()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors::text_secondary())
+                                        .child(page_title),
+                                )
                         }),
                 ),
             )

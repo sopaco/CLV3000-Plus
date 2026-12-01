@@ -5,8 +5,8 @@ use crate::i18n::I18n;
 use crate::prelude::*;
 use crate::theme::{colors, corner, corner_md, corner_sm};
 use crate::ui::icons::*;
-use gpui_kit::{img, linear_color_stop, linear_gradient, Hsla};
-use gpui_kit::component::{progress::Progress, Icon, IconName};
+use gpui_kit::component::{Icon, IconName, progress::Progress};
+use gpui_kit::{Hsla, img, linear_color_stop, linear_gradient};
 
 // ── Gradients & atmosphere ───────────────────────────────────────────────────
 
@@ -254,6 +254,7 @@ pub fn health_ring(
 
 // ── Hero banner ──────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn hero_banner(
     score: u8,
     status: impl Into<SharedString>,
@@ -418,37 +419,34 @@ pub fn quick_tile(
                 .shadow_sm()
         })
         .child(
-            h_flex()
-                .h_full()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .line_height(px(18.))
-                                .text_color(colors::text_muted())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xl()
-                                .line_height(px(26.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors::text_primary())
-                                .child(value),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .line_height(px(18.))
-                                .text_color(colors::text_secondary())
-                                .child(hint),
-                        ),
-                ),
+            h_flex().h_full().gap_3().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(px(18.))
+                            .text_color(colors::text_muted())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .line_height(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(colors::text_primary())
+                            .child(value),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .line_height(px(18.))
+                            .text_color(colors::text_secondary())
+                            .child(hint),
+                    ),
+            ),
         )
 }
 
@@ -560,16 +558,12 @@ pub fn nav_icon(
     let hovered = window.use_keyed_state(id, cx, |_, _| false);
     let focus = super::focus_id(window, cx, id);
     let is_hovered = *hovered.read(cx);
-    let icon_color = if active {
-        colors::accent_blue()
-    } else if is_hovered {
+    let icon_color = if active || is_hovered {
         colors::accent_blue()
     } else {
         colors::text_muted()
     };
-    let label_color = if active {
-        colors::accent_blue()
-    } else if is_hovered {
+    let label_color = if active || is_hovered {
         colors::accent_blue()
     } else {
         colors::text_muted()
@@ -752,6 +746,7 @@ pub fn empty_state(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_progress_bar(
     title: impl Into<SharedString>,
     detail: impl Into<SharedString>,
@@ -831,6 +826,7 @@ pub fn scan_progress_bar(
 }
 
 /// Inline cleanup progress — shown while background cleanup is running.
+#[allow(clippy::too_many_arguments)]
 pub fn cleanup_progress_bar(
     i18n: &I18n,
     completed: usize,

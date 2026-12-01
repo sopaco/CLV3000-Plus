@@ -40,6 +40,10 @@ pub fn spawn_cleanup(
             .into_iter()
             .partition(|item| item.category == CleanupCategory::RegistryLeftover);
 
+        // `CleanupExecutor` consumes `settings`; snapshot the mode first so the
+        // registry branch honours dry run too. Without this a dry run still
+        // exported and deleted HKCU keys while reporting "nothing was changed".
+        let dry_run = settings.dry_run;
         let allowed_roots = clv_core::cleanup::cleanup_allowed_roots(&settings);
         let executor = CleanupExecutor::new(settings)
             .with_allowed_roots(allowed_roots)
@@ -52,23 +56,31 @@ pub fn spawn_cleanup(
         });
 
         if !registry_items.is_empty() && !cancel.load(Ordering::Relaxed) {
-            let registry = clv_platform::clean_registry_keys(&registry_items);
-            for backup in registry.succeeded {
-                result.success_count += 1;
-                result
-                    .successful_paths
-                    .push(PathBuf::from(&backup.key_path));
-                result.trashed.push(backup.backup_path.clone());
-                result.trashed_entries.push(TrashedEntry {
-                    original: PathBuf::from(&backup.key_path),
-                    trash_path: backup.backup_path,
-                    size_bytes: 0,
-                    name: backup.name,
-                    kind: TrashedEntryKind::RegistryKey,
-                });
-            }
-            for (path, error) in registry.failed {
-                result.failed.push((PathBuf::from(path), error));
+            if dry_run {
+                // Preview-only: never call `reg export` / `reg delete`.
+                for item in &registry_items {
+                    result.preview.push((item.path.clone(), item.size_bytes));
+                    result.freed_bytes += item.size_bytes;
+                }
+            } else {
+                let registry = clv_platform::clean_registry_keys(&registry_items);
+                for backup in registry.succeeded {
+                    result.success_count += 1;
+                    result
+                        .successful_paths
+                        .push(PathBuf::from(&backup.key_path));
+                    result.trashed.push(backup.backup_path.clone());
+                    result.trashed_entries.push(TrashedEntry {
+                        original: PathBuf::from(&backup.key_path),
+                        trash_path: backup.backup_path,
+                        size_bytes: 0,
+                        name: backup.name,
+                        kind: TrashedEntryKind::RegistryKey,
+                    });
+                }
+                for (path, error) in registry.failed {
+                    result.failed.push((PathBuf::from(path), error));
+                }
             }
         }
 

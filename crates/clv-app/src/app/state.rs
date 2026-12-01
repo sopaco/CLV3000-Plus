@@ -900,9 +900,7 @@ impl AppStore {
         let total_selected = report
             .items
             .iter()
-            .filter(|item| {
-                self.is_item_selected(&item.id) && item.risk != RiskLevel::Protected
-            })
+            .filter(|item| self.is_item_selected(&item.id) && item.risk != RiskLevel::Protected)
             .count();
         let mut selected_count = 0usize;
         let mut selected_bytes = 0u64;
@@ -1030,9 +1028,7 @@ impl AppStore {
         report
             .items
             .iter()
-            .filter(|i| {
-                self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected
-            })
+            .filter(|i| self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected)
             .count()
     }
 
@@ -1043,9 +1039,7 @@ impl AppStore {
         report
             .items
             .iter()
-            .filter(|i| {
-                self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected
-            })
+            .filter(|i| self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected)
             .map(|i| i.size_bytes)
             .sum()
     }
@@ -1096,8 +1090,7 @@ impl AppStore {
                 .collect()
         };
         if selected {
-            self.selected_item_ids
-                .extend(bulk_selectable_ids(items.into_iter()));
+            self.selected_item_ids.extend(bulk_selectable_ids(items));
         } else {
             for item in items {
                 self.selected_item_ids.remove(&item.id);
@@ -1207,15 +1200,13 @@ impl AppStore {
                                 .collect();
                             selected.extend(report.stray_executables.iter().map(|i| i.id.clone()));
                             store.app_selected_item_ids = selected;
-                            if let Some(current) = &store.app_report {
-                                if store
+                            if let Some(current) = &store.app_report
+                                && store
                                     .selected_app_id
                                     .as_ref()
                                     .is_none_or(|id| !current.apps.iter().any(|a| &a.id == id))
-                                {
-                                    store.selected_app_id =
-                                        current.apps.first().map(|a| a.id.clone());
-                                }
+                            {
+                                store.selected_app_id = current.apps.first().map(|a| a.id.clone());
                             }
                             store.status_message = Some(if report.cancelled {
                                 store.i18n().app_scan_cancelled().into()
@@ -1531,20 +1522,20 @@ impl AppStore {
         // volume are copied there first, so a cleanup can fill the system drive
         // before anything is removed. Refuse up front instead of failing
         // halfway through with a half-cleaned tree.
-        if self.settings.soft_delete {
-            if let Some(trash) = trash_dir() {
-                let mounts = MountTable::detect();
-                let cross = cross_volume_bytes(&selected, &trash, |path| mounts.key(path));
-                if cross > 0 {
-                    let free = mounts.free_bytes(&trash).unwrap_or(0);
-                    if cross > free {
-                        self.status_message = Some(
-                            self.i18n()
-                                .cross_volume_blocked(&format_bytes(cross), &format_bytes(free)),
-                        );
-                        cx.notify();
-                        return false;
-                    }
+        if self.settings.soft_delete
+            && let Some(trash) = trash_dir()
+        {
+            let mounts = MountTable::detect();
+            let cross = cross_volume_bytes(&selected, &trash, |path| mounts.key(path));
+            if cross > 0 {
+                let free = mounts.free_bytes(&trash).unwrap_or(0);
+                if cross > free {
+                    self.status_message = Some(
+                        self.i18n()
+                            .cross_volume_blocked(&format_bytes(cross), &format_bytes(free)),
+                    );
+                    cx.notify();
+                    return false;
                 }
             }
         }
@@ -1592,6 +1583,9 @@ impl AppStore {
                                     result.freed_bytes,
                                 ));
                                 store.pending_cleanup_notification = None;
+                                // Preview only: the report, history, trash and
+                                // disk figures are all unchanged on purpose.
+                                cx.notify();
                             } else {
                                 store.status_message = Some(
                                     store
@@ -1603,71 +1597,74 @@ impl AppStore {
                                         &result,
                                         store.settings.soft_delete,
                                     ));
-                            }
 
-                            // The worker thread persisted the history record
-                            // before emitting Done. Reload it instead of
-                            // appending again, so a closed window can never
-                            // cost the user their undo information.
-                            store.cleanup_history = CleanupHistory::load();
-                            store.refresh_pending_trash(cx);
+                                // The worker thread persisted the history record
+                                // before emitting Done. Reload it instead of
+                                // appending again, so a closed window can never
+                                // cost the user their undo information.
+                                store.cleanup_history = CleanupHistory::load();
+                                store.refresh_pending_trash(cx);
 
-                            if let Some(current) = &mut store.last_report {
-                                let removed: HashSet<&PathBuf> = removed_paths.iter().collect();
-                                current.items.retain(|i| !removed.contains(&i.path));
-                                current.large_files.retain(|f| !removed.contains(&f.path));
-                                let roots: Vec<PathBuf> = current
-                                    .agent_projects
-                                    .iter()
-                                    .map(|p| p.path.clone())
-                                    .collect();
-                                current.agent_projects =
-                                    detect_agent_projects(&current.items, &roots);
-                                store
-                                    .selected_item_ids
-                                    .retain(|id| current.items.iter().any(|i| &i.id == id));
-                                let _ = save_last_scan(current);
-                            }
-
-                            // Mirror the retention onto the apps view report:
-                            // drop cleaned residue / links, then reconcile the
-                            // installed list with the filesystem. A removed
-                            // bundle demotes its entry to residue-only, so a
-                            // deleted app never keeps showing up as installed.
-                            if let Some(app_report) = &mut store.app_report {
-                                let removed: HashSet<_> = removed_paths.iter().collect();
-                                app_report
-                                    .stray_executables
-                                    .retain(|i| !removed.contains(&i.path));
-                                for app in &mut app_report.apps {
-                                    app.related_items
-                                        .retain(|r| !removed.contains(&r.item.path));
+                                if let Some(current) = &mut store.last_report {
+                                    let removed: HashSet<&PathBuf> = removed_paths.iter().collect();
+                                    current.items.retain(|i| !removed.contains(&i.path));
+                                    current.large_files.retain(|f| !removed.contains(&f.path));
+                                    let roots: Vec<PathBuf> = current
+                                        .agent_projects
+                                        .iter()
+                                        .map(|p| p.path.clone())
+                                        .collect();
+                                    current.agent_projects =
+                                        detect_agent_projects(&current.items, &roots);
+                                    store
+                                        .selected_item_ids
+                                        .retain(|id| current.items.iter().any(|i| &i.id == id));
+                                    let _ = save_last_scan(current);
                                 }
-                                app_report.normalize_install_state();
-                                let live_ids: HashSet<String> = app_report
-                                    .apps
-                                    .iter()
-                                    .flat_map(|a| a.related_items.iter().map(|r| r.item.id.clone()))
-                                    .chain(
-                                        app_report.stray_executables.iter().map(|i| i.id.clone()),
-                                    )
-                                    .collect();
-                                store
-                                    .app_selected_item_ids
-                                    .retain(|id| live_ids.contains(id));
-                                if store
-                                    .selected_app_id
-                                    .as_ref()
-                                    .is_some_and(|id| !app_report.apps.iter().any(|a| &a.id == id))
-                                {
-                                    store.selected_app_id =
-                                        app_report.apps.first().map(|a| a.id.clone());
-                                }
-                                let _ = save_last_app_scan(app_report);
-                            }
 
-                            store.refresh_disk_usage_async(cx);
-                            cx.notify();
+                                // Mirror the retention onto the apps view report:
+                                // drop cleaned residue / links, then reconcile the
+                                // installed list with the filesystem. A removed
+                                // bundle demotes its entry to residue-only, so a
+                                // deleted app never keeps showing up as installed.
+                                if let Some(app_report) = &mut store.app_report {
+                                    let removed: HashSet<_> = removed_paths.iter().collect();
+                                    app_report
+                                        .stray_executables
+                                        .retain(|i| !removed.contains(&i.path));
+                                    for app in &mut app_report.apps {
+                                        app.related_items
+                                            .retain(|r| !removed.contains(&r.item.path));
+                                    }
+                                    app_report.normalize_install_state();
+                                    let live_ids: HashSet<String> = app_report
+                                        .apps
+                                        .iter()
+                                        .flat_map(|a| {
+                                            a.related_items.iter().map(|r| r.item.id.clone())
+                                        })
+                                        .chain(
+                                            app_report
+                                                .stray_executables
+                                                .iter()
+                                                .map(|i| i.id.clone()),
+                                        )
+                                        .collect();
+                                    store
+                                        .app_selected_item_ids
+                                        .retain(|id| live_ids.contains(id));
+                                    if store.selected_app_id.as_ref().is_some_and(|id| {
+                                        !app_report.apps.iter().any(|a| &a.id == id)
+                                    }) {
+                                        store.selected_app_id =
+                                            app_report.apps.first().map(|a| a.id.clone());
+                                    }
+                                    let _ = save_last_app_scan(app_report);
+                                }
+
+                                store.refresh_disk_usage_async(cx);
+                                cx.notify();
+                            }
                         })
                         .ok();
 
@@ -1850,9 +1847,10 @@ mod tests {
     fn bulk_selection_skips_protected_toolchains() {
         let mut items: Vec<ScanItem> = (0..3)
             .map(|i| scan_item(&format!("safe-{i}"), 900_000_000, RiskLevel::Safe))
-            .chain((0..12).map(|i| {
-                scan_item(&format!("caution-{i}"), 3_450_000_000, RiskLevel::Caution)
-            }))
+            .chain(
+                (0..12)
+                    .map(|i| scan_item(&format!("caution-{i}"), 3_450_000_000, RiskLevel::Caution)),
+            )
             .collect();
         items.push(scan_item(
             "C:/Users/u/.rustup/toolchains",
@@ -1862,10 +1860,7 @@ mod tests {
         assert_eq!(items.len(), 16);
 
         let ids = bulk_selectable_ids(items.iter());
-        let selected: Vec<&ScanItem> = items
-            .iter()
-            .filter(|item| ids.contains(&item.id))
-            .collect();
+        let selected: Vec<&ScanItem> = items.iter().filter(|item| ids.contains(&item.id)).collect();
 
         assert_eq!(selected.len(), 15);
         assert!(!ids.iter().any(|id| id.contains("toolchains")));

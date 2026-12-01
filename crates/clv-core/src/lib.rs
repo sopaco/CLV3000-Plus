@@ -68,10 +68,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
+        let settings = AppSettings {
+            // Rule tests target temp directories; never read the real ~/Library.
+            include_system_cleanup: false,
+            scan_paths: vec![project.clone()],
+            ..Default::default()
+        };
         let report = Scanner::new(settings).scan(|_| {});
         assert!(
             report.items.iter().any(|i| i.name == "node_modules"),
@@ -92,10 +94,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
+        let settings = AppSettings {
+            // Rule tests target temp directories; never read the real ~/Library.
+            include_system_cleanup: false,
+            scan_paths: vec![project.clone()],
+            ..Default::default()
+        };
         let report = Scanner::new(settings).scan(|_| {});
 
         let paths: Vec<_> = report
@@ -143,10 +147,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![project.clone()];
+        let settings = AppSettings {
+            // Rule tests target temp directories; never read the real ~/Library.
+            include_system_cleanup: false,
+            scan_paths: vec![project.clone()],
+            ..Default::default()
+        };
         let report = Scanner::new(settings).scan(|_| {});
 
         let names: Vec<_> = report.items.iter().map(|i| i.name.as_str()).collect();
@@ -391,7 +397,7 @@ mod tests {
         let project = temp.path().join("real-app");
         std::fs::create_dir_all(project.join(".cursor")).unwrap();
         std::fs::write(project.join("AGENTS.md"), "# agents").unwrap();
-        let projects = detect_agent_projects(&[], &[project.clone()]);
+        let projects = detect_agent_projects(&[], std::slice::from_ref(&project));
         assert!(
             projects.is_empty(),
             "active repos with AGENTS.md/.cursor must not be listed: {projects:?}"
@@ -403,7 +409,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("claude-experiment");
         std::fs::create_dir_all(&project).unwrap();
-        let projects = detect_agent_projects(&[], &[project.clone()]);
+        let projects = detect_agent_projects(&[], std::slice::from_ref(&project));
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].path, project);
     }
@@ -439,10 +445,12 @@ mod tests {
     fn scan_cancellable_stops_when_flag_set() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let cancel = AtomicBool::new(true);
-        let mut settings = AppSettings::default();
-        // Rule tests target temp directories; never read the real ~/Library.
-        settings.include_system_cleanup = false;
-        settings.scan_paths = vec![PathBuf::from("/tmp")];
+        let settings = AppSettings {
+            // Rule tests target temp directories; never read the real ~/Library.
+            include_system_cleanup: false,
+            scan_paths: vec![PathBuf::from("/tmp")],
+            ..Default::default()
+        };
         let report = Scanner::new(settings).scan_cancellable(|_| {}, &cancel);
         assert!(report.cancelled || cancel.load(Ordering::Relaxed));
     }

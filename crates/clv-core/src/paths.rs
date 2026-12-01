@@ -119,10 +119,10 @@ pub fn expand_scan_path(line: &str) -> PathBuf {
 
     #[cfg(target_os = "windows")]
     {
-        if trimmed.contains('%') {
-            if let Some(expanded) = expand_windows_percent_vars(trimmed) {
-                return PathBuf::from(expanded);
-            }
+        if trimmed.contains('%')
+            && let Some(expanded) = expand_windows_percent_vars(trimmed)
+        {
+            return PathBuf::from(expanded);
         }
     }
 

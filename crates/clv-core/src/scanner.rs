@@ -264,22 +264,23 @@ impl Scanner {
         // the fixed rules means `seen_paths` lets the rule table win whenever
         // a path is named by both sources; `drop_nested_items` then prunes any
         // remaining parent/child overlaps.
-        if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
-            if let Some(home) = crate::paths::user_home_dir() {
-                let caches =
-                    crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
-                self.add_discovered_items(
-                    caches,
-                    scan_phase_system_caches(lang),
-                    &mut items,
-                    &mut seen_paths,
-                    &mut bytes_found,
-                    &mut on_progress,
-                    &mut ctx,
-                );
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                }
+        if !cancelled
+            && !ctx.past_deadline()
+            && self.settings.include_system_cleanup
+            && let Some(home) = crate::paths::user_home_dir()
+        {
+            let caches = crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
+            self.add_discovered_items(
+                caches,
+                scan_phase_system_caches(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
             }
         }
         if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
@@ -456,6 +457,7 @@ impl Scanner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_discovered_items<F>(
         &self,
         discovered: Vec<ScanItem>,
@@ -495,14 +497,15 @@ impl Scanner {
             .map(|p| p.path.clone())
             .collect();
         for item in &mut report.items {
-            if let Some(root) = &item.project_root {
-                if agent_roots.contains(root) {
-                    item.stack = TechStack::Agent;
-                }
+            if let Some(root) = &item.project_root
+                && agent_roots.contains(root)
+            {
+                item.stack = TechStack::Agent;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_tree<F>(
         &self,
         root: &Path,
@@ -594,7 +597,7 @@ impl Scanner {
             // Count + time dual reporting: a count tick, then the throttle
             // applies the 300ms time gate.
             entries_seen += 1;
-            if entries_seen % PROGRESS_ENTRY_INTERVAL == 0 {
+            if entries_seen.is_multiple_of(PROGRESS_ENTRY_INTERVAL) {
                 on_progress.emit(
                     ctx.progress(
                         scan_phase_scanning_projects(lang),
@@ -666,6 +669,7 @@ impl Scanner {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_add_agent_session<F>(
         &self,
         target: &crate::agent_sessions::AgentSessionTarget,
@@ -725,6 +729,7 @@ impl Scanner {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_add_rule_path<F>(
         &self,
         path: &Path,
@@ -757,12 +762,11 @@ impl Scanner {
         }
 
         let mut risk = rule.risk;
-        if let Some(root) = &project_root {
-            if is_likely_active_project(root) {
-                if risk == RiskLevel::Safe {
-                    risk = RiskLevel::Caution;
-                }
-            }
+        if let Some(root) = &project_root
+            && is_likely_active_project(root)
+            && risk == RiskLevel::Safe
+        {
+            risk = RiskLevel::Caution;
         }
 
         let name = path
@@ -773,10 +777,10 @@ impl Scanner {
         let last_modified = last_modified(path);
 
         seen.insert(key.clone());
-        if path.is_dir() {
-            if let Some(prune_roots) = prune_roots {
-                prune_roots.borrow_mut().insert(key.clone());
-            }
+        if path.is_dir()
+            && let Some(prune_roots) = prune_roots
+        {
+            prune_roots.borrow_mut().insert(key.clone());
         }
         *bytes_found += size;
         items.push(ScanItem {
@@ -808,7 +812,7 @@ impl Scanner {
 /// still valid, otherwise walk the directory (bounded by the global budget).
 fn measured_size(path: &Path, cancel: &AtomicBool, ctx: &mut ScanContext) -> (u64, bool) {
     let (previous_size, scanned_at) = match &ctx.reuse {
-        Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at.clone()),
+        Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at),
         None => (None, None),
     };
     match reuse_previous_size(previous_size, parent_mtime(path), scanned_at) {
@@ -866,10 +870,10 @@ fn scan_dir_size_impl(
         if cancel.load(Ordering::Relaxed) {
             return (total, false);
         }
-        if let Some(c) = ctx.as_deref_mut() {
-            if c.past_deadline() {
-                return (total, false);
-            }
+        if let Some(c) = ctx.as_deref_mut()
+            && c.past_deadline()
+        {
+            return (total, false);
         }
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(read_dir) => read_dir,
@@ -921,10 +925,10 @@ fn scan_dir_size_impl(
                         }
                     }
                 }
-            } else if file_type.is_symlink() {
-                if let Ok(meta) = entry.metadata() {
-                    total += meta.len();
-                }
+            } else if file_type.is_symlink()
+                && let Ok(meta) = entry.metadata()
+            {
+                total += meta.len();
             }
         }
     }
@@ -1021,7 +1025,7 @@ fn stable_item_id(path: &Path) -> String {
 
 fn normalize_path_for_id(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches(|c| c == '/' || c == '\\');
+    let trimmed = raw.trim_end_matches(['/', '\\']);
     #[cfg(target_os = "windows")]
     {
         trimmed.replace('\\', "/").to_lowercase()

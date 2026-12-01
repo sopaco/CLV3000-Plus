@@ -57,7 +57,7 @@ impl ClvApp {
                     .timer(std::time::Duration::from_millis(250))
                     .await;
                 if take_scan_request() {
-                    let _ = store_for_scan.update(cx, |s, cx| s.start_scan(cx));
+                    store_for_scan.update(cx, |s, cx| s.start_scan(cx));
                 }
             }
         })

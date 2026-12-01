@@ -224,10 +224,10 @@ pub fn save_ui_session(session: &UiSession) {
     let Some(path) = ui_session_path() else {
         return;
     };
-    if let Ok(json) = serde_json::to_string_pretty(session) {
-        if let Err(e) = crate::cleanup::atomic_write(&path, &json) {
-            tracing::warn!("ui session could not be persisted: {e}");
-        }
+    if let Ok(json) = serde_json::to_string_pretty(session)
+        && let Err(e) = crate::cleanup::atomic_write(&path, &json)
+    {
+        tracing::warn!("ui session could not be persisted: {e}");
     }
 }
 
@@ -350,11 +350,13 @@ mod tests {
 
     #[test]
     fn migration_clamps_dangerous_retention_and_budget() {
-        let mut settings = AppSettings::default();
-        settings.schema_version = 1;
-        settings.soft_delete_days = 0;
-        settings.scan_budget_ms = 0;
-        settings.max_scan_depth = 0;
+        let mut settings = AppSettings {
+            schema_version: 1,
+            soft_delete_days: 0,
+            scan_budget_ms: 0,
+            max_scan_depth: 0,
+            ..Default::default()
+        };
 
         assert!(migrate_settings(&mut settings));
         assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);

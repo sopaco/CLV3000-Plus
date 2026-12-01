@@ -262,6 +262,7 @@ impl ProcessView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         ix: usize,
@@ -397,11 +398,7 @@ impl Render for ProcessView {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(240.))
-                                        .child(ui::search_field(&search_input)),
-                                )
+                                .child(div().w(px(240.)).child(ui::search_field(&search_input)))
                                 .child(sort_button(
                                     "sort-mem",
                                     i18n.sort_by_memory(),
@@ -481,7 +478,6 @@ impl Render for ProcessView {
                             .disabled(selected_count == 0)
                             .on_click(cx.listener({
                                 let store = store.clone();
-                                let i18n = i18n;
                                 move |view, _, window, cx| {
                                     let pids: Vec<u32> = view.selected.iter().copied().collect();
                                     let count = pids.len();

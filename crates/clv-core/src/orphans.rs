@@ -286,10 +286,10 @@ fn collect_owners(home: &Path, app_roots: &[PathBuf], cancel: &AtomicBool) -> Ha
         if let Ok(read) = std::fs::read_dir(&base) {
             for entry in read.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES) {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(stem) = name.strip_suffix(".plist") {
-                    if let Some(id) = bundle_id_of(stem) {
-                        ids.insert(id);
-                    }
+                if let Some(stem) = name.strip_suffix(".plist")
+                    && let Some(id) = bundle_id_of(stem)
+                {
+                    ids.insert(id);
                 }
             }
         }
