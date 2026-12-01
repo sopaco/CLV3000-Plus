@@ -6,91 +6,110 @@ source: .
 ---
 
 ## 项目概览
-CLV3000 Plus 是面向开发者的原生桌面磁盘清理应用。应用扫描用户配置的开发目录与全局工具缓存，基于预定义规则识别多技术栈构建产物、依赖与 AI 编码工具残留，并通过应用自管回收区（独立于系统废纸篓）安全清理。目标用户为本地运行的 Rust、Node、Python 等开发者；约束为纯本地文件系统操作、无后端服务、无数据库、仅支持桌面单机运行，**仅支持 macOS / Windows 双平台，不考虑 Linux**。
+
+CLV3000 Plus 是一款**本地优先的开发者磁盘清理桌面应用**：扫描开发目录、全局工具缓存、AI 编码工具会话与孤儿残留，用类型化规则识别可清理项并标注技术栈与风险等级，把用户勾选的条目**移入应用自管回收区**而非直接删除，支持撤销。核心约束：无后端、无账号、无网络请求、无遥测；全部判断与数据留在本机；删除必须可回滚；`Protected` 路径永不可选。技术形态为 Rust 原生桌面应用（非 Electron），跨 macOS 与 Windows。
 
 ## 架构设计
-采用 Rust 工作区三层分工：`clv-core` 为纯领域层，`clv-platform` 为操作系统抽象层，`clv-app` 为表现与编排层。依赖方向为 `clv-app` 依赖 `clv-core` 与 `clv-platform`，核心业务不依赖 GPUI，保证扫描、清理、Agent 识别可独立测试。
 
-| 层 | 容器 | 职责 | 主要依赖 |
-|----|------|------|----------|
-| 表现层 | `crates/clv-app` | 窗口、托盘、视图、主题、国际化文案、与用户交互 | `clv-core`, `clv-platform`, `gpui-kit 0.9` |
-| 领域层 | `crates/clv-core` | 扫描规则、分桶、清理、Agent 会话、消息与分类 | 无 UI 依赖 |
-| 平台层 | `crates/clv-platform` | 磁盘用量与卷、进程枚举与终止、启动项管理（macOS/Windows）、Windows 应用与注册表清理、原生对话框 | 系统 API |
+工作区三 crate，**单向依赖**：`clv-app → clv-platform → clv-core`。
 
-应用内运行时分工：`app/` 管理全局状态与窗口外壳，`views/` 渲染各功能页面，`services/` 编排扫描与清理耗时任务，`i18n/` 与 `theme.rs` 提供多语言与主题。`AGENTS.md` 约定的 GPUI 接入、对话框、按钮、主题令牌等 UI 约束均在 `clv-app` 落地。
+| 层 / 容器 | 职责 | 关键约束 |
+|---|---|---|
+| `clv-app`（UI + 编排） | GPUI 桌面壳、九页视图、`AppStore` 状态、后台线程服务、托盘 | 不写业务判定；所有删除经 `clv-core` 执行器 |
+| `clv-platform`（OS 适配） | 磁盘/进程/启动项/卸载/注册表/MSI/文件选择框/提权 | 只提供平台事实，决策上送 core |
+| `clv-core`（领域） | 规则表、扫描编排、分桶、清理与回收区、i18n 消息枚举 | 不依赖 UI；平台数据经参数注入，可在任意 OS 单测 |
+
+**分层要点**
+
+- **状态单一来源**：`AppStore` 持有设置、当前页、最近扫描报告、选中 ID 集合、清理历史、回收区统计、应用扫描报告；UI 只读它派生的视图统计（如 `CleanupViewStats`）。
+- **并发模型**：扫描/清理/应用扫描各由 `services/*` 在独立线程执行，通过 `mpsc::sync_channel(64)` 推送进度事件；UI 侧 `poll_*` 在主线程定时消费，不阻塞渲染。
+- **平台数据注入**：`Scanner::with_windows_inputs(..)` 接收注册表/AppData 快照；`InstallerCacheCensus`、`AppScanOptions`、`WindowsScanInputs` 同理，使 core 保持平台无关。
+- **删除安全链**：`cleanup_allowed_roots` 限定范围 → `is_destructive_system_path` 拒绝系统目录 → `RiskLevel::Protected` 拒绝 → 提权检测 → 回收区落盘。
+- **规则即数据**：展示文案不硬编码于领域类型，由 `RuleDescription`（`R###`）与三语翻译表生成。
 
 ## 模块地图
+
 | 模块 | 职责 | 主要路径 |
-|------|------|----------|
-| 应用入口与外壳 | 启动、主窗口、菜单、托盘、窗口生命周期 | `crates/clv-app/src/main.rs`, `crates/clv-app/src/app/shell.rs`, `crates/clv-app/src/tray.rs`, `crates/clv-app/src/platform.rs` |
-| 应用状态 | 跨页面状态、选中标识、扫描会话状态 | `crates/clv-app/src/app/state.rs`, `crates/clv-app/src/app/mod.rs`, `crates/clv-app/src/actions.rs` |
-| 视图层 | 仪表盘、清理、Agent、大文件、进程、设置、新手引导 | `crates/clv-app/src/views/`, `crates/clv-app/src/ui/` |
-| 服务编排 | 扫描与清理后台任务调度 | `crates/clv-app/src/services/scan.rs`, `crates/clv-app/src/services/cleanup.rs` |
-| 国际化与主题 | 三语文案、规则描述标签、主题色板与按钮令牌 | `crates/clv-app/src/i18n/labels.rs`, `crates/clv-app/src/theme.rs`, `crates/clv-app/src/prelude.rs` |
-| 扫描引擎 | 遍历扫描根、应用规则、生成可清理项 | `crates/clv-core/src/scanner.rs`, `crates/clv-core/src/models.rs`, `crates/clv-core/src/paths.rs` |
-| 清理与分类 | 风险分级、分桶、回收区清理 | `crates/clv-core/src/cleanup.rs`, `crates/clv-core/src/category.rs` |
-| 清理规则 | 项目级与全局级规则表、规则标记 | `crates/clv-core/src/settings/project_rules.rs`, `crates/clv-core/src/settings/global_rules.rs`, `crates/clv-core/src/settings/rule.rs`, `crates/clv-core/src/settings/markers.rs` |
-| Agent 识别 | AI 工具项目与会话缓存识别、原因结构化 | `crates/clv-core/src/agent.rs`, `crates/clv-core/src/agent_sessions.rs`, `crates/clv-core/src/messages/agent_reason.rs` |
-| 描述与消息 | 规则描述枚举、三语文案生成 | `crates/clv-core/src/messages/rule_description.rs`, `crates/clv-core/src/messages/mod.rs`, `scripts/rule-description-translations.json`, `scripts/generate-rule-descriptions.py` |
-| 平台抽象 | 磁盘用量与卷、进程、启动项管理、Windows 应用/注册表清理、原生对话框 | `crates/clv-platform/src/disk.rs`, `crates/clv-platform/src/process.rs`, `crates/clv-platform/src/startup.rs`, `crates/clv-platform/src/windows_apps.rs`, `crates/clv-platform/src/dialog.rs`, `crates/clv-platform/src/lib.rs` |
-| 大文件与语言 | 大文件分析、语言环境 | `crates/clv-core/src/large_files.rs`, `crates/clv-core/src/locale.rs` |
+|---|---|---|
+| 领域模型与分桶 | `TechStack`/`RiskLevel`/`ScanItem`/`ScanReport`/`CleanupBucket` 与路径→分桶推导 | `crates/clv-core/src/models.rs`、`category.rs` |
+| 规则表 | 69 条项目规则（15 技术栈）+ 全局缓存规则 + Agent 标记文件/命名模式 | `crates/clv-core/src/settings/{project_rules,global_rules,markers,rule}.rs` |
+| 扫描编排 | 多阶段扫描、去重/父子剪枝、时间预算、取消、错误与增量尺寸复用 | `crates/clv-core/src/scanner.rs`、`large_files.rs` |
+| 清理与回收区 | 干跑预演、允许根校验、移入回收区、历史持久化、批量/过期清除、恢复 | `crates/clv-core/src/cleanup.rs` |
+| Agent 识别 | 约 20 个编码工具的会话/缓存目录（含环境变量覆盖）；试验项目启发式判定 | `crates/clv-core/src/agent_sessions.rs`、`agent.rs`、`messages/agent_reason.rs` |
+| 系统缓存与孤儿 | 逐应用缓存、浏览器白名单缓存、高重建成本缓存；macOS/Windows 孤儿残留 | `crates/clv-core/src/system_caches.rs`、`orphans.rs`、`orphans_windows.rs` |
+| Windows Installer 缓存 | 产品/补丁记录比对，判定无引用或被取代的 `.msi`/`.msp` | `crates/clv-core/src/installer_cache.rs` + `clv-platform/src/windows_installer.rs` |
+| 应用卸载器 | 应用本体 + Library/AppData 残留 + 失效快捷方式，按匹配置信度绑定 | `crates/clv-core/src/apps.rs` + `clv-platform/src/windows_apps.rs` |
+| 设置与持久化 | `AppSettings`（schema v2）、扫描根、排除路径、禁用规则、JSON 读写 | `crates/clv-core/src/settings/mod.rs`、`paths.rs` |
+| 国际化 | `RuleDescription`/`AgentReasonPart` 枚举 + `I18n` 三语文案 + 搜索匹配 | `crates/clv-core/src/messages/`、`locale.rs`、`crates/clv-app/src/i18n/` |
+| 应用壳与状态 | 单主窗口、托盘、快捷键、页面路由、进度 HUD | `crates/clv-app/src/main.rs`、`app/{state,shell,hud}.rs`、`tray.rs`、`actions.rs` |
+| 视图层 | 首页/清理/Agent/启动/进程/大文件/应用/设置/引导 | `crates/clv-app/src/views/`、`ui/` |
+| 平台能力 | 磁盘卷、进程枚举与结束、登录项、提权重启、目录选择 | `crates/clv-platform/src/{disk,process,startup,elevation,dialog}.rs` |
 
 ## 核心流程
-1. **启动、设置与扫描**
-   - 首次启动进入新手引导，配置扫描根目录；主窗口常驻托盘与主窗口双入口。
-   
 
-- `services/scan.rs` 启动后台扫描，调用 `clv-core::Scanner` 遍历各根目录并命中 `settings/*_rules` 规则。
-   - 结果按 `CleanupCategory` 与 `RiskLevel` 分桶送入 `AppStore`，视图层展示仪表盘与清理列表。
+**1. 扫描**
+1. `load_settings()` 读取设置（含 schema 迁移），UI 触发 `spawn_scan`，工作线程构造 `Scanner`（必要时注入 Windows 输入）。
+2. 按固定阶段推进：全局缓存规则 → 系统缓存 → 孤儿残留 → Installer 缓存 → Agent 会话 → 扫描根下项目规则遍历 → Agent 试验项目启发式 → 大文件。
+3. 每个命中经 `seen_paths` 去重 + 父子剪枝，命中项写入 `ScanItem`（栈/风险/分类/描述/项目根/修改时间）；期间按 300ms 节流上报进度。
+4. 受 `scan_budget_ms`、`max_scan_depth`、排除路径、`AtomicBool` 取消控制；预算耗尽、取消、权限失败写入 `ScanReport` 标记，避免伪装成完整结果。
+5. 报告回传 UI 并持久化为 `last_scan.json`；默认勾选仅含 `Safe` 项。
 
-2. **安全清理**
-   - 用户在清理视图勾选条目，选中标识维护于 `AppStore.selected_item_ids`。
-   
+**2. 清理与回滚**
+1. 用户在清理页用「来源维度 `CleanupScope`」+「风险维度 `safe_only`」+ 搜索过滤后勾选，选中 ID 存于 `AppStore`。
+2. `CleanupExecutor` 先校验允许根与系统破坏性路径；`dry_run` 模式只产出预览。
+3. 逐项移入应用回收区（同卷 rename，跨卷复制后删除）；注册表项改为 `reg export` 备份并标记 `TrashedEntryKind`。
+4. 提权不足、OS 沙箱保护、普通失败分别归入 `elevation_required` / `protected` / `failed`；结果与撤销信息写入 `cleanup_history.json`。
+5. 回收区按 `soft_delete_days` 过期清理，或从最近一条历史记录整体恢复；磁盘统计异步刷新。
 
-- `services/cleanup.rs` 调用 `cleanup.rs` 校验风险分级后移入回收区，不做永久删除。
-   - 清理结果回写状态，磁盘用量经 `clv-platform::disk` 刷新；需二次确认时经 `open_alert_dialog` 呈现确定与取消按钮。
+**3. 应用卸载**
+1. `clv-platform` 采集事实：macOS 扫描 `/Applications`、`~/Applications` 与 `~/Library` 槽位；Windows 读卸载注册表键、AppData 与开始菜单/桌面快捷方式。
+2. `scan_apps` 生成 `AppEntry`：应用本体、运行状态、关联残留（`MatchQuality` = BundleId / Name / Fuzzy），模糊匹配仅专家模式显示且从不默认勾选。
+3. 勾选项复用同一 `CleanupExecutor` 回收区流水线，不另设删除路径。
 
-3. **AI 代理残留检测**
-   - 扫描过程同步调用 `agent.rs` 识别编码工具项目，命中 `agent_sessions.rs` 预定义 Agent 路径。
-   - 识别原因以 `AgentReasonPart` 结构化保存，`agent_reason.rs` 按当前语言格式化展示来源。
-   - 残留项目作为独立分桶进入清理视图，支持按 Agent 来源筛选与批量清理。
-
-4. **大文件与进程辅助分析**
-   
-
-- `large_files.rs` 对扫描根做大文件聚合，视图层呈现大文件榜单，供用户定位非规则占用。
-   
-
-- `clv-platform::process` 辅助展示占用进程上下文，用于排查构建产物被占用的场景。
+**4. UI 事件循环**
+1. `main` 初始化 tracing/panic hook、加载设置与主题，注册快捷键、托盘与 `on_reopen`。
+2. 构建 `ClvApp`（持有 `AppStore` 与各页 `Entity`）→ `AppShell`（侧边栏 + 列表 + 详情三栏）。
+3. 后台服务事件由 `poll_*` 在主线程消费；托盘动作经 250ms 轮询队列转成开窗/扫描/退出；UI 会话快照节流写入 `ui_session.json`。
 
 ## 技术选型
-- **语言与工作区**：Rust Workspace，`Cargo.toml` 统一管理 `clv-app`、`clv-core`、`clv-platform` 三个 crate。
-- **桌面框架**：`gpui-kit 0.9` 提供 GPUI 本体、样式组件与行为层，自定义 action 经 `gpui_kit::actions`，图标经 `gpui_kit::assets::Assets`。
-- **规则与国际化**：`RuleDescription` 枚举加三语翻译表 `scripts/rule-description-translations.json`，经 `scripts/generate-rule-descriptions.py` 生成；中文为源语言，英文与日文为人工维护翻译。
-- **跨平台**：仅支持 macOS 与 Windows 双目标，不考虑 Linux；全局规则通过条件编译分平台。macOS 打包经 `scripts/bundle-macos.sh`，Windows 打包经 `scripts/bundle-windows.ps1`。
-- **安全删除**：移入应用自管回收区（`data_local_dir()/trash`，独立于系统废纸篓）而非永久删除，可在应用内按清理历史恢复；风险分级控制清理入口。
+
+- **语言/构建**：Rust 2024 edition，workspace resolver 2，`rust-toolchain.toml` 固定工具链；release 采用 `lto="fat"`、`codegen-units=1`、`opt-level="z"`、`strip`、`panic="abort"`。
+- **桌面 UI**：`gpui-kit 0.12`（GPUI 门面，含组件与 Lucide 资源），只声明该单一 UI 依赖。
+- **系统集成**：`tray-icon` + `muda`（托盘与菜单）、`rfd`（目录选择）、`sysinfo`（进程/内存）、`directories`（配置与数据目录）、`plist`（macOS 属性列表）。
+- **Windows 专项**：`winreg`、`windows-sys`（MSI API、COM、Shell、进程令牌）。
+- **数据与文本**：`serde`/`serde_json`（全部持久化格式）、`chrono`、`uuid`、`walkdir`、`sys-locale`、`rust-embed`、`image`。
+- **可观测性**：`tracing` + `tracing-subscriber`（release 限制为 info 级）。
+- **工具链脚本**：`scripts/generate-rule-descriptions.py` 由 `rule-description-translations.json` 生成 `rule_description.rs`；`bundle-macos.sh` / `bundle-windows.ps1` 打包。
 
 ## 系统边界
-- **本地文件系统**：读开发目录与全局缓存，写应用自管回收区；唯一外部副作用。无网络、无服务端、无数据库、无遥测。
-- **操作系统集成**：主窗口、系统菜单、托盘菜单与重开行为、原生文件对话框、进程与磁盘信息查询。
-- **信任边界**：扫描根与已选清理路径均为用户配置；清理范围限定在规则命中目录，不跨根递归删除。无第三方云端 API 依赖，离线可用。
-- **维护边界**：规则描述枚举为自动生成，禁止手改；新增清理规则须先改规则源与翻译表，再运行生成脚本。
+
+| 边界 | 交互内容 | 信任策略 |
+|---|---|---|
+| 本地文件系统 | 用户主目录开发目录、`~/Library`、`%LOCALAPPDATA%`/`%APPDATA%`、`%TEMP%` | 只读扫描；删除前校验允许根与破坏性系统路径 |
+| 应用回收区 | `ProjectDirs("com","clv3000","plus")` 下 `trash/` 目录 | 删除为移动语义；可恢复；按保留天数清除 |
+| Windows Installer / 注册表 | `C:\Windows\Installer` 的 `.msi`/`.msp`、`HKLM`/`HKCU` 卸载键 | 需管理员令牌；任何查询失败或盘点不完整即整体放弃提供；注册表删除前先导出 `.reg` |
+| 登录项 / 启动项 | LaunchAgent 与 Windows 启动项/注册表 Run | 仅枚举与启停，不推断业务 |
+| 进程 | 运行中进程与可执行路径 | 结束进程需显式操作；用于判断应用是否在运行 |
+| 网络 | **无**：不发请求、不上传、无遥测、无更新检查 | 天然隔离 |
+| 本地持久化 | `settings.json`、`last_scan.json`、`last_app_scan.json`、`ui_session.json`、`cleanup_history.json`（均为 JSON，位于 `ProjectDirs` 的 config/data_local 目录） | 解析失败时备份并迁移，不静默丢弃 |
+| 提权边界 | `is_elevated` / `relaunch_elevated`，以 `--scan` 参数重启 | 提权只影响能否删除，不改变判定 |
 
 ## 代码映射索引
+
 | 概念 | 位置 | 备注 |
-|------|------|------|
-| 扫描引擎与扫描项 | `crates/clv-core/src/scanner.rs`, `crates/clv-core/src/models.rs` | `ScanItem.description` 为枚举而非字符串 |
-| 清理分桶与类别 | `crates/clv-core/src/cleanup.rs`, `crates/clv-core/src/category.rs` | `CleanupBucket` 按类别驱动 |
-| 项目级清理规则 | `crates/clv-core/src/settings/project_rules.rs` | 项目内构建产物与依赖 |
-| 全局清理规则 | `crates/clv-core/src/settings/global_rules.rs` | 工具缓存，分平台条件编译 |
-| Agent 会话路径 | `crates/clv-core/src/agent_sessions.rs` | Agent 工具会话与缓存目录 |
-| Agent 识别与原因 | `crates/clv-core/src/agent.rs`, `crates/clv-core/src/messages/agent_reason.rs` | 结构化原因，UI 层按语言格式化 |
-| 规则描述枚举 | `crates/clv-core/src/messages/rule_description.rs` | 自动生成，禁止手改 |
-| 翻译表与生成脚本 | `scripts/rule-description-translations.json`, `scripts/generate-rule-descriptions.py` | 键顺序决定枚举编号，新增条目追加末尾 |
-| UI 文案 | `crates/clv-app/src/i18n/labels.rs` | 分类与描述标签解析 |
-| 扫描与清理服务 | `crates/clv-app/src/services/scan.rs`, `crates/clv-app/src/services/cleanup.rs` | 后台任务编排 |
-| 主题与按钮令牌 | `crates/clv-app/src/theme.rs` | 令牌须跟随调色板回算 |
-| 平台磁盘与进程 | `crates/clv-platform/src/disk.rs`, `crates/clv-platform/src/process.rs` | 仅供用量与进程上下文 |
-| 平台启动项与 Windows 应用清理 | `crates/clv-platform/src/startup.rs`, `crates/clv-platform/src/windows_apps.rs` | 启动项批准位、注册表卸载项与残留 |
-| 原生对话框 | `crates/clv-platform/src/dialog.rs` | 确认框须用告警对话框形态 |
-| 入口与托盘 | `crates/clv-app/src/main.rs`, `crates/clv-app/src/tray.rs` | 主窗口句柄与生命周期 |
+|---|---|---|
+| 工作区与依赖版本 | `Cargo.toml` | 三成员、统一 workspace 依赖、release 档 |
+| 应用入口/窗口/托盘循环 | `crates/clv-app/src/main.rs`、`tray.rs` | `--minimized`、`--scan` 参数语义 |
+| 全局状态与页面路由 | `crates/clv-app/src/app/state.rs` | `AppStore`、`AppPage`、`CleanupScope` |
+| 三栏壳与进度 HUD | `crates/clv-app/src/app/{shell,hud}.rs` | 布局与浮层 |
+| 后台服务桥接 | `crates/clv-app/src/services/{scan,cleanup,apps}.rs` | 线程 + `sync_channel` + `poll_*` |
+| 扫描编排 | `crates/clv-core/src/scanner.rs` | 阶段顺序、预算、去重、剪枝 |
+| 领域模型与分桶 | `crates/clv-core/src/models.rs`、`category.rs` | `ScanItem`/`RiskLevel`/`CleanupBucket` |
+| 清理执行器与回收区 | `crates/clv-core/src/cleanup.rs` | 干跑、移动、历史、恢复、过期清除 |
+| 规则表与标记文件 | `crates/clv-core/src/settings/` | 项目/全局规则、Agent 标记、schema 迁移 |
+| 规则描述与三语翻译 | `crates/clv-core/src/messages/rule_description.rs`、`scripts/rule-description-translations.json` | 自动生成，勿手改枚举 |
+| Agent 会话与项目识别 | `crates/clv-core/src/agent_sessions.rs`、`agent.rs`、`messages/agent_reason.rs` | 环境变量覆盖、结构化原因 |
+| 系统缓存 / 孤儿残留 | `crates/clv-core/src/system_caches.rs`、`orphans*.rs` | 白名单式、保守证据链 |
+| Installer 缓存判定 | `crates/clv-core/src/installer_cache.rs`、`clv-platform/src/windows_installer.rs` | 决策在 core，MSI 查询在 platform |
+| 应用卸载域 | `crates/clv-core/src/apps.rs`、`clv-platform/src/windows_apps.rs` | 匹配置信度、注册表备份 |
+| UI 文案与页面标签 | `crates/clv-app/src/i18n/` | zh/en/ja 单点维护 |
