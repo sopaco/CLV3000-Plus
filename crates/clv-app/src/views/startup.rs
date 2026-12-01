@@ -57,8 +57,7 @@ impl StartupView {
                 view.loaded = true;
                 let count = view.items.len();
                 view.store.update(cx, |store, cx| {
-                    store.startup_count = count;
-                    cx.notify();
+                    store.set_startup_count(count, cx);
                 });
                 cx.notify();
             })

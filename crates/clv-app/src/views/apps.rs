@@ -56,6 +56,7 @@ impl AppsView {
         ui::ensure_search_input(
             &mut self.search_input,
             placeholder,
+            "",
             lang,
             window,
             cx,
@@ -115,7 +116,6 @@ impl Render for AppsView {
         // Global apps-view selection (all apps + stray links), used by the
         // "clean all checked residue" CTA and its size/count label.
         let app_selected_count = store_ref.app_selected_count();
-        let app_selected_bytes = store_ref.app_selected_bytes();
 
         let rows = self.visible_rows(report.as_ref(), lang);
         let has_content = report
@@ -144,16 +144,18 @@ impl Render for AppsView {
 
         let summary = match &report {
             Some(r) if has_content => {
-                let bytes = r.related_residue_bytes()
-                    + r.apps
-                        .iter()
-                        .filter(|a| a.risk != RiskLevel::Protected)
-                        .map(|a| a.binary_size_bytes)
-                        .sum::<u64>();
+                // What's shown is app footprint + separately reclaimable
+                // residue. Never one blended "reclaimable" number.
+                let installed = r
+                    .apps
+                    .iter()
+                    .filter(|a| a.risk != RiskLevel::Protected)
+                    .map(|a| a.binary_size_bytes)
+                    .sum::<u64>();
                 format!(
                     "{} · {}",
-                    i18n.apps_count(r.apps.len()),
-                    i18n.apps_reclaimable(&format_bytes(bytes)),
+                    i18n.apps_installed_usage(r.apps.len(), &format_bytes(installed)),
+                    i18n.apps_cleanable_residue(&format_bytes(r.related_residue_bytes())),
                 )
             }
             _ => i18n.apps_subtitle().to_string(),
@@ -234,14 +236,6 @@ impl Render for AppsView {
                                             ),
                                         )
                                     })
-                                    .child(
-                                        div().text_sm().text_color(colors::text_secondary()).child(
-                                            i18n.app_selected_summary(
-                                                app_selected_count,
-                                                &format_bytes(app_selected_bytes),
-                                            ),
-                                        ),
-                                    )
                                     .child(
                                         ui::std_button(
                                             Button::new("apps-clean-all")

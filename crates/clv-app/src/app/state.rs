@@ -22,6 +22,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// Ids a bulk selection is allowed to add. Protected paths (toolchains, OS
+/// caches) are never deletable, so "select all" must skip them. Pure so the
+/// rule is covered by a unit test without a UI.
+fn bulk_selectable_ids<'a>(items: impl IntoIterator<Item = &'a ScanItem>) -> Vec<String> {
+    items
+        .into_iter()
+        .filter(|item| item.risk != RiskLevel::Protected)
+        .map(|item| item.id.clone())
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Dashboard,
@@ -153,6 +164,13 @@ pub struct CleanupViewStats {
     pub selected_bytes: u64,
     pub hidden_selected_count: usize,
     pub protected_hidden_count: usize,
+    /// Caution items hidden purely because `safe_only` is on.
+    pub safety_hidden_count: usize,
+    pub safety_hidden_bytes: u64,
+    /// Caution items that are currently visible (safety off), for the
+    /// "included" hint on the same toggle.
+    pub caution_visible_count: usize,
+    pub caution_visible_bytes: u64,
 }
 
 pub struct AppStore {
@@ -183,6 +201,10 @@ pub struct AppStore {
     pub disk_total: u64,
     pub disk_used: u64,
     pub startup_count: usize,
+    /// False until the first startup-item enumeration finishes. The dashboard
+    /// shows "—" instead of a misleading 0 in the meantime.
+    pub startup_loaded: bool,
+    startup_loading: bool,
     pub process_refresh_trigger: u64,
     pub cleanup_history: CleanupHistory,
     pub pending_cleanup_notification: Option<String>,
@@ -261,9 +283,18 @@ impl AppStore {
         // `None` — not an empty vector — means "fall back to safe defaults".
         let selected_item_ids = match ui.selected_item_ids.clone() {
             Some(ids) => {
+                // Drop ids that no longer exist and Protected ones a previous
+                // build could have stored: those paths must never be deleted.
                 let live: HashSet<String> = last_report
                     .as_ref()
-                    .map(|report| report.items.iter().map(|item| item.id.clone()).collect())
+                    .map(|report| {
+                        report
+                            .items
+                            .iter()
+                            .filter(|item| item.risk != RiskLevel::Protected)
+                            .map(|item| item.id.clone())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 ids.into_iter().filter(|id| live.contains(id)).collect()
             }
@@ -327,6 +358,8 @@ impl AppStore {
             disk_total: 0,
             disk_used: 0,
             startup_count: 0,
+            startup_loaded: false,
+            startup_loading: false,
             process_refresh_trigger: 0,
             cleanup_history,
             pending_cleanup_notification: None,
@@ -355,6 +388,10 @@ impl AppStore {
             let _ = save_last_app_scan(report);
         }
         store.refresh_disk_usage_async(cx);
+        // Enumerate startup items once at launch so the dashboard tile and the
+        // health score do not start at 0 and then jump after the user happens
+        // to visit the Startup page.
+        store.ensure_startup_loaded(cx);
         store.start_ui_session_snapshot(cx);
         store.start_weekly_scan_scheduler(cx);
         store
@@ -693,6 +730,35 @@ impl AppStore {
         .detach();
     }
 
+    pub fn ensure_startup_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.startup_loaded || self.startup_loading {
+            return;
+        }
+        self.startup_loading = true;
+        cx.spawn(async move |weak, cx| {
+            let count = cx
+                .background_spawn(async { clv_platform::list_startup_items().len() })
+                .await;
+            weak.update(cx, |store, cx| {
+                store.startup_count = count;
+                store.startup_loaded = true;
+                store.startup_loading = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The Startup page enumerates the real list (it needs names / toggles);
+    /// keep the store's cached count in sync so the dashboard never disagrees.
+    pub fn set_startup_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.startup_count = count;
+        self.startup_loaded = true;
+        self.startup_loading = false;
+        cx.notify();
+    }
+
     pub fn pick_scan_folders(&mut self, cx: &mut Context<Self>) {
         let title = self.i18n().pick_folders_title().to_string();
         cx.spawn(async move |weak, cx| {
@@ -774,15 +840,35 @@ impl AppStore {
 
         let mut scope_counts = [0usize; 8];
         let mut protected_hidden_count = 0usize;
+        let mut safety_hidden_count = 0usize;
+        let mut safety_hidden_bytes = 0u64;
+        let mut caution_visible_count = 0usize;
+        let mut caution_visible_bytes = 0u64;
         let mut indices = Vec::new();
 
         for (index, item) in report.items.iter().enumerate() {
+            // Expert-mode visibility: what the list would show before the
+            // safety toggle and search query are applied.
             if item.risk == RiskLevel::Protected && !self.settings.expert_mode {
                 protected_hidden_count += 1;
+                continue;
             }
-            // Sidebar counts describe the whole report, not the current
-            // search / safe-only state. Otherwise the numbers jump as soon as
-            // the user types and disagree with the Dashboard's item count.
+            if item.risk == RiskLevel::Caution {
+                if self.safe_only {
+                    safety_hidden_count += 1;
+                    safety_hidden_bytes += item.size_bytes;
+                } else {
+                    caution_visible_count += 1;
+                    caution_visible_bytes += item.size_bytes;
+                }
+            }
+            // Sidebar counts follow the safety toggle and Expert Mode so the
+            // "All items" number matches the visible list. They deliberately
+            // ignore the search query (typing must not make counts jitter)
+            // and the active scope (each row counts its own bucket).
+            if self.safe_only && item.risk != RiskLevel::Safe {
+                continue;
+            }
             let bucket = item_cleanup_bucket(item);
             scope_counts[0] += 1;
             if let Some(slot) = scope_count_index(bucket) {
@@ -807,21 +893,24 @@ impl AppStore {
                 .then_with(|| left.path.cmp(&right.path))
         });
 
-        // Only count selected items the executor would actually accept. A
-        // hidden Protected item in simple mode has no "clean all" entry, so
-        // including it here would produce a hint pointing at nothing.
+        // Only count selected items the executor would actually accept.
+        // Protected paths are excluded regardless of expert mode: the scan
+        // marks them as never-deletable, so counting them would overstate the
+        // dialog's promise.
         let total_selected = report
             .items
             .iter()
             .filter(|item| {
-                self.is_item_selected(&item.id)
-                    && (self.settings.expert_mode || item.risk != RiskLevel::Protected)
+                self.is_item_selected(&item.id) && item.risk != RiskLevel::Protected
             })
             .count();
         let mut selected_count = 0usize;
         let mut selected_bytes = 0u64;
         for &index in &indices {
             let item = &report.items[index];
+            if item.risk == RiskLevel::Protected {
+                continue;
+            }
             if self.is_item_selected(&item.id) {
                 selected_count += 1;
                 selected_bytes += item.size_bytes;
@@ -835,6 +924,10 @@ impl AppStore {
             selected_bytes,
             hidden_selected_count: total_selected.saturating_sub(selected_count),
             protected_hidden_count,
+            safety_hidden_count,
+            safety_hidden_bytes,
+            caution_visible_count,
+            caution_visible_bytes,
         }
     }
 
@@ -857,6 +950,7 @@ impl AppStore {
         self.filtered_indices()
             .into_iter()
             .filter_map(|i| report.items.get(i).cloned())
+            .filter(|item| item.risk != RiskLevel::Protected)
             .filter(|item| self.is_item_selected(&item.id))
             .collect()
     }
@@ -883,6 +977,12 @@ impl AppStore {
         if self.settings.expert_mode {
             return 0;
         }
+        self.protected_total_count()
+    }
+
+    /// Every Protected item in the report, visible or not. Expert mode shows
+    /// them but bulk selection still skips them; the sidebar says so.
+    pub fn protected_total_count(&self) -> usize {
         self.last_report
             .as_ref()
             .map(|report| {
@@ -917,6 +1017,8 @@ impl AppStore {
             .items
             .iter()
             .filter(|i| self.is_item_selected(&i.id))
+            // Protected paths (toolchains, OS caches) are never deletable.
+            .filter(|i| i.risk != RiskLevel::Protected)
             .cloned()
             .collect()
     }
@@ -928,7 +1030,9 @@ impl AppStore {
         report
             .items
             .iter()
-            .filter(|i| self.is_item_selected(&i.id))
+            .filter(|i| {
+                self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected
+            })
             .count()
     }
 
@@ -939,13 +1043,31 @@ impl AppStore {
         report
             .items
             .iter()
-            .filter(|i| self.is_item_selected(&i.id))
+            .filter(|i| {
+                self.is_item_selected(&i.id) && i.risk != RiskLevel::Protected
+            })
             .map(|i| i.size_bytes)
             .sum()
     }
 
+    /// True when `id` belongs to a Protected item in the current report.
+    fn is_protected_item(&self, id: &str) -> bool {
+        self.last_report.as_ref().is_some_and(|report| {
+            report
+                .items
+                .iter()
+                .any(|item| item.id == id && item.risk == RiskLevel::Protected)
+        })
+    }
+
     pub fn set_item_selected(&mut self, id: &str, selected: bool) {
         if selected {
+            // "Select all", a restored session or a stale UI frame must never
+            // put a Protected path into the cleanup set.
+            if self.is_protected_item(id) {
+                self.selected_item_ids.remove(id);
+                return;
+            }
             self.selected_item_ids.insert(id.to_string());
         } else {
             self.selected_item_ids.remove(id);
@@ -956,25 +1078,29 @@ impl AppStore {
         if self.selected_item_ids.contains(id) {
             self.selected_item_ids.remove(id);
         } else {
+            if self.is_protected_item(id) {
+                return;
+            }
             self.selected_item_ids.insert(id.to_string());
         }
     }
 
     pub fn select_all_filtered(&mut self, selected: bool) {
-        let ids: Vec<String> = {
+        let items: Vec<&ScanItem> = {
             let Some(report) = &self.last_report else {
                 return;
             };
             self.filtered_indices()
                 .into_iter()
-                .filter_map(|i| report.items.get(i).map(|item| item.id.clone()))
+                .filter_map(|i| report.items.get(i))
                 .collect()
         };
         if selected {
-            self.selected_item_ids.extend(ids);
+            self.selected_item_ids
+                .extend(bulk_selectable_ids(items.into_iter()));
         } else {
-            for id in ids {
-                self.selected_item_ids.remove(&id);
+            for item in items {
+                self.selected_item_ids.remove(&item.id);
             }
         }
     }
@@ -988,7 +1114,9 @@ impl AppStore {
         self.selected_item_ids.clear();
         if let Some(report) = &self.last_report {
             for item in &report.items {
-                if item.project_root.as_deref() == Some(project_path) {
+                if item.project_root.as_deref() == Some(project_path)
+                    && item.risk != RiskLevel::Protected
+                {
                     self.selected_item_ids.insert(item.id.clone());
                 }
             }
@@ -1357,22 +1485,20 @@ impl AppStore {
     }
 
     /// Explicit opt-in for the previous behaviour: clean every checked item,
-    /// including ones hidden by the active filter. Protected items are skipped
-    /// outside expert mode — `clv_core::Cleanup` refuses them anyway, so the
-    /// confirmation dialog must not promise a count it cannot deliver.
+    /// including ones hidden by the active filter. Protected items are always
+    /// excluded — `clv_core::Cleanup` refuses them anyway, so the confirmation
+    /// dialog must not promise a count it cannot deliver.
     pub fn run_cleanup_all(&mut self, cx: &mut Context<Self>) -> bool {
-        let expert = self.settings.expert_mode;
         let selected: Vec<ScanItem> = self
             .selected_items()
             .into_iter()
-            .filter(|item| expert || item.risk != RiskLevel::Protected)
+            .filter(|item| item.risk != RiskLevel::Protected)
             .collect();
         self.start_cleanup(selected, cx)
     }
 
     /// Matching count / byte total for the "clean all selected" confirmation.
     pub fn cleanable_selected_summary(&self) -> (usize, u64) {
-        let expert = self.settings.expert_mode;
         let Some(report) = &self.last_report else {
             return (0, 0);
         };
@@ -1380,7 +1506,7 @@ impl AppStore {
             .items
             .iter()
             .filter(|item| self.is_item_selected(&item.id))
-            .filter(|item| expert || item.risk != RiskLevel::Protected)
+            .filter(|item| item.risk != RiskLevel::Protected)
             .fold((0usize, 0u64), |(count, bytes), item| {
                 (count + 1, bytes + item.size_bytes)
             })
@@ -1695,4 +1821,57 @@ fn default_disk_usage() -> (u64, u64) {
 
 fn disk_usage() -> (u64, u64) {
     primary_disk_usage().unwrap_or_else(default_disk_usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clv_core::{CleanupCategory, RuleDescription, TechStack};
+
+    fn scan_item(id: &str, size_bytes: u64, risk: RiskLevel) -> ScanItem {
+        ScanItem {
+            id: id.to_string(),
+            path: PathBuf::from(format!("C:/fake/{id}")),
+            name: id.to_string(),
+            size_bytes,
+            stack: TechStack::Other,
+            risk,
+            category: CleanupCategory::SystemAppCache,
+            description: RuleDescription::R001,
+            project_root: None,
+            last_modified: None,
+        }
+    }
+
+    /// Regression: with expert mode on and the safety toggle off the view
+    /// lists all 16 items, but "select all" may only add the 15 non-Protected
+    /// ones. Selecting `.rustup\toolchains` here would be a real data loss.
+    #[test]
+    fn bulk_selection_skips_protected_toolchains() {
+        let mut items: Vec<ScanItem> = (0..3)
+            .map(|i| scan_item(&format!("safe-{i}"), 900_000_000, RiskLevel::Safe))
+            .chain((0..12).map(|i| {
+                scan_item(&format!("caution-{i}"), 3_450_000_000, RiskLevel::Caution)
+            }))
+            .collect();
+        items.push(scan_item(
+            "C:/Users/u/.rustup/toolchains",
+            1_366_000_000,
+            RiskLevel::Protected,
+        ));
+        assert_eq!(items.len(), 16);
+
+        let ids = bulk_selectable_ids(items.iter());
+        let selected: Vec<&ScanItem> = items
+            .iter()
+            .filter(|item| ids.contains(&item.id))
+            .collect();
+
+        assert_eq!(selected.len(), 15);
+        assert!(!ids.iter().any(|id| id.contains("toolchains")));
+        assert_eq!(
+            selected.iter().map(|item| item.size_bytes).sum::<u64>(),
+            44_100_000_000
+        );
+    }
 }

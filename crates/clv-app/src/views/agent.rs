@@ -75,6 +75,7 @@ impl AgentView {
         ui::ensure_search_input(
             &mut self.search_input,
             placeholder,
+            "",
             lang,
             window,
             cx,
@@ -282,6 +283,15 @@ impl Render for AgentView {
         let projects = self.filtered_projects(cx);
         let store = self.store.clone();
         let scanning = store_ref.scanning;
+        let has_report = store_ref.last_report.is_some();
+        let roots_scanned = store_ref
+            .last_report
+            .as_ref()
+            .map(|r| r.roots_scanned.len())
+            .unwrap_or(0);
+        let scan_phase = store_ref.scan_phase.clone();
+        let scan_found = store_ref.scan_items_found;
+        let scan_path = store_ref.scan_current_path.clone();
         let count = projects.len();
         let searching = !self.search_query.trim().is_empty();
         let scroll_handle = self.scroll_handle.clone();
@@ -353,15 +363,35 @@ impl Render for AgentView {
                     .flex_col()
                     .px_6()
                     .pb_6()
-                    .when(total == 0, |this| {
+                    .when(total == 0 && scanning, |this| {
+                        this.flex().items_center().justify_center().child(
+                            ui::empty_state_loading(
+                                i18n.agent_empty_scanning_title(),
+                                i18n.scan_progress_detail(
+                                    &scan_phase,
+                                    scan_found,
+                                    0,
+                                    scan_path.as_deref(),
+                                ),
+                            ),
+                        )
+                    })
+                    .when(total == 0 && !scanning, |this| {
+                        let (title, hint) = if has_report {
+                            (
+                                i18n.agent_empty_after_scan_title(),
+                                i18n.agent_empty_after_scan_hint(roots_scanned),
+                            )
+                        } else {
+                            (
+                                i18n.agent_empty_title(),
+                                i18n.agent_empty_hint().to_string(),
+                            )
+                        };
                         this.flex()
                             .items_center()
                             .justify_center()
-                            .child(ui::empty_state(
-                                ui::EMPTY_AGENT,
-                                i18n.agent_empty_title(),
-                                i18n.agent_empty_hint(),
-                            ))
+                            .child(ui::empty_state(ui::EMPTY_AGENT, title, hint))
                     })
                     .when(total > 0 && count == 0, |this| {
                         this.flex().items_center().justify_center().child(

@@ -18,9 +18,9 @@ use std::path::Path;
 /// tallest real content: `p_4` (32) + path/size line (36) + `gap_1` (4) +
 /// risk/meta line (~26) = ~98. The old 96 card clipped the meta line by a
 /// couple of pixels once the compact risk badge landed.
-const CLEANUP_ROW_H: f32 = 112.;
-const CLEANUP_CARD_H: f32 = 100.;
-const CLEANUP_PATH_ROW_H: f32 = 36.;
+const CLEANUP_ROW_H: f32 = 124.;
+const CLEANUP_CARD_H: f32 = 112.;
+const CLEANUP_PATH_ROW_H: f32 = 26.;
 
 pub struct CleanupView {
     store: Entity<AppStore>,
@@ -45,10 +45,12 @@ impl CleanupView {
         let i18n = self.store.read(cx).i18n();
         let placeholder = i18n.cleanup_search_placeholder();
         let lang = i18n.lang;
+        let initial = self.store.read(cx).search_query.clone();
         let store = self.store.clone();
         ui::ensure_search_input(
             &mut self.search_input,
             placeholder,
+            initial,
             lang,
             window,
             cx,
@@ -78,15 +80,28 @@ impl CleanupView {
         i18n: &I18n,
         lang: clv_core::Language,
         store: Entity<AppStore>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        // Line 2 priority is parent path > idle days > rule description, so
+        // the description is the first thing to disappear on narrow windows
+        // instead of squeezing the path to "E:\Proj…".
+        let show_description = window.viewport_size().width >= px(1150.);
         let id = item.id.clone();
         let selected = store.read(cx).is_item_selected(&id);
         let path_display = item.path.display().to_string();
         let item_path = item.path.clone();
         let item_name = item.name.clone();
         let item_description = i18n::rule_description_label(lang, item.description);
+        let parent_path = item
+            .path
+            .parent()
+            .map(abbreviate_home_path)
+            .unwrap_or_else(|| path_display.clone());
+        let idle = item.last_modified.map(|modified| {
+            let days = (chrono::Utc::now() - modified).num_days().max(0);
+            i18n.days_inactive(days)
+        });
         let cb_id = eid(format!("cb-{id}"));
         let exp_id = eid(format!("exp-{id}"));
         let path_id = eid(format!("path-{id}"));
@@ -101,13 +116,14 @@ impl CleanupView {
                     .p_4()
                     .flex()
                     .flex_col()
-                    .gap_2(),
+                    .gap_1(),
                 &item_path,
                 i18n,
             )
             .child(
                 h_flex()
-                    .items_start()
+                    .size_full()
+                    .items_center()
                     .gap_3()
                     .child(
                         div()
@@ -115,7 +131,6 @@ impl CleanupView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .h(px(CLEANUP_PATH_ROW_H))
                             .child(
                                 Checkbox::new(cb_id)
                                     .checked(selected)
@@ -140,12 +155,37 @@ impl CleanupView {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            // Line 1: folder name, risk, size. The name is the
+                            // part users recognise; the full path moves below.
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .min_h(px(CLEANUP_PATH_ROW_H))
                                     .items_center()
                                     .gap_3()
-                                    .child(clickable_folder_path(path_id, &item_path, path_display))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(ui::ACTION_OPEN_FOLDER)
+                                                    .with_size(px(18.))
+                                                    .text_color(colors::accent_blue()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors::text_primary())
+                                                    .child(item_name.clone()),
+                                            ),
+                                    )
+                                    .child(ui::risk_badge(item.risk, lang))
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -155,26 +195,40 @@ impl CleanupView {
                                             .child(item.size_human()),
                                     ),
                             )
+                            // Line 2: parent path first (highest priority),
+                            // then idle days, then the rule description, which
+                            // yields width first when the row gets narrow.
                             .child(
                                 h_flex()
-                                    .gap_2()
-                                    .child(ui::risk_badge(item.risk, lang))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_base()
-                                            .text_color(colors::text_muted())
-                                            .truncate()
-                                            .child(i18n::tech_stack_label(lang, item.stack)),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_base()
-                                            .text_color(colors::text_muted())
-                                            .truncate()
-                                            .child(i18n::scan_category_label(lang, item.category)),
-                                    ),
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(clickable_parent_path(
+                                        path_id,
+                                        &item_path,
+                                        parent_path,
+                                    ))
+                                    .when_some(idle, |row, idle| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_sm()
+                                                .text_color(colors::warn_orange())
+                                                .child(idle),
+                                        )
+                                    })
+                                    .when(show_description, |row| {
+                                        row.child(
+                                            div()
+                                                .max_w(px(240.))
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .text_color(colors::text_muted())
+                                                .child(item_description),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -183,20 +237,25 @@ impl CleanupView {
                             .flex_shrink_0()
                             .items_center()
                             .gap_1()
-                            .h(px(CLEANUP_PATH_ROW_H))
                             .child(
                                 ui::std_button(Button::new(exp_id).ghost().label(i18n.details()))
                                     .on_click(cx.listener({
                                         let ok_text = i18n.dialog_ok();
+                                        let detail_i18n = *i18n;
                                         let detail_path = item_path.clone();
+                                        let detail_name = item_name.clone();
+                                        let detail_description = item_description;
+                                        let detail_modified = item.last_modified;
                                         move |_, _, window, cx| {
                                             open_item_detail_dialog(
                                                 window,
                                                 cx,
+                                                &detail_i18n,
                                                 ok_text,
-                                                &item_name,
-                                                &item_description,
+                                                &detail_name,
+                                                &detail_description,
                                                 &detail_path,
+                                                detail_modified,
                                             );
                                         }
                                     })),
@@ -241,8 +300,13 @@ impl Render for CleanupView {
             selected_bytes,
             hidden_selected_count,
             protected_hidden_count,
+            safety_hidden_count,
+            safety_hidden_bytes,
+            caution_visible_count,
+            caution_visible_bytes,
         } = store_ref.cleanup_view_stats();
         let has_active_filters = store_ref.has_active_cleanup_filters();
+        let protected_total_count = store_ref.protected_total_count();
         let cleanable_all_count = store_ref.cleanable_selected_summary().0;
         let has_query = !store_ref.search_query.trim().is_empty();
         let active_scope = store_ref.cleanup_scope;
@@ -251,6 +315,8 @@ impl Render for CleanupView {
         let scanning = store_ref.scanning;
         let cleaning = store_ref.cleaning;
         let expert = store_ref.settings.expert_mode;
+        let dry_run = store_ref.settings.dry_run;
+        let soft_delete = store_ref.settings.soft_delete;
         let sizes_truncated = store_ref
             .last_report
             .as_ref()
@@ -266,6 +332,23 @@ impl Render for CleanupView {
         let has_failure_details = last_failure
             .as_ref()
             .is_some_and(|r| r.failed_count > 0 || r.protected_count > 0);
+        let scan_meta = store_ref.last_report.as_ref().map(|report| {
+            let time = report
+                .scanned_at
+                .map(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .format("%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "—".into());
+            (
+                time,
+                report.roots_scanned.len(),
+                i18n.scan_duration_seconds(report.scan_duration_ms as f64 / 1000.0),
+                report.errors.len(),
+                report.errors.clone(),
+            )
+        });
         let store = self.store.clone();
         let count = indices.len();
         let scroll_handle = self.scroll_handle.clone();
@@ -296,7 +379,6 @@ impl Render for CleanupView {
                     .p_3()
                     .gap_1()
                     .bg(colors::bg_sidebar())
-                    .overflow_y_scrollbar()
                     .child(
                         h_flex()
                             .w_full()
@@ -327,36 +409,62 @@ impl Render for CleanupView {
                                 )
                             }),
                     )
-                    .child(filter_group_label(i18n.filter_scope_label()))
-                    .children(
-                        CleanupScope::ORDER
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, scope)| {
-                                // The installer cache only exists on Windows; an
-                                // always-empty filter would just be noise.
-                                cfg!(target_os = "windows")
-                                    || **scope != CleanupScope::InstallerCache
-                            })
-                            .map(|(index, &scope)| {
-                                filter_row(
-                                    scope,
-                                    scope_label(&i18n, lang, scope),
-                                    counts[index],
-                                    scope == active_scope,
-                                    &store,
-                                    &scroll_handle,
-                                    &filter_focus[index],
-                                )
-                            })
-                            .collect::<Vec<_>>(),
+                    // Only the bucket list scrolls; the safety card and its
+                    // notes stay pinned so they survive the 1024x680 minimum
+                    // window instead of dropping below the fold.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .overflow_y_scrollbar()
+                            .child(filter_group_label(i18n.filter_scope_label()))
+                            .children(
+                                CleanupScope::ORDER
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, scope)| {
+                                        // The installer cache only exists on Windows; an
+                                        // always-empty filter would just be noise.
+                                        cfg!(target_os = "windows")
+                                            || **scope != CleanupScope::InstallerCache
+                                    })
+                                    .map(|(index, &scope)| {
+                                        filter_row(
+                                            scope,
+                                            scope_label(&i18n, lang, scope),
+                                            counts[index],
+                                            scope == active_scope,
+                                            &store,
+                                            &scroll_handle,
+                                            &filter_focus[index],
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ),
                     )
                     .child(filter_group_label(i18n.filter_safety_label()))
-                    .child(safety_toggle(&i18n, safe_only, &store, &scroll_handle))
-                    .child(div().flex_1().min_h(px(12.)))
+                    .child(safety_toggle(
+                        &i18n,
+                        safe_only,
+                        safety_hidden_count,
+                        safety_hidden_bytes,
+                        caution_visible_count,
+                        caution_visible_bytes,
+                        &store,
+                        &scroll_handle,
+                    ))
                     .when(protected_hidden_count > 0, |sidebar| {
                         sidebar.child(protected_note(&i18n, protected_hidden_count))
-                    }),
+                    })
+                    .when(
+                        protected_hidden_count == 0 && protected_total_count > 0,
+                        |sidebar| {
+                            sidebar.child(protected_bulk_note(&i18n, protected_total_count))
+                        },
+                    ),
             )
             .child(ui::panel_divider().h_full().w(px(1.)))
             .child(
@@ -378,6 +486,7 @@ impl Render for CleanupView {
                                     .gap_3()
                                     .items_center()
                                     .justify_between()
+                                    .flex_wrap()
                                     .child(
                                         h_flex()
                                             .gap_2()
@@ -416,22 +525,6 @@ impl Render for CleanupView {
                                                         cx.notify();
                                                     }
                                                 })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .text_base()
-                                                    .text_color(colors::text_secondary())
-                                                    .truncate()
-                                                    .child(if has_report {
-                                                        i18n.items_selected_summary(
-                                                            count,
-                                                            selected_count,
-                                                        )
-                                                    } else {
-                                                        i18n.not_scanned_yet().to_string()
-                                                    }),
                                             ),
                                     )
                                     .child(
@@ -447,7 +540,7 @@ impl Render for CleanupView {
                                                         i18n.start_scan()
                                                     },
                                                     Some(ui::ACTION_SCAN),
-                                                    true,
+                                                    false,
                                                     cx,
                                                 )
                                                 .disabled(scanning || cleaning)
@@ -490,6 +583,63 @@ impl Render for CleanupView {
                                     .w_full()
                                     .child(ui::search_field(&search_input)),
                             )
+                            .child(
+                                {
+                                    // The filtered count lives here instead of
+                                    // the pill row: at 1024 the button group
+                                    // left it truncated to "当前筛选 16…".
+                                    let mut row = h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::text_secondary())
+                                                .child(if has_report {
+                                                    i18n.items_filtered_summary(count)
+                                                } else {
+                                                    i18n.not_scanned_yet().to_string()
+                                                }),
+                                        );
+                                    if let Some((time, roots, duration, skipped, errors)) =
+                                        scan_meta
+                                    {
+                                        let summary = i18n.scan_summary(
+                                            &time, roots, &duration, skipped,
+                                        );
+                                        row = row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(colors::text_muted())
+                                                .child(summary),
+                                        );
+                                        if skipped > 0 {
+                                            row = row.child(
+                                                div()
+                                                    .id("cleanup-skipped")
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors::warn_orange())
+                                                    .cursor_pointer()
+                                                    .child(i18n.scan_skipped_view())
+                                                    .on_click(move |_, window, cx| {
+                                                        open_scan_skipped_dialog(
+                                                            window, cx, &i18n, &errors,
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                    row
+                                },
+                            )
                             .when(scope_hint.is_some(), |header| {
                                 header.child(
                                     h_flex()
@@ -522,6 +672,7 @@ impl Render for CleanupView {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w_0()
                                                     .text_xs()
                                                     .text_color(colors::text_secondary())
                                                     .child(i18n.installer_cache_not_elevated()),
@@ -533,6 +684,7 @@ impl Render for CleanupView {
                                                             i18n.installer_cache_restart_elevated(),
                                                         ),
                                                 )
+                                                .flex_shrink_0()
                                                 .on_click(|_, _, _| {
                                                     let _ = clv_platform::relaunch_elevated();
                                                 }),
@@ -679,7 +831,12 @@ impl Render for CleanupView {
                                     .gap_1()
                                     .child(
                                         div().text_sm().text_color(colors::text_secondary()).child(
-                                            i18n.selected_summary(selected_count, selected_bytes),
+                                            i18n.selected_summary(
+                                                selected_count,
+                                                selected_bytes,
+                                                dry_run,
+                                                soft_delete,
+                                            ),
                                         ),
                                     )
                                     .when(has_failure_details, |col| {
@@ -770,14 +927,27 @@ impl Render for CleanupView {
 fn open_item_detail_dialog(
     window: &mut Window,
     cx: &mut App,
+    i18n: &I18n,
     ok_text: &'static str,
     name: &str,
     description: &str,
     path: &Path,
+    last_modified: Option<chrono::DateTime<chrono::Utc>>,
 ) {
     let name: SharedString = name.to_string().into();
     let description: SharedString = description.to_string().into();
     let path: SharedString = path.display().to_string().into();
+    let full_path_label = i18n.detail_full_path();
+    let rule_label = i18n.detail_rule_desc();
+    let modified_label = i18n.detail_last_modified();
+    let modified: SharedString = last_modified
+        .map(|at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".into())
+        .into();
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
         alert
             .title(name.clone())
@@ -786,22 +956,31 @@ fn open_item_detail_dialog(
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_base()
-                            .text_color(colors::text_secondary())
-                            .child(description.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors::text_muted())
-                            .child(path.clone()),
-                    ),
+                    .child(detail_field(rule_label, description.clone()))
+                    .child(detail_field(modified_label, modified.clone()))
+                    .child(detail_field(full_path_label, path.clone())),
             )
             .button_props(DialogButtonProps::default().ok_text(ok_text))
             .on_ok(|_, _, _| true)
     });
+}
+
+fn detail_field(label: &'static str, value: SharedString) -> Div {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(colors::text_secondary())
+                .child(value),
+        )
 }
 
 /// Informational dialog listing the failed / OS-protected items of the most
@@ -879,6 +1058,89 @@ fn open_failed_details_dialog(
     });
 }
 
+/// Group skipped scan paths by cause so a large permission wall does not read
+/// as random noise. Only the first 50 paths are listed; the total stays visible.
+fn open_scan_skipped_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    i18n: &I18n,
+    errors: &[clv_core::ScanError],
+) {
+    const MAX_LISTED: usize = 50;
+
+    let title = i18n.scan_skipped_title();
+    let ok_text = i18n.dialog_ok();
+    let total = errors.len();
+    let empty_label = i18n.scan_skipped_empty();
+    let more_label = (total > MAX_LISTED).then(|| i18n.scan_skipped_more(MAX_LISTED, total));
+
+    let labels = [
+        i18n.scan_skipped_permission(),
+        i18n.scan_skipped_io(),
+        i18n.scan_skipped_other(),
+    ];
+    let mut groups: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut listed = 0usize;
+    for error in errors {
+        if listed >= MAX_LISTED {
+            break;
+        }
+        let slot = if error.raw_os_error == Some(5) || error.raw_os_error == Some(13) {
+            0
+        } else if error.kind.contains("read") || error.kind.contains("io") || error.kind.contains("metadata") {
+            1
+        } else {
+            2
+        };
+        groups[slot].push(error.path.display().to_string());
+        listed += 1;
+    }
+
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let mut body = v_flex().gap_3();
+        if total == 0 {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(colors::text_secondary())
+                    .child(empty_label),
+            );
+        }
+        for (index, entries) in groups.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            body = body.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors::text_primary())
+                    .child(format!("{} ({})", labels[index], entries.len())),
+            );
+            for path in entries {
+                body = body.child(
+                    div()
+                        .text_sm()
+                        .text_color(colors::text_secondary())
+                        .child(path.clone()),
+                );
+            }
+        }
+        if let Some(more) = &more_label {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(colors::text_muted())
+                    .child(more.clone()),
+            );
+        }
+        alert
+            .title(title)
+            .child(body)
+            .button_props(DialogButtonProps::default().ok_text(ok_text))
+            .on_ok(|_, _, _| true)
+    });
+}
+
 fn cleanup_scan_prompt(store: &Entity<AppStore>, i18n: &I18n, cx: &App) -> Div {
     let store = store.clone();
     div()
@@ -937,7 +1199,9 @@ fn cleanup_scan_prompt(store: &Entity<AppStore>, i18n: &I18n, cx: &App) -> Div {
         )
 }
 
-fn clickable_folder_path(
+/// Compact clickable parent-path label for the row's second line. The full
+/// path is still what gets opened / copied; only the label is abbreviated.
+fn clickable_parent_path(
     id: impl Into<SharedString>,
     path: &Path,
     label: impl Into<SharedString>,
@@ -948,25 +1212,48 @@ fn clickable_folder_path(
 
     h_flex()
         .id(id)
-        .gap_2()
-        .items_center()
         .flex_1()
         .min_w_0()
+        .gap_1()
+        .items_center()
         .cursor_pointer()
         .on_click(move |_, _, _| {
             open::that(&open_path).ok();
         })
         .hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.45)))
         .active(|s| s.bg(colors::accent_blue_bg_pressed().opacity(0.65)))
-        .rounded(corner_md())
-        .px_2()
-        .py_1()
+        .rounded(corner_sm())
         .child(
             Icon::new(ui::ACTION_OPEN_FOLDER)
-                .with_size(px(18.))
-                .text_color(colors::accent_blue()),
+                .with_size(px(14.))
+                .text_color(colors::text_muted()),
         )
-        .child(ui::middle_truncated_path(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(colors::text_muted())
+                .child(label),
+        )
+}
+
+/// Replace the user's home prefix with `~` so the informative tail of a path
+/// survives truncation. Scanned paths are almost always under the home dir.
+fn abbreviate_home_path(path: &Path) -> String {
+    let full = path.display().to_string();
+    let Some(home) = clv_core::paths::user_home_dir() else {
+        return full;
+    };
+    let home = home.display().to_string();
+    if full == home {
+        return "~".into();
+    }
+    let with_sep = format!("{home}{}", std::path::MAIN_SEPARATOR);
+    full.strip_prefix(&with_sep)
+        .map(|rest| format!("~{}{rest}", std::path::MAIN_SEPARATOR))
+        .unwrap_or(full)
 }
 
 // ── Clean-page filter sidebar ──────────────────────────────────────────────
@@ -1076,14 +1363,69 @@ fn filter_row(
 
 /// Safety is a toggle, not a peer of the source scopes: it composes with
 /// whichever scope is selected instead of replacing it.
+#[allow(clippy::too_many_arguments)]
 fn safety_toggle(
     i18n: &I18n,
     safe_only: bool,
+    hidden_count: usize,
+    hidden_bytes: u64,
+    caution_count: usize,
+    caution_bytes: u64,
     store: &Entity<AppStore>,
     scroll_handle: &UniformListScrollHandle,
 ) -> Div {
     let store = store.clone();
     let handle = scroll_handle.clone();
+    let view_store = store.clone();
+    let view_handle = handle.clone();
+
+    let banner = if safe_only && hidden_count > 0 {
+        let size = format_bytes(hidden_bytes);
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(colors::warn_orange())
+                        .child(i18n.safety_hidden_banner(hidden_count, &size)),
+                )
+                .child(
+                    div()
+                        .id("safety-show-hidden")
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::accent_blue())
+                        .cursor_pointer()
+                        .child(i18n.view_action())
+                        .on_click(move |_, _, cx| {
+                            view_store.update(cx, |s, cx| {
+                                s.safe_only = false;
+                                cx.notify();
+                            });
+                            view_handle.scroll_to_item(0, ScrollStrategy::Top);
+                        }),
+                ),
+        )
+    } else if !safe_only && caution_count > 0 {
+        let size = format_bytes(caution_bytes);
+        Some(
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(colors::text_muted())
+                .child(i18n.safety_included_banner(caution_count, &size)),
+        )
+    } else {
+        None
+    };
+
     ui::soft_card()
         .p_3()
         .child(
@@ -1121,6 +1463,7 @@ fn safety_toggle(
                 .text_color(colors::text_muted())
                 .child(i18n.filter_safe_only_hint()),
         )
+        .when_some(banner, |card, banner| card.child(div().pt_2().child(banner)))
 }
 
 /// Protected items are hidden outside expert mode by the scan predicate. Say
@@ -1143,6 +1486,21 @@ fn protected_note(i18n: &I18n, count: usize) -> Div {
                 .text_xs()
                 .text_color(colors::text_muted())
                 .child(i18n.filter_protected_hint()),
+        )
+}
+
+/// Expert mode shows Protected rows, so "All" (16) vs "select all" (15) needs
+/// an explanation right where the counts are.
+fn protected_bulk_note(i18n: &I18n, count: usize) -> Div {
+    v_flex()
+        .px_2()
+        .pt_3()
+        .pb_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors::text_muted())
+                .child(i18n.protected_bulk_hint(count)),
         )
 }
 
@@ -1196,6 +1554,22 @@ fn open_cleanup_confirmation(
     all: bool,
 ) {
     let i18n = store.read(cx).i18n();
+    let settings = store.read(cx).settings.clone();
+    let dry_run = settings.dry_run;
+    let soft_delete = settings.soft_delete;
+    let days = settings.soft_delete_days;
+    let ok_text = if dry_run {
+        i18n.cleanup_ok_dry_run()
+    } else if soft_delete {
+        i18n.cleanup_ok_soft()
+    } else {
+        i18n.cleanup_ok_permanent()
+    };
+    let ok_variant = if !dry_run && !soft_delete {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::Primary
+    };
     window.open_alert_dialog(cx, move |alert, _, _| {
         // The dialog builder is an `Fn` (it may run on every open), so the
         // entity has to be cloned inside it before moving into `on_ok`.
@@ -1203,14 +1577,15 @@ fn open_cleanup_confirmation(
         alert
             .title(i18n.confirm_cleanup_title())
             .child(if all {
-                i18n.confirm_cleanup_all_body(count, bytes)
+                i18n.confirm_cleanup_all_body(count, bytes, dry_run, soft_delete, days)
             } else {
-                i18n.confirm_cleanup_body(count, bytes)
+                i18n.confirm_cleanup_body(count, bytes, dry_run, soft_delete, days)
             })
             // `button_props` must precede `on_ok` (gpui-kit resets callbacks).
             .button_props(
                 DialogButtonProps::default()
-                    .ok_text(i18n.dialog_ok())
+                    .ok_text(ok_text)
+                    .ok_variant(ok_variant)
                     .cancel_text(i18n.dialog_cancel())
                     .show_cancel(true),
             )

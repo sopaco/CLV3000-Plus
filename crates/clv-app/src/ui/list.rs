@@ -28,6 +28,7 @@ pub struct SearchInput {
 pub fn ensure_search_input<V>(
     slot: &mut Option<SearchInput>,
     placeholder: impl Into<SharedString>,
+    initial: impl Into<SharedString>,
     lang: Language,
     window: &mut Window,
     cx: &mut Context<V>,
@@ -42,6 +43,10 @@ where
         }
     }
 
+    // On first build the view may already hold a restored query (the filter is
+    // live from the persisted session). If the text field started empty the
+    // list would be filtered by an invisible query.
+    let initial: SharedString = initial.into();
     // Preserve whatever the user typed when rebuilding for a new language.
     let existing_text = slot
         .as_ref()
@@ -49,9 +54,11 @@ where
 
     let input = cx.new(|cx| {
         let state = InputState::new(window, cx);
-        let state = match existing_text {
-            Some(text) => state.default_value(text),
-            None => state,
+        let text = existing_text.unwrap_or_else(|| initial.to_string());
+        let state = if text.is_empty() {
+            state
+        } else {
+            state.default_value(text)
         };
         state.placeholder(placeholder)
     });

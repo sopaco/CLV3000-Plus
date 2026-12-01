@@ -96,16 +96,6 @@ impl Render for DashboardView {
         ];
         let store = self.store.read(cx);
         let i18n = store.i18n();
-        let reclaimable = store
-            .last_report
-            .as_ref()
-            .map(|r| r.total_reclaimable_human())
-            .unwrap_or_else(|| "—".into());
-        let item_count = store
-            .last_report
-            .as_ref()
-            .map(|r| r.items.len())
-            .unwrap_or(0);
         let safe_count = store
             .last_report
             .as_ref()
@@ -116,21 +106,29 @@ impl Render for DashboardView {
             .as_ref()
             .map(|r| format_bytes(r.safe_reclaimable()))
             .unwrap_or_else(|| "—".into());
+        let caution_count = store
+            .last_report
+            .as_ref()
+            .map(|r| r.caution_item_count())
+            .unwrap_or(0);
+        let caution_raw = store
+            .last_report
+            .as_ref()
+            .map(|r| r.caution_reclaimable())
+            .unwrap_or(0);
+        let caution_bytes = format_bytes(caution_raw);
         let agent_count = store
             .last_report
             .as_ref()
-            .map(|r| r.agent_projects.len())
-            .unwrap_or(0);
+            .map(|r| r.agent_projects.len());
         let agent_bytes = store
             .last_report
             .as_ref()
-            .map(|r| format_bytes(r.agent_projects.iter().map(|p| p.total_bytes).sum::<u64>()))
-            .unwrap_or_else(|| "—".into());
+            .map(|r| format_bytes(r.agent_projects.iter().map(|p| p.total_bytes).sum::<u64>()));
         let large_file_count = store
             .last_report
             .as_ref()
-            .map(|r| r.large_files.len())
-            .unwrap_or(0);
+            .map(|r| r.large_files.len());
 
         let disk_pct = store.disk_used_percent();
         let disk_ready = store.disk_total > 0;
@@ -151,10 +149,25 @@ impl Render for DashboardView {
         let scanning = store.scanning;
         let has_report = store.last_report.is_some();
         let show_view_details = has_report && !scanning;
-        let reclaim_summary = if has_report && safe_count > 0 {
-            Some(i18n.reclaim_safe_summary(&safe_bytes, safe_count))
+        let reclaim_summary = has_report.then(|| {
+            i18n.reclaim_dual_summary(&safe_bytes, safe_count, &caution_bytes, caution_count)
+        });
+        let guard = match (has_report, store.last_report.as_ref().and_then(|r| r.scanned_at)) {
+            (true, Some(at)) => i18n.hero_last_scan(&scan_timestamp_label(at)),
+            (true, None) => i18n.hero_protection_idle().to_string(),
+            _ => i18n.hero_not_scanned().to_string(),
+        };
+        let subtitle = if store.settings.dry_run {
+            i18n.hero_subtitle_dry_run()
+        } else if store.settings.soft_delete {
+            i18n.hero_subtitle_soft()
         } else {
-            None
+            i18n.hero_subtitle_permanent()
+        };
+        let startup_value = if store.startup_loaded {
+            store.startup_count.to_string()
+        } else {
+            "—".to_string()
         };
 
         let store_entity = self.store.clone();
@@ -200,6 +213,8 @@ impl Render for DashboardView {
                                 });
                             }
                         },
+                        &guard,
+                        subtitle,
                         &i18n,
                         cx,
                     ))
@@ -262,8 +277,14 @@ impl Render for DashboardView {
                             .child(ui::quick_tile(
                                 "tile-clean",
                                 i18n.reclaimable_space(),
-                                reclaimable.clone(),
-                                i18n.cleanable_items_count(item_count),
+                                safe_bytes.clone(),
+                                if caution_count > 0 {
+                                    i18n.caution_reclaimable_hint(&caution_bytes, caution_count)
+                                } else if has_report {
+                                    i18n.caution_reclaimable_none().to_string()
+                                } else {
+                                    i18n.not_scanned_yet().to_string()
+                                },
                                 colors::safe_green(),
                                 &tile_focus[1],
                                 {
@@ -278,8 +299,12 @@ impl Render for DashboardView {
                             .child(ui::quick_tile(
                                 "tile-agent",
                                 i18n.agent_projects_tile(),
-                                agent_count.to_string(),
-                                i18n.approx_size(&agent_bytes),
+                                agent_count
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                                agent_bytes
+                                    .map(|b| i18n.approx_size(&b))
+                                    .unwrap_or_else(|| i18n.not_scanned_yet().to_string()),
                                 colors::accent_secondary(),
                                 &tile_focus[2],
                                 {
@@ -294,8 +319,14 @@ impl Render for DashboardView {
                             .child(ui::quick_tile(
                                 "tile-large-files",
                                 i18n.large_files_tile(),
-                                large_file_count.to_string(),
-                                i18n.large_files_tile_hint(),
+                                large_file_count
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                                if has_report {
+                                    i18n.large_files_tile_hint().to_string()
+                                } else {
+                                    i18n.not_scanned_yet().to_string()
+                                },
                                 colors::warn_orange(),
                                 &tile_focus[3],
                                 {
@@ -310,7 +341,7 @@ impl Render for DashboardView {
                             .child(ui::quick_tile(
                                 "tile-startup",
                                 i18n.startup_items(),
-                                store.startup_count.to_string(),
+                                startup_value.clone(),
                                 i18n.manage_startup(),
                                 colors::warn_orange(),
                                 &tile_focus[4],
@@ -332,6 +363,9 @@ impl Render for DashboardView {
                             .as_ref()
                             .map(|r| r.safe_reclaimable())
                             .unwrap_or(0),
+                        caution_raw,
+                        &safe_bytes,
+                        &caution_bytes,
                         &disk_free,
                         store.settings.expert_mode,
                         &i18n,
@@ -380,8 +414,16 @@ impl Render for DashboardView {
     }
 }
 
-fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {
-    let mut list = v_flex().gap_4();
+fn scan_timestamp_label(at: chrono::DateTime<chrono::Utc>) -> String {
+    let local = at.with_timezone(&chrono::Local);
+    if local.date_naive() == chrono::Local::now().date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m-%d %H:%M").to_string()
+    }
+}
+
+fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {    let mut list = v_flex().gap_4();
     for volume in volumes {
         let label = volume.label.clone();
         let used = format_bytes(volume.used_bytes);
@@ -415,14 +457,19 @@ fn system_status_card(
     disk_pct: f32,
     disk_total: u64,
     safe_reclaimable: u64,
+    caution_reclaimable: u64,
+    safe_label: &str,
+    caution_label: &str,
     disk_free: &str,
     expert_mode: bool,
     i18n: &I18n,
 ) -> Div {
-    let optimizable_pct = if disk_total > 0 {
-        ((safe_reclaimable as f32 / disk_total as f32) * 100.0).min(100.)
-    } else {
-        0.
+    let pct = |bytes: u64| {
+        if disk_total > 0 {
+            ((bytes as f32 / disk_total as f32) * 100.0).min(100.)
+        } else {
+            0.
+        }
     };
 
     ui::glass_card()
@@ -442,10 +489,11 @@ fn system_status_card(
             disk_pct,
             colors::accent_cyan(),
         ))
-        .child(ui::metric_bar(
-            i18n.optimizable_space(),
-            optimizable_pct,
-            colors::safe_green(),
+        .child(ui::segmented_metric_bar(
+            i18n.safe_reclaimable_legend(safe_label),
+            pct(safe_reclaimable),
+            i18n.caution_legend(caution_label),
+            pct(caution_reclaimable),
         ))
         .child(
             h_flex()

@@ -328,14 +328,14 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     TechStack::System,
                     RiskLevel::Safe,
                     CleanupCategory::SystemTemp,
-                    RuleDescription::R139,
+                    RuleDescription::R138,
                 ),
                 CleanupRule::global(
                     "$LOCALAPPDATA/Microsoft/Edge/User Data/Default/Cache",
                     TechStack::System,
                     RiskLevel::Safe,
                     CleanupCategory::SystemTemp,
-                    RuleDescription::R140,
+                    RuleDescription::R139,
                 ),
             ]
         });

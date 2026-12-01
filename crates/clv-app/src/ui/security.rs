@@ -111,6 +111,20 @@ pub fn compute_health(store: &AppStore) -> (u8, String, Hsla) {
         );
     }
 
+    // Waiting for the startup enumeration is part of a stable score: showing
+    // a score computed from `startup_count == 0` would make it visibly drop a
+    // few points a moment later.
+    if !store.startup_loaded {
+        if scanning {
+            return (0, i18n.health_scanning().to_string(), colors::accent_cyan());
+        }
+        return (
+            0,
+            i18n.health_loading_startup().to_string(),
+            colors::text_secondary(),
+        );
+    }
+
     let disk_penalty = (store.disk_used_percent() * 0.30).min(30.) as u8;
 
     let reclaim_ratio = if store.disk_total > 0 {
@@ -251,12 +265,16 @@ pub fn hero_banner(
     show_view_details: bool,
     details_label: impl Into<SharedString>,
     on_view_details: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+    guard: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
     i18n: &I18n,
     cx: &App,
 ) -> impl IntoElement {
     let scan_label: SharedString = scan_label.into();
     let details_label: SharedString = details_label.into();
     let reclaim_summary: Option<SharedString> = reclaim_summary.map(Into::into);
+    let guard: SharedString = guard.into();
+    let subtitle: SharedString = subtitle.into();
 
     div()
         .w_full()
@@ -290,7 +308,7 @@ pub fn hero_banner(
                                     .rounded(corner_sm())
                                     .bg(colors::accent_blue_bg())
                                     .text_color(colors::accent_blue())
-                                    .child(i18n.realtime_guard()),
+                                    .child(guard.clone()),
                             )
                             .child(
                                 div()
@@ -303,7 +321,7 @@ pub fn hero_banner(
                                 div()
                                     .text_base()
                                     .text_color(colors::accent_blue().opacity(0.75))
-                                    .child(i18n.hero_subtitle()),
+                                    .child(subtitle.clone()),
                             )
                             .child(
                                 h_flex()
@@ -465,10 +483,70 @@ pub fn metric_bar(label: &str, value_pct: f32, color: Hsla) -> Div {
         )
 }
 
+/// Two-part bar (safe / needs review) with absolute-volume legends. The
+/// remaining share stays neutral so the bar still reads against total disk
+/// size instead of normalising the two reclaimable buckets to 100%.
+pub fn segmented_metric_bar(
+    safe_label: String,
+    safe_pct: f32,
+    caution_label: String,
+    caution_pct: f32,
+) -> Div {
+    let safe = safe_pct.clamp(0., 100.);
+    let caution = caution_pct.clamp(0., 100. - safe);
+    let rest = (100. - safe - caution).max(0.);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_4()
+                .flex_wrap()
+                .child(legend_dot(safe_label, colors::safe_green()))
+                .child(legend_dot(caution_label, colors::warn_orange())),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(8.))
+                .rounded(corner())
+                .overflow_hidden()
+                .bg(colors::panel_divider().opacity(0.35))
+                .child(
+                    div()
+                        .h_full()
+                        .flex_grow(safe.max(0.001))
+                        .bg(colors::safe_green()),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .flex_grow(caution.max(0.001))
+                        .bg(colors::warn_orange()),
+                )
+                .child(div().h_full().flex_grow(rest.max(0.001))),
+        )
+}
+
+fn legend_dot(label: String, color: Hsla) -> Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(div().size(px(8.)).rounded_full().bg(color))
+        .child(
+            div()
+                .text_sm()
+                .text_color(colors::text_secondary())
+                .child(label),
+        )
+}
+
 // ── Vertical icon navigation ─────────────────────────────────────────────────
 
 const NAV_ITEM_WIDTH: f32 = 72.;
-const NAV_ICON_BOX: f32 = 48.;
+const NAV_ICON_BOX: f32 = 36.;
 
 pub fn nav_icon(
     id: &'static str,
@@ -508,13 +586,13 @@ pub fn nav_icon(
     div()
         .id(id)
         .w(px(NAV_ITEM_WIDTH))
-        .min_h(px(72.))
-        .py(px(8.))
+        .min_h(px(60.))
+        .py(px(6.))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(2.))
         .cursor_pointer()
         .rounded(corner_md())
         .track_focus(&focus)
@@ -550,7 +628,7 @@ pub fn nav_icon(
                 .w_full()
                 .text_center()
                 .text_sm()
-                .line_height(px(18.))
+                .line_height(px(16.))
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {
@@ -582,7 +660,7 @@ pub fn sidebar_logo(
     div()
         .id("sidebar-logo")
         .w_full()
-        .py_5()
+        .py_4()
         .flex()
         .flex_col()
         .items_center()

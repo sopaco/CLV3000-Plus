@@ -84,11 +84,19 @@ impl Render for LargeFilesView {
                         &i18n.large_files_subtitle(&threshold),
                     ))
                     .child(if files.is_empty() {
-                        ui::empty_state(
-                            IconName::Inbox,
-                            i18n.large_files_empty_title(),
-                            i18n.large_files_empty_hint(),
-                        )
+                        let has_report = store.last_report.is_some();
+                        let (title, hint) = if has_report {
+                            (
+                                i18n.large_files_empty_after_scan_title(),
+                                i18n.large_files_empty_after_scan_hint(&threshold),
+                            )
+                        } else {
+                            (
+                                i18n.large_files_empty_title(),
+                                i18n.large_files_empty_hint().to_string(),
+                            )
+                        };
+                        ui::empty_state(IconName::Inbox, title, hint)
                         // The empty state used to be a dead end: it explained
                         // why the list was empty but offered no way to fill it.
                         .child(

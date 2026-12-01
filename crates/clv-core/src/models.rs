@@ -210,6 +210,24 @@ impl ScanReport {
             .filter(|i| i.risk == RiskLevel::Safe)
             .count()
     }
+
+    /// Bytes that need an explicit user decision (`RiskLevel::Caution`).
+    /// Protected items are deliberately excluded from both halves: they are
+    /// not offered for cleanup at all outside Expert Mode.
+    pub fn caution_reclaimable(&self) -> u64 {
+        self.items
+            .iter()
+            .filter(|i| i.risk == RiskLevel::Caution)
+            .map(|i| i.size_bytes)
+            .sum()
+    }
+
+    pub fn caution_item_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.risk == RiskLevel::Caution)
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -261,6 +279,36 @@ mod tests {
         let report: ScanReport = serde_json::from_str(json).unwrap();
         assert!(!report.budget_exceeded);
         assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn safe_and_caution_totals_exclude_protected() {
+        let item = |risk, size| ScanItem {
+            id: format!("{risk:?}-{size}"),
+            path: PathBuf::from("C:/tmp/x"),
+            name: "x".into(),
+            size_bytes: size,
+            stack: TechStack::Other,
+            risk,
+            category: CleanupCategory::TempFiles,
+            description: RuleDescription::R016,
+            project_root: None,
+            last_modified: None,
+        };
+        let report = ScanReport {
+            items: vec![
+                item(RiskLevel::Safe, 10),
+                item(RiskLevel::Caution, 100),
+                item(RiskLevel::Protected, 1000),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(report.safe_reclaimable(), 10);
+        assert_eq!(report.safe_item_count(), 1);
+        assert_eq!(report.caution_reclaimable(), 100);
+        assert_eq!(report.caution_item_count(), 1);
+        // The legacy aggregate still excludes protected items.
+        assert_eq!(report.total_reclaimable(), 110);
     }
 
     #[test]

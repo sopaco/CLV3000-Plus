@@ -13,6 +13,21 @@ pub struct I18n {
     pub lang: Language,
 }
 
+/// The status bar rounds each category before summing, so a combined total can
+/// differ from the sum of its parts by 0.1 GB. Present it as approximate.
+fn approx_bytes(lang: Language, bytes: u64) -> String {
+    let size = format_bytes(bytes);
+    // An empty selection should read "0 B", not "~0 B".
+    if bytes == 0 {
+        return size;
+    }
+    match lang {
+        Language::Zh => format!("约 {size}"),
+        Language::En => format!("~{size}"),
+        Language::Ja => format!("約 {size}"),
+    }
+}
+
 impl I18n {
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self {
@@ -76,6 +91,18 @@ impl I18n {
 
     pub fn details(&self) -> &'static str {
         self.t("详情", "Details", "詳細")
+    }
+
+    pub fn detail_full_path(&self) -> &'static str {
+        self.t("完整路径", "Full path", "フルパス")
+    }
+
+    pub fn detail_rule_desc(&self) -> &'static str {
+        self.t("规则说明", "Why it was found", "検出理由")
+    }
+
+    pub fn detail_last_modified(&self) -> &'static str {
+        self.t("最后修改", "Last modified", "最終更新")
     }
 
     pub fn refresh(&self) -> &'static str {
@@ -287,12 +314,12 @@ impl I18n {
         )
     }
 
-    pub fn soft_delete_desc(&self) -> &'static str {
-        self.t(
-            "清理的文件移入回收区，7 天后自动清除",
-            "Moved to the recovery area and auto-purged after 7 days",
-            "復元エリアに移動し、7 日後に自動削除",
-        )
+    pub fn soft_delete_desc(&self, days: u32) -> String {
+        match self.lang {
+            Language::Zh => format!("清理的文件移入回收区，{days} 天后自动清除"),
+            Language::En => format!("Moved to the recovery area and auto-purged after {days} days"),
+            Language::Ja => format!("復元エリアに移動し、{days} 日後に自動削除"),
+        }
     }
 
     pub fn agent_heuristics_label(&self) -> &'static str {
@@ -377,19 +404,47 @@ impl I18n {
         self.t("清爽分", "Health Score", "快適スコア")
     }
 
-    pub fn realtime_guard(&self) -> &'static str {
-        self.t("实时守护中", "Real-time Protection", "リアルタイム保護")
+    pub fn hero_last_scan(&self, time: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("上次扫描 {time}"),
+            Language::En => format!("Last scan {time}"),
+            Language::Ja => format!("前回スキャン {time}"),
+        }
+    }
+
+    pub fn hero_protection_idle(&self) -> &'static str {
+        self.t("安全清理已开启", "Safe cleanup is on", "安全クリーンは有効")
+    }
+
+    pub fn hero_not_scanned(&self) -> &'static str {
+        self.t("尚未扫描", "Not scanned yet", "未スキャン")
     }
 
     pub fn hero_title(&self) -> &'static str {
         self.t("让电脑保持轻快", "Keep Your PC Light", "PC を快適に")
     }
 
-    pub fn hero_subtitle(&self) -> &'static str {
+    pub fn hero_subtitle_soft(&self) -> &'static str {
+        self.t(
+            "智能找出 Agent 试验项目与开发缓存，一键移入回收区",
+            "Find agent trial projects and dev caches; move them to the recycle area",
+            "Agent 試験プロジェクトと開発キャッシュを検出し、復元エリアへ移動",
+        )
+    }
+
+    pub fn hero_subtitle_permanent(&self) -> &'static str {
         self.t(
             "智能找出 Agent 试验项目与开发缓存，一键释放空间",
             "Find agent trial projects and dev caches, free space in one click",
             "Agent 試験プロジェクトと開発キャッシュを検出し、ワンクリックで解放",
+        )
+    }
+
+    pub fn hero_subtitle_dry_run(&self) -> &'static str {
+        self.t(
+            "智能找出 Agent 试验项目与开发缓存，先试运行确认",
+            "Find agent trial projects and dev caches, preview before cleaning",
+            "Agent 試験プロジェクトと開発キャッシュを検出し、まず試運転で確認",
         )
     }
 
@@ -406,7 +461,7 @@ impl I18n {
     }
 
     pub fn reclaimable_space(&self) -> &'static str {
-        self.t("可释放空间", "Reclaimable", "解放可能")
+        self.t("安全可清理", "Safe to clean", "安全に削除可能")
     }
 
     pub fn cleanable_items_count(&self, count: usize) -> String {
@@ -414,6 +469,44 @@ impl I18n {
             Language::Zh => format!("{count} 个可清理项"),
             Language::En => format!("{count} cleanable item(s)"),
             Language::Ja => format!("{count} 件削除可能"),
+        }
+    }
+
+    /// Secondary line on the dashboard tile: the amount deliberately kept out
+    /// of the primary "safe" number.
+    pub fn caution_reclaimable_hint(&self, bytes: &str, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {bytes} · {count} 项需确认"),
+            Language::En => format!("+{bytes} · {count} need review"),
+            Language::Ja => format!("別に {bytes} · {count} 件要確認"),
+        }
+    }
+
+    pub fn caution_reclaimable_none(&self) -> &'static str {
+        self.t(
+            "没有需要确认的项目",
+            "Nothing needs review",
+            "要確認の項目はありません",
+        )
+    }
+
+    pub fn needs_review(&self) -> &'static str {
+        self.t("需确认", "Needs review", "要確認")
+    }
+
+    pub fn safe_reclaimable_legend(&self, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("安全可清理 {bytes}"),
+            Language::En => format!("Safe to clean {bytes}"),
+            Language::Ja => format!("安全に削除可能 {bytes}"),
+        }
+    }
+
+    pub fn caution_legend(&self, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("需确认 {bytes}"),
+            Language::En => format!("Needs review {bytes}"),
+            Language::Ja => format!("要確認 {bytes}"),
         }
     }
 
@@ -764,6 +857,14 @@ impl I18n {
         )
     }
 
+    pub fn health_loading_startup(&self) -> &'static str {
+        self.t(
+            "正在读取启动项…",
+            "Reading startup items…",
+            "起動項目を読み込み中…",
+        )
+    }
+
     pub fn health_excellent(&self) -> &'static str {
         self.t(
             "状态很棒，继续保持",
@@ -826,6 +927,28 @@ impl I18n {
         )
     }
 
+    /// Inline banner under the safety toggle. Shown even when the toggle is
+    /// on, so the hidden (usually much larger) Caution pool is never silent.
+    pub fn safety_hidden_banner(&self, count: usize, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("已隐藏 {count} 个需确认项（{bytes}）"),
+            Language::En => format!("{count} review item(s) hidden ({bytes})"),
+            Language::Ja => format!("要確認 {count} 件（{bytes}）を非表示中"),
+        }
+    }
+
+    pub fn safety_included_banner(&self, count: usize, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("已包含 {count} 个需确认项（{bytes}）"),
+            Language::En => format!("Including {count} review item(s) ({bytes})"),
+            Language::Ja => format!("要確認 {count} 件（{bytes}）を含む"),
+        }
+    }
+
+    pub fn view_action(&self) -> &'static str {
+        self.t("查看", "View", "表示")
+    }
+
     pub fn filter_reset(&self) -> &'static str {
         self.t("重置", "Reset", "リセット")
     }
@@ -850,6 +973,14 @@ impl I18n {
         )
     }
 
+    pub fn protected_bulk_hint(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("受保护项不参与批量选择（{count} 项）"),
+            Language::En => format!("{count} protected item(s) are skipped by bulk selection"),
+            Language::Ja => format!("保護項目（{count} 件）は一括選択の対象外です"),
+        }
+    }
+
     pub fn hidden_selection_hint(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("另有 {count} 项在其他分类中已勾选，本次不清理"),
@@ -863,18 +994,26 @@ impl I18n {
     }
 
     pub fn select_all_visible(&self) -> &'static str {
-        self.t("全选本页", "Select this view", "この画面を全選択")
+        self.t(
+            "全选当前筛选",
+            "Select current filter",
+            "絞り込みを全選択",
+        )
     }
 
     pub fn deselect_all_visible(&self) -> &'static str {
-        self.t("取消本页全选", "Clear this view", "この画面を選択解除")
+        self.t(
+            "取消当前筛选",
+            "Clear current filter",
+            "絞り込みを解除",
+        )
     }
 
-    pub fn items_selected_summary(&self, total: usize, selected: usize) -> String {
+    pub fn items_filtered_summary(&self, total: usize) -> String {
         match self.lang {
-            Language::Zh => format!("本页 {total} 项 · 已选 {selected} 项"),
-            Language::En => format!("{total} in view · {selected} selected"),
-            Language::Ja => format!("表示中 {total} 件 · {selected} 件選択"),
+            Language::Zh => format!("当前筛选 {total} 项"),
+            Language::En => format!("{total} in current filter"),
+            Language::Ja => format!("現在の絞り込み {total} 件"),
         }
     }
 
@@ -898,13 +1037,54 @@ impl I18n {
         self.t("确认清理", "Confirm Cleanup", "削除の確認")
     }
 
-    pub fn confirm_cleanup_body(&self, count: usize, bytes: u64) -> String {
-        let size = format_bytes(bytes);
+    pub fn confirm_cleanup_body(
+        &self,
+        count: usize,
+        bytes: u64,
+        dry_run: bool,
+        soft_delete: bool,
+        days: u32,
+    ) -> String {
+        let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh => format!("即将清理 {count} 项，预计释放 {size}"),
-            Language::En => format!("Clean {count} item(s), ~{size} to free"),
-            Language::Ja => format!("{count} 件を削除、約 {size} を解放"),
+            Language::Zh if dry_run => {
+                format!("将试运行 {count} 项（{size}），不会移动或删除任何文件")
+            }
+            Language::Zh if soft_delete => format!(
+                "将把 {count} 项（{size}）移入回收区，空间暂不释放；{days} 天后自动清除，可在清理历史中恢复"
+            ),
+            Language::Zh => format!("将永久删除 {count} 项（{size}），立即释放空间，且不可撤销"),
+            Language::En if dry_run => format!(
+                "Dry run for {count} item(s) ({size}); no files will be moved or deleted"
+            ),
+            Language::En if soft_delete => format!(
+                "Move {count} item(s) ({size}) to the recovery area; space is not freed yet. Auto-purged after {days} days and restorable from cleanup history"
+            ),
+            Language::En => format!(
+                "Permanently delete {count} item(s) ({size}); space is freed immediately and this cannot be undone"
+            ),
+            Language::Ja if dry_run => {
+                format!("{count} 件（{size}）を試運転します。ファイルは移動も削除もされません")
+            }
+            Language::Ja if soft_delete => format!(
+                "{count} 件（{size}）を復元エリアへ移動します。容量はすぐには解放されず、{days} 日後に自動削除されます（履歴から復元可能）"
+            ),
+            Language::Ja => format!(
+                "{count} 件（{size}）を完全に削除します。容量はすぐに解放され、元に戻せません"
+            ),
         }
+    }
+
+    pub fn cleanup_ok_soft(&self) -> &'static str {
+        self.t("移入回收区", "Move to Recycle", "復元エリアへ移動")
+    }
+
+    pub fn cleanup_ok_permanent(&self) -> &'static str {
+        self.t("永久删除", "Delete Permanently", "完全に削除")
+    }
+
+    pub fn cleanup_ok_dry_run(&self) -> &'static str {
+        self.t("开始试运行", "Run Dry Run", "試運転を開始")
     }
 
     pub fn empty_filter_title(&self) -> &'static str {
@@ -979,12 +1159,34 @@ impl I18n {
         self.t("立即扫描", "Scan Now", "今すぐスキャン")
     }
 
-    pub fn selected_summary(&self, count: usize, bytes: u64) -> String {
-        let size = format_bytes(bytes);
+    pub fn selected_summary(
+        &self,
+        count: usize,
+        bytes: u64,
+        dry_run: bool,
+        soft_delete: bool,
+    ) -> String {
+        let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh => format!("本页已选 {count} 项 · 预计释放 {size}"),
-            Language::En => format!("{count} selected in view · ~{size} to free"),
-            Language::Ja => format!("表示中の {count} 件を選択 · 約 {size} を解放"),
+            Language::Zh if dry_run => format!("已选 {count} 项 · {size} · 试运行不会改动文件"),
+            Language::Zh if soft_delete => {
+                format!("已选 {count} 项 · {size} · 移入回收区（空间暂不释放）")
+            }
+            Language::Zh => format!("已选 {count} 项 · {size} · 永久删除"),
+            Language::En if dry_run => {
+                format!("{count} selected · {size} · dry run, no files change")
+            }
+            Language::En if soft_delete => {
+                format!("{count} selected · {size} · to recycle area (space not freed yet)")
+            }
+            Language::En => format!("{count} selected · {size} · permanent delete"),
+            Language::Ja if dry_run => {
+                format!("{count} 件選択 · {size} · 試運転のため変更なし")
+            }
+            Language::Ja if soft_delete => {
+                format!("{count} 件選択 · {size} · 復元エリアへ移動（容量は未解放）")
+            }
+            Language::Ja => format!("{count} 件選択 · {size} · 完全に削除"),
         }
     }
 
@@ -1056,6 +1258,36 @@ impl I18n {
             "Scan above. Only experiment-named folders, or marker folders unused for 14+ days, appear here.",
             "上でスキャン。試験的な名前、または 14 日以上未使用のマーカー付きフォルダのみ表示。",
         )
+    }
+
+    pub fn agent_empty_after_scan_title(&self) -> &'static str {
+        self.t(
+            "本次扫描未发现闲置的 Agent 项目",
+            "No idle Agent projects in this scan",
+            "今回のスキャンで未使用の Agent プロジェクトは見つかりませんでした",
+        )
+    }
+
+    pub fn agent_empty_scanning_title(&self) -> &'static str {
+        self.t(
+            "正在扫描 Agent 项目…",
+            "Scanning Agent projects…",
+            "Agent プロジェクトをスキャン中…",
+        )
+    }
+
+    pub fn agent_empty_after_scan_hint(&self, roots: usize) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "已扫描 {roots} 个根目录。这里只列入闲置的 Agent 项目（试验性名称或带 Agent 标记且长期未使用），正在使用的项目不会出现"
+            ),
+            Language::En => format!(
+                "Scanned {roots} root(s). Only idle Agent projects are listed (experiment-like names, or marker folders unused for a long time; active projects are excluded)"
+            ),
+            Language::Ja => format!(
+                "ルート {roots} 件をスキャンしました。未使用の Agent プロジェクトのみ表示します（試験的な名前、または長期間未使用のマーカー付き。使用中のものは除外）"
+            ),
+        }
     }
 
     pub fn no_matching_projects(&self) -> &'static str {
@@ -1318,11 +1550,23 @@ impl I18n {
         )
     }
 
-    pub fn status_protected(&self, reclaimable: &str, count: usize) -> String {
+    pub fn status_protected(
+        &self,
+        safe: &str,
+        safe_count: usize,
+        caution: &str,
+        caution_count: usize,
+    ) -> String {
         match self.lang {
-            Language::Zh => format!("保护中 · 可释放 {reclaimable} · {count} 项待清理"),
-            Language::En => format!("Protected · {reclaimable} reclaimable · {count} pending"),
-            Language::Ja => format!("保護中 · {reclaimable} 解放可能 · {count} 件待ち"),
+            Language::Zh => format!(
+                "保护中 · 安全可清理 {safe}（{safe_count} 项）· 需确认 {caution}（{caution_count} 项）"
+            ),
+            Language::En => format!(
+                "Protected · {safe} safe to clean ({safe_count}) · {caution} needs review ({caution_count})"
+            ),
+            Language::Ja => format!(
+                "保護中 · 安全に削除可能 {safe}（{safe_count} 件）· 要確認 {caution}（{caution_count} 件）"
+            ),
         }
     }
 
@@ -1373,9 +1617,68 @@ impl I18n {
         )
     }
 
-    /// Shown when the scan finished but some paths could not be read.
-    pub fn scan_complete_with_errors(&self, count: usize) -> String {
+    pub fn scan_summary(
+        &self,
+        time: &str,
+        roots: usize,
+        duration: &str,
+        skipped: usize,
+    ) -> String {
         match self.lang {
+            Language::Zh => {
+                format!("上次扫描 {time} · {roots} 个根目录 · 耗时 {duration} · 跳过 {skipped} 处")
+            }
+            Language::En => format!(
+                "Last scan {time} · {roots} root(s) · {duration} · {skipped} skipped"
+            ),
+            Language::Ja => format!(
+                "前回スキャン {time} · ルート {roots} 件 · {duration} · スキップ {skipped} 件"
+            ),
+        }
+    }
+
+    pub fn scan_skipped_title(&self) -> &'static str {
+        self.t("扫描跳过的路径", "Skipped paths", "スキップしたパス")
+    }
+
+    pub fn scan_skipped_view(&self) -> &'static str {
+        self.t("查看跳过项", "View skipped", "スキップ項目を表示")
+    }
+
+    pub fn scan_skipped_empty(&self) -> &'static str {
+        self.t("没有跳过的路径", "No skipped paths", "スキップしたパスはありません")
+    }
+
+    pub fn scan_skipped_permission(&self) -> &'static str {
+        self.t("权限不足", "Permission denied", "権限不足")
+    }
+
+    pub fn scan_skipped_io(&self) -> &'static str {
+        self.t("读取失败（IO）", "Read error (IO)", "読み取り失敗（IO）")
+    }
+
+    pub fn scan_skipped_other(&self) -> &'static str {
+        self.t("其他原因", "Other reasons", "その他")
+    }
+
+    pub fn scan_skipped_more(&self, shown: usize, total: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("仅列出前 {shown} 条，共 {total} 条"),
+            Language::En => format!("Showing {shown} of {total}"),
+            Language::Ja => format!("先頭 {shown} 件のみ表示（全 {total} 件）"),
+        }
+    }
+
+    pub fn scan_duration_seconds(&self, seconds: f64) -> String {
+        match self.lang {
+            Language::Zh => format!("{seconds:.1} 秒"),
+            Language::En => format!("{seconds:.1}s"),
+            Language::Ja => format!("{seconds:.1} 秒"),
+        }
+    }
+
+    /// Shown when the scan finished but some paths could not be read.
+    pub fn scan_complete_with_errors(&self, count: usize) -> String {        match self.lang {
             Language::Zh => format!("扫描完成，但有 {count} 处路径读取失败"),
             Language::En => format!("Scan complete, but {count} path(s) could not be read"),
             Language::Ja => format!("スキャン完了。ただし {count} 件のパスを読み取れませんでした"),
@@ -1628,11 +1931,23 @@ impl I18n {
         self.t("查看清理详情", "View Clean Details", "クリーン詳細を見る")
     }
 
-    pub fn reclaim_safe_summary(&self, bytes: &str, count: usize) -> String {
+    pub fn reclaim_dual_summary(
+        &self,
+        safe: &str,
+        safe_count: usize,
+        caution: &str,
+        caution_count: usize,
+    ) -> String {
         match self.lang {
-            Language::Zh => format!("可释放 {bytes}（{count} 项安全）"),
-            Language::Ja => format!("{bytes} 解放可能（安全 {count} 件）"),
-            Language::En => format!("{bytes} reclaimable ({count} safe items)"),
+            Language::Zh => format!(
+                "安全可清理 {safe}（{safe_count} 项）· 需确认 {caution}（{caution_count} 项）"
+            ),
+            Language::En => format!(
+                "{safe} safe to clean ({safe_count}) · {caution} needs review ({caution_count})"
+            ),
+            Language::Ja => format!(
+                "安全に削除可能 {safe}（{safe_count} 件）· 要確認 {caution}（{caution_count} 件）"
+            ),
         }
     }
 
@@ -1686,6 +2001,28 @@ impl I18n {
             "Run a health scan to list very large files here",
             "ヘルススキャン後に巨大ファイルを表示します",
         )
+    }
+
+    pub fn large_files_empty_after_scan_title(&self) -> &'static str {
+        self.t(
+            "本次扫描未发现大文件",
+            "No large files in this scan",
+            "今回のスキャンで大容量ファイルは見つかりませんでした",
+        )
+    }
+
+    pub fn large_files_empty_after_scan_hint(&self, threshold: &str) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "已扫描的目录中没有大于 {threshold} 的单个文件；可重新扫描或调整扫描目录"
+            ),
+            Language::En => format!(
+                "No single file above {threshold} in the scanned directories; rescan or adjust scan paths"
+            ),
+            Language::Ja => format!(
+                "スキャン済みのディレクトリに {threshold} 超のファイルはありません。再スキャンか対象変更をお試しください"
+            ),
+        }
     }
 
     pub fn pick_folders_title(&self) -> &'static str {
@@ -2046,11 +2383,22 @@ impl I18n {
         }
     }
 
-    pub fn apps_reclaimable(&self, bytes: &str) -> String {
+    /// Header line for the apps page. The big number is the disk usage of the
+    /// installed apps themselves; only the residue is actually reclaimable, so
+    /// the two must never be blended into a single "reclaimable" promise.
+    pub fn apps_installed_usage(&self, count: usize, bytes: &str) -> String {
         match self.lang {
-            Language::Zh => format!("可回收 {bytes}"),
-            Language::En => format!("{bytes} reclaimable"),
-            Language::Ja => format!("回収可能 {bytes}"),
+            Language::Zh => format!("{count} 个应用 · 应用占用 {bytes}"),
+            Language::En => format!("{count} apps · {bytes} installed"),
+            Language::Ja => format!("{count} 個のアプリ · 使用量 {bytes}"),
+        }
+    }
+
+    pub fn apps_cleanable_residue(&self, bytes: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("可清理残留 {bytes}"),
+            Language::En => format!("{bytes} residue cleanable"),
+            Language::Ja => format!("削除可能な残留 {bytes}"),
         }
     }
 
@@ -2585,18 +2933,43 @@ impl I18n {
         )
     }
 
-    pub fn confirm_cleanup_all_body(&self, count: usize, bytes: u64) -> String {
-        let size = format_bytes(bytes);
+    pub fn confirm_cleanup_all_body(
+        &self,
+        count: usize,
+        bytes: u64,
+        dry_run: bool,
+        soft_delete: bool,
+        days: u32,
+    ) -> String {
+        let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh => {
-                format!("即将清理全部已选的 {count} 项（含其他分类中的已选项），预计释放 {size}")
+            Language::Zh if dry_run => {
+                format!("将试运行全部已选的 {count} 项（含其他分类，{size}），不会改动任何文件")
             }
-            Language::En => format!(
-                "Clean all {count} checked item(s), including ones outside this view — ~{size} to free"
+            Language::Zh if soft_delete => format!(
+                "将把全部已选的 {count} 项（含其他分类，{size}）移入回收区，空间暂不释放；{days} 天后自动清除"
             ),
-            Language::Ja => {
-                format!("選択済みの全 {count} 件（この画面外の項目を含む）を削除、約 {size} を解放")
-            }
+            Language::Zh => format!(
+                "将永久删除全部已选的 {count} 项（含其他分类，{size}），立即释放空间，且不可撤销"
+            ),
+            Language::En if dry_run => format!(
+                "Dry run for all {count} checked item(s) ({size}), including ones outside this view; nothing changes"
+            ),
+            Language::En if soft_delete => format!(
+                "Move all {count} checked item(s) ({size}), including ones outside this view, to the recovery area; space is not freed yet, auto-purged after {days} days"
+            ),
+            Language::En => format!(
+                "Permanently delete all {count} checked item(s) ({size}), including ones outside this view; space is freed immediately and this cannot be undone"
+            ),
+            Language::Ja if dry_run => format!(
+                "選択済みの全 {count} 件（この画面外を含む、{size}）を試運転します。何も変更されません"
+            ),
+            Language::Ja if soft_delete => format!(
+                "選択済みの全 {count} 件（この画面外を含む、{size}）を復元エリアへ移動します。容量は未解放で、{days} 日後に自動削除されます"
+            ),
+            Language::Ja => format!(
+                "選択済みの全 {count} 件（この画面外を含む、{size}）を完全に削除します。容量はすぐに解放され、元に戻せません"
+            ),
         }
     }
 

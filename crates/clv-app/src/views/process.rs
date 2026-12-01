@@ -128,6 +128,7 @@ impl ProcessView {
         ui::ensure_search_input(
             &mut self.search_input,
             placeholder,
+            "",
             lang,
             window,
             cx,

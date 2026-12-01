@@ -12,7 +12,7 @@ use crate::views::{
     large_files::LargeFilesView, onboarding::OnboardingView, process::ProcessView,
     settings::SettingsView, startup::StartupView,
 };
-use clv_core::{ThemePreference, load_settings};
+use clv_core::{ThemePreference, format_bytes, load_settings};
 use gpui_kit::Subscription;
 use gpui_kit::component::{WindowExt, notification::Notification};
 use hud::ProgressHud;
@@ -292,7 +292,7 @@ impl Render for ClvApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.))
                             .pt_1()
                             .child(self.nav_icon(
                                 "nav-home",
@@ -357,7 +357,7 @@ impl Render for ClvApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .pb_3()
+                            .pb_2()
                             .child(self.nav_icon(
                                 "nav-settings",
                                 ui::NAV_SETTINGS,
@@ -407,7 +407,12 @@ impl ClvApp {
         } else if let Some(msg) = &store.status_message {
             msg.clone()
         } else if let Some(report) = &store.last_report {
-            i18n.status_protected(&report.total_reclaimable_human(), report.items.len())
+            i18n.status_protected(
+                &format_bytes(report.safe_reclaimable()),
+                report.safe_item_count(),
+                &format_bytes(report.caution_reclaimable()),
+                report.caution_item_count(),
+            )
         } else {
             i18n.status_idle().to_string()
         };

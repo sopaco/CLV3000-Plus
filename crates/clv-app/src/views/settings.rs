@@ -333,7 +333,7 @@ impl Render for SettingsView {
                     ))
                     .child(ui::setting_row(
                         i18n.soft_delete_label(),
-                        i18n.soft_delete_desc(),
+                        i18n.soft_delete_desc(settings.soft_delete_days).as_str(),
                         Switch::new("soft-delete")
                             .checked(settings.soft_delete)
                             .cursor_pointer()
