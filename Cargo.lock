@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "clv-app"
-version = "1.2.5"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "clv-core"
-version = "1.2.5"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "clv-platform"
-version = "1.2.5"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "chrono",

@@ -18,30 +18,7 @@
 //! treats an unreadable answer as "keep": a census that is short by one record
 //! is how a live package would end up offered.
 
-use clv_core::{
-    InstallerCacheCensus, InstallerCacheFile, InstallerPatchRecord, InstallerPatchState,
-    InstallerProductRecord, ScanItem, still_removable,
-};
-use std::path::{Path, PathBuf};
-
-/// `MsiEnumProductsEx` / `MsiEnumPatchesEx` installation contexts.
-/// `CONTEXT_ALL` (7) covers per-user managed, per-user unmanaged and
-/// per-machine installs.
-const CONTEXT_ALL: i32 = 7;
-const CONTEXT_MACHINE: i32 = 4;
-
-/// `MsiEnumPatchesEx` filter: every patch state.
-const MSI_PATCH_FILTER_ALL: u32 = 1 | 2 | 4 | 8;
-
-/// `PID_REVNUMBER` / `PID_TEMPLATE` in a patch's Summary Information stream.
-const PATCH_PID_TEMPLATE: u32 = 7;
-const PATCH_PID_REVNUMBER: u32 = 9;
-
-/// `VT_LPSTR`, the only summary type this module reads.
-const VT_LPSTR: u32 = 30;
-
-/// A canonical braced GUID (`{8-4-4-4-12}`) is exactly 38 characters.
-const BRACED_GUID_LEN: usize = 38;
+use clv_core::{InstallerCacheCensus, ScanItem};
 
 /// Collects the census consumed by [`clv_core::installer_cache::classify`].
 pub fn collect_installer_cache_census() -> InstallerCacheCensus {
@@ -73,7 +50,12 @@ pub fn verify_installer_item(item: &ScanItem) -> Result<(), String> {
 mod windows_impl {
     use super::*;
     use crate::elevation::is_elevated;
+    use clv_core::{
+        InstallerCacheFile, InstallerPatchRecord, InstallerPatchState, InstallerProductRecord,
+        still_removable,
+    };
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::ptr;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_UNKNOWN_PATCH,
@@ -83,6 +65,25 @@ mod windows_impl {
     use windows_sys::Win32::System::Threading::OpenMutexW;
     use winreg::RegKey;
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+
+    /// `MsiEnumProductsEx` / `MsiEnumPatchesEx` installation contexts.
+    /// `CONTEXT_ALL` (7) covers per-user managed, per-user unmanaged and
+    /// per-machine installs.
+    const CONTEXT_ALL: i32 = 7;
+    const CONTEXT_MACHINE: i32 = 4;
+
+    /// `MsiEnumPatchesEx` filter: every patch state.
+    const MSI_PATCH_FILTER_ALL: u32 = 1 | 2 | 4 | 8;
+
+    /// `PID_REVNUMBER` / `PID_TEMPLATE` in a patch's Summary Information stream.
+    const PATCH_PID_TEMPLATE: u32 = 7;
+    const PATCH_PID_REVNUMBER: u32 = 9;
+
+    /// `VT_LPSTR`, the only summary type this module reads.
+    const VT_LPSTR: u32 = 30;
+
+    /// A canonical braced GUID (`{8-4-4-4-12}`) is exactly 38 characters.
+    const BRACED_GUID_LEN: usize = 38;
 
     /// `FILE_ATTRIBUTE_REPARSE_POINT`: never follow or offer a reparse point.
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
