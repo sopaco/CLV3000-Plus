@@ -151,6 +151,26 @@ impl I18n {
         )
     }
 
+    pub fn settings_tab_general(&self) -> &'static str {
+        self.t("通用", "General", "一般")
+    }
+
+    pub fn settings_tab_scan(&self) -> &'static str {
+        self.t("扫描范围", "Scan Scope", "スキャン範囲")
+    }
+
+    pub fn settings_tab_rules(&self) -> &'static str {
+        self.t("规则", "Rules", "ルール")
+    }
+
+    pub fn settings_tab_advanced(&self) -> &'static str {
+        self.t("高级", "Advanced", "詳細")
+    }
+
+    pub fn settings_tab_about(&self) -> &'static str {
+        self.t("关于", "About", "情報")
+    }
+
     pub fn language_section_title(&self) -> &'static str {
         self.t("界面语言", "Language", "表示言語")
     }
@@ -307,11 +327,7 @@ impl I18n {
     }
 
     pub fn soft_delete_label(&self) -> &'static str {
-        self.t(
-            "软删除（推荐）",
-            "Soft Delete (Recommended)",
-            "ソフト削除（推奨）",
-        )
+        self.t("软删除", "Soft Delete", "ソフト削除")
     }
 
     pub fn soft_delete_desc(&self, days: u32) -> String {
@@ -332,9 +348,9 @@ impl I18n {
 
     pub fn agent_heuristics_desc(&self) -> &'static str {
         self.t(
-            "根据目录名与 .agents/.claude/.cursor/.trae/.opencode 等标记识别 Agent 试验项目",
-            "Detect agent trial projects via directory names and markers like .agents/.claude/.cursor/.trae/.opencode",
-            "ディレクトリ名と .agents/.claude/.cursor/.trae/.opencode 等のマーカーで Agent 試験プロジェクトを検出",
+            "按目录名与 Agent 标记识别残留项目",
+            "Detect leftovers by directory name and agent markers",
+            "ディレクトリ名とマーカーで残留プロジェクトを検出",
         )
     }
 
@@ -2741,6 +2757,38 @@ impl I18n {
         self.t("最大扫描深度", "Max scan depth", "最大スキャン深度")
     }
 
+    pub fn settings_large_file_threshold_label(&self) -> &'static str {
+        self.t(
+            "大文件门槛（MiB）",
+            "Large file threshold (MiB)",
+            "大容量ファイルの閾値（MiB）",
+        )
+    }
+
+    pub fn settings_large_file_threshold_desc(&self) -> &'static str {
+        self.t(
+            "大于该值的文件进入大文件榜（1–1024）",
+            "Files above this size enter the large-file list (1–1024)",
+            "この値を超えるファイルを一覧に表示（1–1024）",
+        )
+    }
+
+    pub fn settings_large_file_max_count_label(&self) -> &'static str {
+        self.t(
+            "大文件榜容量",
+            "Large-file list size",
+            "大容量ファイル一覧の件数",
+        )
+    }
+
+    pub fn settings_large_file_max_count_desc(&self) -> &'static str {
+        self.t(
+            "最多保留的大文件数量（10–1000）",
+            "Maximum large files kept (10–1000)",
+            "保持する最大件数（10–1000）",
+        )
+    }
+
     pub fn settings_max_depth_desc(&self) -> &'static str {
         self.t(
             "向下遍历的目录层级上限（1–32）",
@@ -2791,9 +2839,9 @@ impl I18n {
 
     pub fn settings_exclude_paths_desc(&self) -> &'static str {
         self.t(
-            "一行一个绝对路径，扫描时永不进入。排除目录优先于扫描根。",
-            "One absolute path per line; the scanner never descends into them. Exclusions take priority over scan roots.",
-            "1 行に 1 つの絶対パス。スキャン時に一切進入しません。除外はスキャンルートより優先されます。",
+            "每行一个绝对路径，扫描时跳过；优先于扫描根",
+            "One absolute path per line; skipped during scan, takes priority over roots",
+            "1 行に 1 つの絶対パス。スキャン時に除外し、ルートより優先",
         )
     }
 
@@ -2807,9 +2855,9 @@ impl I18n {
 
     pub fn settings_custom_rules_desc(&self) -> &'static str {
         self.t(
-            "一行一个目录名（不支持路径分隔符）。自定义规则只匹配目录名、默认不预勾选。",
-            "One folder name per line (no path separators). Custom rules match folder names only and are not pre-selected by default.",
-            "1 行に 1 つのフォルダ名（パス区切り不可）。カスタム規則はフォルダ名のみに一致し、既定では事前選択されません。",
+            "每行一个目录名或受限通配符（* ?）；默认不预勾选",
+            "One folder name or limited glob (* ?) per line; never pre-selected",
+            "1 行に 1 つのフォルダ名または簡易ワイルドカード（* ?）。既定では未選択",
         )
     }
 

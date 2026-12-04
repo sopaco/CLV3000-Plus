@@ -450,6 +450,36 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     CleanupCategory::GlobalCache,
                     RuleDescription::R075,
                 ),
+                // Model/dataset caches are rebuildable but expensive to fetch
+                // again, so they are listed as Caution and never pre-selected.
+                CleanupRule::global(
+                    ".cache/huggingface",
+                    TechStack::Python,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R192,
+                ),
+                CleanupRule::global(
+                    ".cache/torch",
+                    TechStack::Python,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R193,
+                ),
+                CleanupRule::global(
+                    "Library/Caches/pypoetry",
+                    TechStack::Python,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R194,
+                ),
+                CleanupRule::global(
+                    ".cache/pypoetry",
+                    TechStack::Python,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R194,
+                ),
                 CleanupRule::global(
                     "Library/Caches/pip",
                     TechStack::Python,
@@ -604,6 +634,10 @@ mod tests {
             "Library/Caches/npm",
             "Library/pnpm/store",
             ".cache",
+            ".cache/huggingface",
+            ".cache/torch",
+            "Library/Caches/pypoetry",
+            ".cache/pypoetry",
         ] {
             assert!(
                 paths.contains(&expected),

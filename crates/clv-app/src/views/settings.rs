@@ -11,8 +11,41 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{Stateful, Subscription, Window};
 
+/// Settings are grouped into tabs so the page does not read as one long
+/// undifferentiated list. The tab is view-local UI state: it is intentionally
+/// not persisted, so a restarted app always opens on General.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Scan,
+    Rules,
+    Advanced,
+    About,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Scan,
+        Self::Rules,
+        Self::Advanced,
+        Self::About,
+    ];
+
+    fn label(self, i18n: &I18n) -> &'static str {
+        match self {
+            Self::General => i18n.settings_tab_general(),
+            Self::Scan => i18n.settings_tab_scan(),
+            Self::Rules => i18n.settings_tab_rules(),
+            Self::Advanced => i18n.settings_tab_advanced(),
+            Self::About => i18n.settings_tab_about(),
+        }
+    }
+}
+
 pub struct SettingsView {
     store: Entity<AppStore>,
+    active_tab: SettingsTab,
     scan_paths_input: Option<Entity<TextareaState>>,
     _scan_paths_subscription: Option<Subscription>,
     exclude_paths_input: Option<Entity<TextareaState>>,
@@ -21,6 +54,8 @@ pub struct SettingsView {
     soft_delete_days_input: Option<Entity<InputState>>,
     scan_budget_ms_input: Option<Entity<InputState>>,
     max_scan_depth_input: Option<Entity<InputState>>,
+    large_file_threshold_input: Option<Entity<InputState>>,
+    large_file_max_count_input: Option<Entity<InputState>>,
     _extra_subscriptions: Vec<Subscription>,
 }
 
@@ -28,6 +63,7 @@ impl SettingsView {
     pub fn new(store: Entity<AppStore>, _cx: &mut Context<Self>) -> Self {
         Self {
             store,
+            active_tab: SettingsTab::General,
             scan_paths_input: None,
             _scan_paths_subscription: None,
             exclude_paths_input: None,
@@ -36,6 +72,8 @@ impl SettingsView {
             soft_delete_days_input: None,
             scan_budget_ms_input: None,
             max_scan_depth_input: None,
+            large_file_threshold_input: None,
+            large_file_max_count_input: None,
             _extra_subscriptions: Vec::new(),
         }
     }
@@ -65,6 +103,29 @@ impl SettingsView {
         self.scan_paths_input = Some(input.clone());
         input
     }
+}
+
+/// Horizontal tab strip. Each tab carries a stable id so GPUI can reuse the
+/// element across renders without remounting the input entities below it.
+fn tab_strip(active: SettingsTab, i18n: &I18n, cx: &mut Context<SettingsView>) -> Div {
+    let mut row = h_flex().gap_1().flex_wrap();
+    for tab in SettingsTab::ALL {
+        let selected = tab == active;
+        let id = SharedString::from(format!("settings-tab-{tab:?}"));
+        let label = tab.label(i18n);
+        row = row.child(
+            Button::new(id)
+                .label(label)
+                .when(selected, |b| b.primary())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.active_tab != tab {
+                        view.active_tab = tab;
+                        cx.notify();
+                    }
+                })),
+        );
+    }
+    div().w_full().child(row)
 }
 
 /// Lazily create a multi-line `TextareaState`, caching its subscription so a
@@ -240,6 +301,20 @@ impl Render for SettingsView {
             cx,
             settings.max_scan_depth.to_string(),
         );
+        let large_file_threshold_input = ensure_number_input(
+            &mut self.large_file_threshold_input,
+            &mut self._extra_subscriptions,
+            window,
+            cx,
+            settings.large_file_threshold_mb.to_string(),
+        );
+        let large_file_max_count_input = ensure_number_input(
+            &mut self.large_file_max_count_input,
+            &mut self._extra_subscriptions,
+            window,
+            cx,
+            settings.large_file_max_count.to_string(),
+        );
         let store = self.store.clone();
 
         // Per-line remove buttons for the committed scan roots. Dropping the
@@ -301,221 +376,235 @@ impl Render for SettingsView {
                         i18n.settings_title(),
                         i18n.settings_subtitle(),
                     ))
-                    .child(theme_selector(
-                        &i18n,
-                        settings.theme,
-                        store.clone(),
-                        window,
-                        cx,
-                    ))
-                    .child(language_selector(
-                        &i18n,
-                        settings.language,
-                        store.clone(),
-                        cx,
-                    ))
-                    .child(ui::setting_row(
-                        i18n.expert_mode_label(),
-                        i18n.expert_mode_desc(),
-                        Switch::new("expert-mode")
-                            .checked(settings.expert_mode)
-                            .cursor_pointer()
-                            .on_click({
-                                let store = store.clone();
-                                move |checked, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.settings.expert_mode = *checked;
-                                        let _ = save_settings(&s.settings);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ))
-                    .child(ui::setting_row(
-                        i18n.soft_delete_label(),
-                        i18n.soft_delete_desc(settings.soft_delete_days).as_str(),
-                        Switch::new("soft-delete")
-                            .checked(settings.soft_delete)
-                            .cursor_pointer()
-                            .on_click({
-                                let store = store.clone();
-                                move |checked, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.settings.soft_delete = *checked;
-                                        let _ = save_settings(&s.settings);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ))
-                    .child(ui::setting_row(
-                        i18n.agent_heuristics_label(),
-                        i18n.agent_heuristics_desc(),
-                        Switch::new("agent-heuristics")
-                            .checked(settings.include_agent_heuristics)
-                            .cursor_pointer()
-                            .on_click({
-                                let store = store.clone();
-                                move |checked, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.settings.include_agent_heuristics = *checked;
-                                        let _ = save_settings(&s.settings);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    ))
-                    .child(ui::setting_row(
-                        i18n.weekly_checkup_label(),
-                        i18n.weekly_checkup_desc(),
-                        Switch::new("weekly-checkup")
-                            .checked(settings.auto_scan_weekly)
-                            .cursor_pointer()
-                            .on_click({
-                                let store = store.clone();
-                                move |checked, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.set_auto_scan_weekly(*checked, cx);
-                                    });
-                                }
-                            }),
-                    ))
-                    .child(ui::setting_row(
-                        i18n.self_startup_label(),
-                        i18n.self_startup_desc(),
-                        Switch::new("self-startup")
-                            .checked(clv_platform::self_startup_enabled())
-                            .cursor_pointer()
-                            .on_click({
-                                let store = store.clone();
-                                let i18n_error = i18n;
-                                move |checked, window, cx| {
-                                    // 注册表/LaunchAgent 是唯一事实来源：
-                                    // 开关状态每次渲染时回读系统真实状态。
-                                    if let Err(e) = clv_platform::set_self_startup(*checked) {
-                                        tracing::warn!("self startup toggle: {e}");
-                                        window.push_notification(
-                                            Notification::error(
-                                                i18n_error.self_startup_failed(&e.to_string()),
-                                            ),
-                                            cx,
-                                        );
+                    .child(tab_strip(self.active_tab, &i18n, cx))
+                    .when(self.active_tab == SettingsTab::General, |this| {
+                        this.child(theme_selector(
+                            &i18n,
+                            settings.theme,
+                            store.clone(),
+                            window,
+                            cx,
+                        ))
+                        .child(language_selector(
+                            &i18n,
+                            settings.language,
+                            store.clone(),
+                            cx,
+                        ))
+                    })
+                    .when(self.active_tab == SettingsTab::General, |this| {
+                        this.child(ui::setting_row(
+                            i18n.expert_mode_label(),
+                            i18n.expert_mode_desc(),
+                            Switch::new("expert-mode")
+                                .checked(settings.expert_mode)
+                                .cursor_pointer()
+                                .on_click({
+                                    let store = store.clone();
+                                    move |checked, _, cx| {
+                                        store.update(cx, |s, cx| {
+                                            s.settings.expert_mode = *checked;
+                                            let _ = save_settings(&s.settings);
+                                            cx.notify();
+                                        });
                                     }
-                                    store.update(cx, |_, cx| cx.notify());
-                                }
-                            }),
-                    ))
-                    .child(
-                        ui::card()
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_primary())
-                                    .child(i18n.scan_paths_title()),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .text_color(colors::text_secondary())
-                                    .child(i18n.scan_paths_desc()),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .h(px(160.))
-                                    .overflow_hidden()
-                                    .child(Textarea::new(&scan_paths_input).h_full().w_full()),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(ui::std_button(
-                                        Button::new("save-scan-paths")
-                                            .label(i18n.save_scan_paths())
-                                            .on_click({
-                                                let store = store.clone();
-                                                let scan_paths_input = scan_paths_input.clone();
-                                                move |_, _, cx| {
-                                                    let text = scan_paths_input
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string();
-                                                    let paths = parse_scan_paths(&text);
-                                                    // An empty list is meaningful: it disables
-                                                    // all custom scan roots. `update_settings`
-                                                    // persists it (and surfaces save failures).
-                                                    store.update(cx, |s, cx| {
-                                                        s.update_settings(
-                                                            |settings| settings.scan_paths = paths,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
-                                    ))
-                                    .child(ui::std_button(
-                                        Button::new("browse-scan-paths")
-                                            .label(i18n.add_scan_folders())
-                                            .on_click({
-                                                let store = store.clone();
-                                                move |_, _, cx| {
-                                                    store.update(cx, |s, cx| {
-                                                        s.pick_scan_folders(cx);
-                                                    });
-                                                }
-                                            }),
-                                    ))
-                                    .child(
-                                        ui::std_button(
-                                            Button::new("clear-scan-paths")
-                                                .label(i18n.settings_scan_paths_clear())
-                                                .danger(),
-                                        )
-                                        .on_click(
-                                            cx.listener({
-                                                let store = store.clone();
-                                                move |_view, _, window, cx| {
-                                                    let title = i18n
+                                }),
+                        ))
+                        .child(ui::setting_row(
+                            i18n.soft_delete_label(),
+                            i18n.soft_delete_desc(settings.soft_delete_days).as_str(),
+                            Switch::new("soft-delete")
+                                .checked(settings.soft_delete)
+                                .cursor_pointer()
+                                .on_click({
+                                    let store = store.clone();
+                                    move |checked, _, cx| {
+                                        store.update(cx, |s, cx| {
+                                            s.settings.soft_delete = *checked;
+                                            let _ = save_settings(&s.settings);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ))
+                        .child(ui::setting_row(
+                            i18n.agent_heuristics_label(),
+                            i18n.agent_heuristics_desc(),
+                            Switch::new("agent-heuristics")
+                                .checked(settings.include_agent_heuristics)
+                                .cursor_pointer()
+                                .on_click({
+                                    let store = store.clone();
+                                    move |checked, _, cx| {
+                                        store.update(cx, |s, cx| {
+                                            s.settings.include_agent_heuristics = *checked;
+                                            let _ = save_settings(&s.settings);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ))
+                        .child(ui::setting_row(
+                            i18n.weekly_checkup_label(),
+                            i18n.weekly_checkup_desc(),
+                            Switch::new("weekly-checkup")
+                                .checked(settings.auto_scan_weekly)
+                                .cursor_pointer()
+                                .on_click({
+                                    let store = store.clone();
+                                    move |checked, _, cx| {
+                                        store.update(cx, |s, cx| {
+                                            s.set_auto_scan_weekly(*checked, cx);
+                                        });
+                                    }
+                                }),
+                        ))
+                        .child(ui::setting_row(
+                            i18n.self_startup_label(),
+                            i18n.self_startup_desc(),
+                            Switch::new("self-startup")
+                                .checked(clv_platform::self_startup_enabled())
+                                .cursor_pointer()
+                                .on_click({
+                                    let store = store.clone();
+                                    let i18n_error = i18n;
+                                    move |checked, window, cx| {
+                                        // 注册表/LaunchAgent 是唯一事实来源：
+                                        // 开关状态每次渲染时回读系统真实状态。
+                                        if let Err(e) = clv_platform::set_self_startup(*checked) {
+                                            tracing::warn!("self startup toggle: {e}");
+                                            window.push_notification(
+                                                Notification::error(
+                                                    i18n_error.self_startup_failed(&e.to_string()),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                        store.update(cx, |_, cx| cx.notify());
+                                    }
+                                }),
+                        ))
+                    })
+                    .when(self.active_tab == SettingsTab::Scan, |this| {
+                        this.child(
+                            ui::card()
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.scan_paths_title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.scan_paths_desc()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .h(px(160.))
+                                        .overflow_hidden()
+                                        .child(Textarea::new(&scan_paths_input).h_full().w_full()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(ui::std_button(
+                                            Button::new("save-scan-paths")
+                                                .label(i18n.save_scan_paths())
+                                                .on_click({
+                                                    let store = store.clone();
+                                                    let scan_paths_input = scan_paths_input.clone();
+                                                    move |_, _, cx| {
+                                                        let text = scan_paths_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        let paths = parse_scan_paths(&text);
+                                                        // An empty list is meaningful: it disables
+                                                        // all custom scan roots. `update_settings`
+                                                        // persists it (and surfaces save failures).
+                                                        store.update(cx, |s, cx| {
+                                                            s.update_settings(
+                                                                |settings| {
+                                                                    settings.scan_paths = paths
+                                                                },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ))
+                                        .child(ui::std_button(
+                                            Button::new("browse-scan-paths")
+                                                .label(i18n.add_scan_folders())
+                                                .on_click({
+                                                    let store = store.clone();
+                                                    move |_, _, cx| {
+                                                        store.update(cx, |s, cx| {
+                                                            s.pick_scan_folders(cx);
+                                                        });
+                                                    }
+                                                }),
+                                        ))
+                                        .child(
+                                            ui::std_button(
+                                                Button::new("clear-scan-paths")
+                                                    .label(i18n.settings_scan_paths_clear())
+                                                    .danger(),
+                                            )
+                                            .on_click(
+                                                cx.listener({
+                                                    let store = store.clone();
+                                                    move |_view, _, window, cx| {
+                                                        let title = i18n
                                                         .settings_scan_paths_clear_confirm_title();
-                                                    let body = i18n
-                                                        .settings_scan_paths_clear_confirm_body();
-                                                    let ok_text = i18n.dialog_ok();
-                                                    let cancel_text = i18n.dialog_cancel();
-                                                    let view_entity = cx.entity();
-                                                    let store_ok = store.clone();
-                                                    window.open_alert_dialog(
-                                                        cx,
-                                                        move |alert, _, _| {
-                                                            let view_entity = view_entity.clone();
-                                                            let store_ok = store_ok.clone();
-                                                            alert
-                                                                .title(title)
-                                                                .child(body)
-                                                                .button_props(
-                                                                    DialogButtonProps::default()
+                                                        let body = i18n
+                                                            .settings_scan_paths_clear_confirm_body(
+                                                            );
+                                                        let ok_text = i18n.dialog_ok();
+                                                        let cancel_text = i18n.dialog_cancel();
+                                                        let view_entity = cx.entity();
+                                                        let store_ok = store.clone();
+                                                        window.open_alert_dialog(
+                                                            cx,
+                                                            move |alert, _, _| {
+                                                                let view_entity =
+                                                                    view_entity.clone();
+                                                                let store_ok = store_ok.clone();
+                                                                alert
+                                                                    .title(title)
+                                                                    .child(body)
+                                                                    .button_props(
+                                                                        DialogButtonProps::default(
+                                                                        )
                                                                         .ok_text(ok_text)
                                                                         .cancel_text(cancel_text)
                                                                         .show_cancel(true),
-                                                                )
-                                                                .on_ok(move |_, _, cx| {
-                                                                    store_ok.update(cx, |s, cx| {
-                                                                        s.update_settings(
-                                                                            |settings| {
-                                                                                settings
+                                                                    )
+                                                                    .on_ok(move |_, _, cx| {
+                                                                        store_ok.update(
+                                                                            cx,
+                                                                            |s, cx| {
+                                                                                s.update_settings(
+                                                                                    |settings| {
+                                                                                        settings
                                                                                     .scan_paths
                                                                                     .clear()
+                                                                                    },
+                                                                                    cx,
+                                                                                );
                                                                             },
-                                                                            cx,
                                                                         );
-                                                                    });
-                                                                    view_entity.update(
+                                                                        view_entity.update(
                                                                 cx,
                                                                 |view: &mut SettingsView, cx| {
                                                                     view.scan_paths_input = None;
@@ -524,282 +613,332 @@ impl Render for SettingsView {
                                                                     cx.notify();
                                                                 },
                                                             );
-                                                                    true
-                                                                })
-                                                        },
-                                                    );
-                                                }
-                                            }),
+                                                                        true
+                                                                    })
+                                                            },
+                                                        );
+                                                    }
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(colors::text_muted())
+                                                .child(i18n.scan_paths_hint()),
                                         ),
-                                    )
-                                    .child(
+                                )
+                                .children(path_rows)
+                                // Neutral explanatory hint, only relevant when the
+                                // list is actually empty. It used to render in
+                                // warning orange at all times, which made a normal
+                                // state look like an error.
+                                .when(settings.scan_paths.is_empty(), |card: Div| {
+                                    card.child(
                                         div()
                                             .text_sm()
                                             .text_color(colors::text_muted())
-                                            .child(i18n.scan_paths_hint()),
-                                    ),
-                            )
-                            .children(path_rows)
-                            // Neutral explanatory hint, only relevant when the
-                            // list is actually empty. It used to render in
-                            // warning orange at all times, which made a normal
-                            // state look like an error.
-                            .when(settings.scan_paths.is_empty(), |card: Div| {
-                                card.child(
+                                            .child(i18n.settings_scan_paths_empty_hint()),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(self.active_tab == SettingsTab::Rules, |this| {
+                        this.child(textarea_card(
+                            i18n.settings_exclude_paths_title(),
+                            i18n.settings_exclude_paths_desc(),
+                            &exclude_paths_input,
+                        ))
+                        .child(textarea_card(
+                            i18n.settings_custom_rules_title(),
+                            i18n.settings_custom_rules_desc(),
+                            &custom_rules_input,
+                        ))
+                        .child(textarea_card(
+                            i18n.settings_disabled_rules_title(),
+                            i18n.settings_disabled_rules_desc(),
+                            &disabled_rules_input,
+                        ))
+                    })
+                    .when(self.active_tab == SettingsTab::Advanced, |this| {
+                        this.child(
+                            ui::card()
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
                                     div()
-                                        .text_sm()
-                                        .text_color(colors::text_muted())
-                                        .child(i18n.settings_scan_paths_empty_hint()),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.settings_advanced_title()),
                                 )
-                            }),
-                    )
-                    .child(textarea_card(
-                        i18n.settings_exclude_paths_title(),
-                        i18n.settings_exclude_paths_desc(),
-                        &exclude_paths_input,
-                    ))
-                    .child(textarea_card(
-                        i18n.settings_custom_rules_title(),
-                        i18n.settings_custom_rules_desc(),
-                        &custom_rules_input,
-                    ))
-                    .child(textarea_card(
-                        i18n.settings_disabled_rules_title(),
-                        i18n.settings_disabled_rules_desc(),
-                        &disabled_rules_input,
-                    ))
-                    .child(
-                        ui::card()
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_primary())
-                                    .child(i18n.settings_advanced_title()),
-                            )
-                            .child(ui::setting_row_inline(
-                                i18n.settings_system_cleanup_label(),
-                                i18n.settings_system_cleanup_desc(),
-                                Switch::new("system-cleanup")
-                                    .checked(settings.include_system_cleanup)
-                                    .cursor_pointer()
+                                .child(ui::setting_row_inline(
+                                    i18n.settings_system_cleanup_label(),
+                                    i18n.settings_system_cleanup_desc(),
+                                    Switch::new("system-cleanup")
+                                        .checked(settings.include_system_cleanup)
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let store = store.clone();
+                                            move |checked, _, cx| {
+                                                store.update(cx, |s, cx| {
+                                                    s.update_settings(
+                                                        |settings| {
+                                                            settings.include_system_cleanup =
+                                                                *checked
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                ))
+                                .child(ui::setting_row_inline(
+                                    i18n.settings_installer_cache_label(),
+                                    i18n.settings_installer_cache_desc(),
+                                    Switch::new("installer-cache")
+                                        .checked(settings.include_installer_cache)
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let store = store.clone();
+                                            move |checked, _, cx| {
+                                                store.update(cx, |s, cx| {
+                                                    s.update_settings(
+                                                        |settings| {
+                                                            settings.include_installer_cache =
+                                                                *checked
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                ))
+                                .child(ui::setting_row_inline(
+                                    i18n.settings_dry_run_label(),
+                                    i18n.settings_dry_run_desc(),
+                                    Switch::new("dry-run")
+                                        .checked(settings.dry_run)
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let store = store.clone();
+                                            move |checked, _, cx| {
+                                                store.update(cx, |s, cx| {
+                                                    s.update_settings(
+                                                        |settings| settings.dry_run = *checked,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                ))
+                                .child(number_setting_row(
+                                    i18n.settings_soft_delete_days_label(),
+                                    i18n.settings_soft_delete_days_desc(),
+                                    &soft_delete_days_input,
+                                ))
+                                .child(number_setting_row(
+                                    i18n.settings_scan_budget_label(),
+                                    i18n.settings_scan_budget_desc(),
+                                    &scan_budget_ms_input,
+                                ))
+                                .child(number_setting_row(
+                                    i18n.settings_max_depth_label(),
+                                    i18n.settings_max_depth_desc(),
+                                    &max_scan_depth_input,
+                                ))
+                                .child(number_setting_row(
+                                    i18n.settings_large_file_threshold_label(),
+                                    i18n.settings_large_file_threshold_desc(),
+                                    &large_file_threshold_input,
+                                ))
+                                .child(number_setting_row(
+                                    i18n.settings_large_file_max_count_label(),
+                                    i18n.settings_large_file_max_count_desc(),
+                                    &large_file_max_count_input,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    ui::std_button(
+                                        Button::new("save-advanced")
+                                            .label(i18n.settings_save_advanced())
+                                            .primary(),
+                                    )
                                     .on_click({
                                         let store = store.clone();
-                                        move |checked, _, cx| {
+                                        let exclude = exclude_paths_input.clone();
+                                        let custom = custom_rules_input.clone();
+                                        let disabled = disabled_rules_input.clone();
+                                        let days = soft_delete_days_input.clone();
+                                        let budget = scan_budget_ms_input.clone();
+                                        let depth = max_scan_depth_input.clone();
+                                        let large_threshold = large_file_threshold_input.clone();
+                                        let large_count = large_file_max_count_input.clone();
+                                        move |_, _, cx| {
+                                            let exclude_text = exclude.read(cx).value().to_string();
+                                            let custom_text = custom.read(cx).value().to_string();
+                                            let disabled_text =
+                                                disabled.read(cx).value().to_string();
+                                            let days_text = days.read(cx).value().to_string();
+                                            let budget_text = budget.read(cx).value().to_string();
+                                            let depth_text = depth.read(cx).value().to_string();
+                                            let large_threshold_text =
+                                                large_threshold.read(cx).value().to_string();
+                                            let large_count_text =
+                                                large_count.read(cx).value().to_string();
+
+                                            let exclude_paths = parse_scan_paths(&exclude_text);
+                                            let custom_rules = parse_custom_rules(&custom_text);
+                                            let disabled_rule_ids: Vec<String> = disabled_text
+                                                .lines()
+                                                .map(str::trim)
+                                                .filter(|line| !line.is_empty())
+                                                .map(str::to_string)
+                                                .collect();
+
+                                            let current = store.read(cx).settings.clone();
+                                            let soft_delete_days = days_text
+                                                .trim()
+                                                .parse::<u32>()
+                                                .unwrap_or(current.soft_delete_days)
+                                                .clamp(1, 365);
+                                            let scan_budget_ms = budget_text
+                                                .trim()
+                                                .parse::<u64>()
+                                                .unwrap_or(current.scan_budget_ms);
+                                            let max_scan_depth = depth_text
+                                                .trim()
+                                                .parse::<usize>()
+                                                .unwrap_or(current.max_scan_depth)
+                                                .clamp(1, 32);
+                                            let large_file_threshold_mb = large_threshold_text
+                                                .trim()
+                                                .parse::<u64>()
+                                                .unwrap_or(current.large_file_threshold_mb)
+                                                .clamp(1, 1024);
+                                            let large_file_max_count = large_count_text
+                                                .trim()
+                                                .parse::<usize>()
+                                                .unwrap_or(current.large_file_max_count)
+                                                .clamp(10, 1000);
+                                            let invalid = days_text.trim().parse::<u32>().is_err()
+                                                || budget_text.trim().parse::<u64>().is_err()
+                                                || depth_text.trim().parse::<usize>().is_err()
+                                                || large_threshold_text
+                                                    .trim()
+                                                    .parse::<u64>()
+                                                    .is_err()
+                                                || large_count_text
+                                                    .trim()
+                                                    .parse::<usize>()
+                                                    .is_err();
+
                                             store.update(cx, |s, cx| {
                                                 s.update_settings(
                                                     |settings| {
-                                                        settings.include_system_cleanup = *checked
+                                                        settings.exclude_paths = exclude_paths;
+                                                        settings.custom_rules = custom_rules;
+                                                        settings.disabled_rule_ids =
+                                                            disabled_rule_ids;
+                                                        settings.soft_delete_days =
+                                                            soft_delete_days;
+                                                        settings.scan_budget_ms = scan_budget_ms;
+                                                        settings.max_scan_depth = max_scan_depth;
+                                                        settings.large_file_threshold_mb =
+                                                            large_file_threshold_mb;
+                                                        settings.large_file_max_count =
+                                                            large_file_max_count;
                                                     },
                                                     cx,
                                                 );
+                                                s.status_message = Some(if invalid {
+                                                    i18n.settings_number_invalid().into()
+                                                } else {
+                                                    i18n.settings_advanced_saved().into()
+                                                });
                                             });
                                         }
                                     }),
-                            ))
-                            .child(ui::setting_row_inline(
-                                i18n.settings_installer_cache_label(),
-                                i18n.settings_installer_cache_desc(),
-                                Switch::new("installer-cache")
-                                    .checked(settings.include_installer_cache)
-                                    .cursor_pointer()
-                                    .on_click({
-                                        let store = store.clone();
-                                        move |checked, _, cx| {
-                                            store.update(cx, |s, cx| {
-                                                s.update_settings(
-                                                    |settings| {
-                                                        settings.include_installer_cache = *checked
-                                                    },
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    }),
-                            ))
-                            .child(ui::setting_row_inline(
-                                i18n.settings_dry_run_label(),
-                                i18n.settings_dry_run_desc(),
-                                Switch::new("dry-run")
-                                    .checked(settings.dry_run)
-                                    .cursor_pointer()
-                                    .on_click({
-                                        let store = store.clone();
-                                        move |checked, _, cx| {
-                                            store.update(cx, |s, cx| {
-                                                s.update_settings(
-                                                    |settings| settings.dry_run = *checked,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    }),
-                            ))
-                            .child(number_setting_row(
-                                i18n.settings_soft_delete_days_label(),
-                                i18n.settings_soft_delete_days_desc(),
-                                &soft_delete_days_input,
-                            ))
-                            .child(number_setting_row(
-                                i18n.settings_scan_budget_label(),
-                                i18n.settings_scan_budget_desc(),
-                                &scan_budget_ms_input,
-                            ))
-                            .child(number_setting_row(
-                                i18n.settings_max_depth_label(),
-                                i18n.settings_max_depth_desc(),
-                                &max_scan_depth_input,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                ui::std_button(
-                                    Button::new("save-advanced")
-                                        .label(i18n.settings_save_advanced())
-                                        .primary(),
                                 )
-                                .on_click({
-                                    let store = store.clone();
-                                    let exclude = exclude_paths_input.clone();
-                                    let custom = custom_rules_input.clone();
-                                    let disabled = disabled_rules_input.clone();
-                                    let days = soft_delete_days_input.clone();
-                                    let budget = scan_budget_ms_input.clone();
-                                    let depth = max_scan_depth_input.clone();
-                                    move |_, _, cx| {
-                                        let exclude_text = exclude.read(cx).value().to_string();
-                                        let custom_text = custom.read(cx).value().to_string();
-                                        let disabled_text = disabled.read(cx).value().to_string();
-                                        let days_text = days.read(cx).value().to_string();
-                                        let budget_text = budget.read(cx).value().to_string();
-                                        let depth_text = depth.read(cx).value().to_string();
-
-                                        let exclude_paths = parse_scan_paths(&exclude_text);
-                                        let custom_rules = parse_custom_rules(&custom_text);
-                                        let disabled_rule_ids: Vec<String> = disabled_text
-                                            .lines()
-                                            .map(str::trim)
-                                            .filter(|line| !line.is_empty())
-                                            .map(str::to_string)
-                                            .collect();
-
-                                        let current = store.read(cx).settings.clone();
-                                        let soft_delete_days = days_text
-                                            .trim()
-                                            .parse::<u32>()
-                                            .unwrap_or(current.soft_delete_days)
-                                            .clamp(1, 365);
-                                        let scan_budget_ms = budget_text
-                                            .trim()
-                                            .parse::<u64>()
-                                            .unwrap_or(current.scan_budget_ms);
-                                        let max_scan_depth = depth_text
-                                            .trim()
-                                            .parse::<usize>()
-                                            .unwrap_or(current.max_scan_depth)
-                                            .clamp(1, 32);
-                                        let invalid = days_text.trim().parse::<u32>().is_err()
-                                            || budget_text.trim().parse::<u64>().is_err()
-                                            || depth_text.trim().parse::<usize>().is_err();
-
-                                        store.update(cx, |s, cx| {
-                                            s.update_settings(
-                                                |settings| {
-                                                    settings.exclude_paths = exclude_paths;
-                                                    settings.custom_rules = custom_rules;
-                                                    settings.disabled_rule_ids = disabled_rule_ids;
-                                                    settings.soft_delete_days = soft_delete_days;
-                                                    settings.scan_budget_ms = scan_budget_ms;
-                                                    settings.max_scan_depth = max_scan_depth;
-                                                },
-                                                cx,
-                                            );
-                                            s.status_message = Some(if invalid {
-                                                i18n.settings_number_invalid().into()
+                                .child(
+                                    ui::std_button(
+                                        Button::new("export-scan-report")
+                                            .label(i18n.export_scan_report()),
+                                    )
+                                    .on_click({
+                                        let store = store.clone();
+                                        move |_, _, cx| {
+                                            store.update(cx, |s, cx| s.export_scan_report(cx));
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    ui::std_button(
+                                        Button::new("restore-last-cleanup")
+                                            .label(i18n.undo_last_cleanup()),
+                                    )
+                                    .on_click({
+                                        let store = store.clone();
+                                        move |_, _, cx| {
+                                            store.update(cx, |s, cx| s.undo_last_cleanup(cx));
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    ui::std_button(
+                                        Button::new("open-diagnostics")
+                                            .label(i18n.open_diagnostics_dir()),
+                                    )
+                                    .on_click({
+                                        let store = store.clone();
+                                        move |_, _, cx| {
+                                            if let Some(dir) = diagnostics_dir() {
+                                                let _ = std::fs::create_dir_all(&dir);
+                                                let _ = open::that(&dir);
                                             } else {
-                                                i18n.settings_advanced_saved().into()
-                                            });
-                                        });
-                                    }
-                                }),
-                            )
-                            .child(
-                                ui::std_button(
-                                    Button::new("export-scan-report")
-                                        .label(i18n.export_scan_report()),
-                                )
-                                .on_click({
-                                    let store = store.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| s.export_scan_report(cx));
-                                    }
-                                }),
-                            )
-                            .child(
-                                ui::std_button(
-                                    Button::new("restore-last-cleanup")
-                                        .label(i18n.undo_last_cleanup()),
-                                )
-                                .on_click({
-                                    let store = store.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| s.undo_last_cleanup(cx));
-                                    }
-                                }),
-                            )
-                            .child(
-                                ui::std_button(
-                                    Button::new("open-diagnostics")
-                                        .label(i18n.open_diagnostics_dir()),
-                                )
-                                .on_click({
-                                    let store = store.clone();
-                                    move |_, _, cx| {
-                                        if let Some(dir) = diagnostics_dir() {
-                                            let _ = std::fs::create_dir_all(&dir);
-                                            let _ = open::that(&dir);
-                                        } else {
-                                            store.update(cx, |s, cx| {
-                                                s.status_message =
-                                                    Some(i18n.diagnostics_dir_missing().into());
-                                                cx.notify();
-                                            });
+                                                store.update(cx, |s, cx| {
+                                                    s.status_message =
+                                                        Some(i18n.diagnostics_dir_missing().into());
+                                                    cx.notify();
+                                                });
+                                            }
                                         }
-                                    }
-                                }),
-                            ),
-                    )
-                    .child(
-                        ui::card()
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_primary())
-                                    .child(i18n.supported_stacks_title()),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .text_color(colors::text_secondary())
-                                    .child(i18n.supported_stacks_list()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors::text_muted())
-                            .child(i18n.app_version()),
-                    ),
+                                    }),
+                                ),
+                        )
+                    })
+                    .when(self.active_tab == SettingsTab::About, |this| {
+                        this.child(
+                            ui::card()
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.supported_stacks_title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.supported_stacks_list()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(colors::text_muted())
+                                .child(i18n.app_version()),
+                        )
+                    }),
             ))
     }
 }

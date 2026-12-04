@@ -1581,7 +1581,14 @@ mod tests {
         fs::write(live.join("a.tmp"), vec![b'x'; 1000]).unwrap();
         fs::write(live.join("nested/b.tmp"), vec![b'x'; 2000]).unwrap();
 
-        let executor = CleanupExecutor::new(AppSettings::default())
+        // This fallback exists to preserve the undo trail when soft delete
+        // is enabled. Make that precondition explicit: the shipped default
+        // is now permanent deletion, which intentionally takes no backup.
+        let settings = AppSettings {
+            soft_delete: true,
+            ..Default::default()
+        };
+        let executor = CleanupExecutor::new(settings)
             .with_trash_root(trash.clone())
             .with_elevated(true);
 

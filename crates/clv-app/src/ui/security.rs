@@ -590,7 +590,10 @@ pub fn nav_icon(
         .cursor_pointer()
         .rounded(corner_md())
         .track_focus(&focus)
-        .focus(super::focus_ring)
+        // Focus is expressed with the same soft rounded tint as the brand
+        // mark — the generic focus_ring drew a hard outline around the whole
+        // item, which read as a selection border rather than a state change.
+        .focus(|style| style.bg(colors::accent_blue_bg().opacity(0.7)))
         .on_click(on_click)
         .when(!active, |el| {
             el.hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.25)))
@@ -608,10 +611,6 @@ pub fn nav_icon(
                 .flex_shrink_0()
                 .rounded(corner_md())
                 .bg(icon_box_bg)
-                .when(active, |el| {
-                    el.border_1()
-                        .border_color(colors::accent_blue().opacity(0.45))
-                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -640,11 +639,7 @@ pub fn brand_logo(size: f32) -> impl IntoElement {
         .shadow_lg()
 }
 
-/// Sidebar brand mark. Clicking it returns to the dashboard — the usual
-/// "logo = home" convention.
-///
-/// It used to open the GitHub releases page with no hint at all, so a click
-/// launched an external browser out of nowhere.
+/// Sidebar brand mark. Clicking it opens the product site in the default browser.
 pub fn sidebar_logo(
     window: &mut Window,
     cx: &mut App,
@@ -659,8 +654,14 @@ pub fn sidebar_logo(
         .flex_col()
         .items_center()
         .cursor_pointer()
+        .rounded(corner_md())
         .track_focus(&focus)
-        .focus(super::focus_ring)
+        // The generic focus_ring draws a hard 1px rectangle around this whole
+        // wide block — it reads as a file-selection outline. A soft rounded
+        // tint keeps keyboard focus visible while matching the nav items.
+        .focus(|style| style.bg(colors::accent_blue_bg().opacity(0.7)))
+        .hover(|style| style.bg(colors::accent_blue_bg_hover().opacity(0.35)))
+        .active(|style| style.bg(colors::accent_blue_bg_pressed().opacity(0.5)))
         .on_click(on_click)
         .child(brand_logo(48.))
 }

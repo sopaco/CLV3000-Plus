@@ -198,6 +198,9 @@ pub enum RuleDescription {
     R189,
     R190,
     R191,
+    R192,
+    R193,
+    R194,
 }
 
 impl RuleDescription {
@@ -393,6 +396,9 @@ impl RuleDescription {
         Self::R189,
         Self::R190,
         Self::R191,
+        Self::R192,
+        Self::R193,
+        Self::R194,
     ];
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -1513,6 +1519,24 @@ impl RuleDescription {
                 "Windows Installer 缓存中已被取代的补丁包，Windows 已记录更新的补丁",
                 "Superseded patch package in the Windows Installer cache; Windows records a newer patch",
                 "Windows Installer キャッシュ内の置き換え済みパッチパッケージ。Windows はより新しいパッチを記録しています",
+            ),
+            R192 => tr(
+                lang,
+                "HuggingFace 模型与数据集下载缓存，删除后需重新下载，不默认勾选",
+                "HuggingFace model and dataset download cache; deleting requires re-download and is never pre-selected",
+                "HuggingFace のモデル・データセットのダウンロードキャッシュ。削除すると再ダウンロードが必要で、既定では選択されません",
+            ),
+            R193 => tr(
+                lang,
+                "PyTorch 下载缓存，删除后需重新下载，不默认勾选",
+                "PyTorch download cache; deleting requires re-download and is never pre-selected",
+                "PyTorch のダウンロードキャッシュ。削除すると再ダウンロードが必要で、既定では選択されません",
+            ),
+            R194 => tr(
+                lang,
+                "Poetry 包缓存，删除后可从包仓库重新下载",
+                "Poetry package cache; can be re-downloaded from the package index",
+                "Poetry のパッケージキャッシュ。パッケージリポジトリから再ダウンロードできます",
             ),
         }
     }

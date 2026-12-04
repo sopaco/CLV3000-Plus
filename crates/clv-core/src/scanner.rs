@@ -8,8 +8,8 @@ use crate::messages::{AgentReasonPart, RuleDescription};
 use crate::models::{RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack};
 use crate::settings::{
     AppSettings, CleanupRule, CustomRule, agent_marker_files, agent_name_patterns,
-    global_cache_rules, is_protected_system_path, project_marker_files, project_rules,
-    resolve_global_path,
+    custom_glob_matches, global_cache_rules, is_protected_system_path, project_marker_files,
+    project_rules, resolve_global_path,
 };
 use chrono::{DateTime, Utc};
 use std::cell::RefCell;
@@ -25,6 +25,15 @@ pub const MIN_SCAN_ITEM_BYTES: u64 = 1024 * 1024;
 /// Cap the collected error list so a permission-heavy volume cannot bloat the
 /// serialized `last_scan.json`.
 const MAX_SCAN_ERRORS: usize = 200;
+
+/// A worktree touched within this window counts as actively developed. Safe
+/// rules under it are downgraded to Caution so build caches still in use are
+/// never pre-selected.
+const ACTIVE_PROJECT_DAYS: i64 = 3;
+/// Bounded deep scan used only for the activity signal. Keeping both limits
+/// small matters: this runs once per project root, not once per rule.
+const ACTIVITY_SCAN_DEPTH: usize = 3;
+const ACTIVITY_SCAN_ENTRIES: usize = 2_000;
 
 /// Emit a throttled progress tick at least every N walked entries. Combined
 /// with `ProgressThrottle`'s time gate this gives count + time reporting even
@@ -77,11 +86,22 @@ struct ScanContext {
     custom_rules: Vec<CustomRule>,
     roots_done: usize,
     roots_total: usize,
+    /// One activity decision per project root. Without this, every rule that
+    /// matches under the same project would repeat the bounded deep scan.
+    active_projects: HashMap<PathBuf, bool>,
 }
 
 impl ScanContext {
     fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    fn project_is_active(&mut self, root: &Path) -> bool {
+        let key = root.to_path_buf();
+        *self
+            .active_projects
+            .entry(key)
+            .or_insert_with(|| is_likely_active_project(root))
     }
 
     /// Latch and report once the global time budget is spent. Once true the
@@ -204,8 +224,12 @@ impl Scanner {
             deadline,
             max_depth,
             large_file: crate::large_files::LargeFileConfig {
+                threshold_bytes: self
+                    .settings
+                    .large_file_threshold_mb
+                    .saturating_mul(1024 * 1024),
+                max_files: self.settings.large_file_max_count,
                 max_depth: max_depth.min(crate::large_files::LARGE_FILE_MAX_DEPTH),
-                ..Default::default()
             },
             errors: Vec::new(),
             budget_exceeded: false,
@@ -215,6 +239,7 @@ impl Scanner {
             custom_rules: effective_custom_rules(&self.settings.custom_rules, project_rules()),
             roots_done: 0,
             roots_total: self.settings.scan_paths.len(),
+            active_projects: HashMap::new(),
         };
 
         let mut items = Vec::new();
@@ -763,7 +788,7 @@ impl Scanner {
 
         let mut risk = rule.risk;
         if let Some(root) = &project_root
-            && is_likely_active_project(root)
+            && ctx.project_is_active(root)
             && risk == RiskLevel::Safe
         {
             risk = RiskLevel::Caution;
@@ -1010,7 +1035,7 @@ pub(crate) fn effective_custom_rules(
 
 fn custom_rule_matches(file_name: &str, custom: &CustomRule) -> bool {
     let normalized = custom.normalized();
-    !normalized.is_empty() && file_name.to_lowercase() == normalized
+    !normalized.is_empty() && custom_glob_matches(&normalized, file_name)
 }
 
 /// Stable id derived solely from the normalized path, so re-scanning the same
@@ -1180,12 +1205,51 @@ fn is_project_root(path: &Path) -> bool {
     false
 }
 
-fn is_likely_active_project(root: &Path) -> bool {
-    if let Some(modified) = last_modified(root) {
-        let days = (Utc::now() - modified).num_days();
-        return days < 3;
+/// Most recent Git activity for a worktree. The reflog is written on every
+/// commit, checkout and branch switch, so it tracks real development even
+/// when the worktree root's own mtime has not changed for days. Returns
+/// `None` for non-repositories or unreadable metadata, never "old".
+pub fn git_last_activity(root: &Path) -> Option<DateTime<Utc>> {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return None;
     }
-    false
+    let reflog = git_dir.join("logs/HEAD");
+    if reflog.is_file() {
+        if let Some(at) = last_modified(&reflog) {
+            return Some(at);
+        }
+    }
+    // Repos without a reflog still touch HEAD on branch switches and the git
+    // directory on most writes; this is weaker but better than nothing.
+    last_modified(&git_dir)
+}
+
+/// Pure activity decision so the signal trade-off is testable without relying
+/// on filesystem mtimes. Any single fresh signal is enough: a false "active"
+/// only costs a missed pre-selection, while a false "inactive" can pre-select
+/// a cache that is still in use.
+fn active_at(
+    root: Option<DateTime<Utc>>,
+    git: Option<DateTime<Utc>>,
+    deep: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let recent = |at: Option<DateTime<Utc>>| {
+        at.is_some_and(|at| (now - at).num_days() < ACTIVE_PROJECT_DAYS)
+    };
+    recent(root) || recent(git) || recent(deep)
+}
+
+fn is_likely_active_project(root: &Path) -> bool {
+    // The worktree root's own mtime is unreliable for Git projects, where
+    // commits only touch nested `src/` and `.git/`.
+    active_at(
+        last_modified(root),
+        git_last_activity(root),
+        latest_change_bounded(root, ACTIVITY_SCAN_DEPTH, ACTIVITY_SCAN_ENTRIES),
+        Utc::now(),
+    )
 }
 
 pub fn agent_path_signals(path: &Path) -> (bool, bool, Vec<AgentReasonPart>) {
@@ -1257,6 +1321,38 @@ mod tests {
     use super::*;
     use crate::category::CleanupCategory;
     use crate::messages::RuleDescription;
+
+    #[test]
+    fn active_at_treats_git_and_nested_activity_as_live() {
+        use chrono::{Duration, TimeZone, Utc as UtcClock};
+        let now = UtcClock.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap();
+        let old = now - Duration::days(30);
+        let fresh = now - Duration::hours(2);
+
+        // Nothing fresh -> inactive.
+        assert!(!active_at(Some(old), None, None, now));
+        // Stale worktree root but a recent commit or nested source write:
+        // exactly the Git-worktree case the old mtime-only check missed.
+        assert!(active_at(Some(old), Some(fresh), None, now));
+        assert!(active_at(Some(old), None, Some(fresh), now));
+        assert!(active_at(Some(fresh), Some(fresh), Some(fresh), now));
+    }
+
+    #[test]
+    fn git_last_activity_reads_reflog_and_falls_back_to_git_dir() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(git_last_activity(root).is_none());
+
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("logs")).unwrap();
+        assert_eq!(git_last_activity(root), last_modified(&git_dir));
+
+        let reflog = git_dir.join("logs/HEAD");
+        fs::write(&reflog, "commit\n").unwrap();
+        assert_eq!(git_last_activity(root), last_modified(&reflog));
+    }
 
     fn item(path: &str) -> ScanItem {
         ScanItem {
@@ -1482,6 +1578,7 @@ mod tests {
             custom_rules: Vec::new(),
             roots_done: 0,
             roots_total: 0,
+            active_projects: HashMap::new(),
         };
         assert!(!ctx.budget_exceeded);
         assert!(ctx.past_deadline());
@@ -1504,6 +1601,7 @@ mod tests {
             custom_rules: Vec::new(),
             roots_done: 0,
             roots_total: 0,
+            active_projects: HashMap::new(),
         };
         for _ in 0..MAX_SCAN_ERRORS + 25 {
             ctx.record_error(Path::new("/tmp/unreadable"), "read_dir", None);

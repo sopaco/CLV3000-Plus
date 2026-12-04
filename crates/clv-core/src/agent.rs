@@ -47,14 +47,22 @@ pub fn detect_agent_projects(
         let days_inactive = last_modified.map(|m| (Utc::now() - m).num_days());
         let long_inactive = days_inactive.unwrap_or(i64::MAX) >= MARKER_INACTIVE_DAYS;
 
-        // Name-pattern experiment folders always count. Marker files
-        // (AGENTS.md, .cursor, …) only count after inactivity so real
-        // repos that adopted agent tooling are not listed as leftovers.
-        if !name_hit && !(marker_hit && (long_inactive || is_zombie)) {
+        // A name-only hit used to always surface, which mislabels real
+        // products whose names happen to contain a tool name (`claude-gateway`,
+        // `agent-platform`). An active Git reflog is a strong signal of a
+        // maintained repository, so it vetoes that name-only hit. Marker files
+        // keep their 14-day inactivity gate for the same reason.
+        let git_active = crate::scanner::git_last_activity(&root)
+            .is_some_and(|at| (Utc::now() - at).num_days() < MARKER_INACTIVE_DAYS);
+        let name_signal = name_hit && !git_active;
+        if !should_surface_agent_project(name_signal, marker_hit, long_inactive, is_zombie) {
             continue;
         }
 
-        if !name_hit && !marker_hit {
+        if git_active && name_hit {
+            reason_parts.retain(|p| !matches!(p, AgentReasonPart::NameContainsPattern(_)));
+        }
+        if !name_signal && !marker_hit {
             reason_parts = vec![AgentReasonPart::LongUnusedProject];
         }
         if (is_zombie || long_inactive)
@@ -106,7 +114,44 @@ pub fn detect_agent_projects(
     projects
 }
 
+/// Whether an agent root should surface in the agent view. Kept pure so the
+/// name/marker/git trade-off is testable without touching the filesystem.
+fn should_surface_agent_project(
+    name_signal: bool,
+    marker_hit: bool,
+    long_inactive: bool,
+    is_zombie: bool,
+) -> bool {
+    name_signal || (marker_hit && (long_inactive || is_zombie))
+}
+
 fn last_modified_dir(path: &Path) -> Option<chrono::DateTime<Utc>> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(chrono::DateTime::<Utc>::from(modified))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_hit_is_vetoed_by_active_git() {
+        // The caller folds an active Git reflog into `name_signal = false`,
+        // so a live `claude-gateway` repo never surfaces as AI residue.
+        assert!(!should_surface_agent_project(false, false, false, false));
+        assert!(!should_surface_agent_project(false, true, false, false));
+    }
+
+    #[test]
+    fn marker_hit_still_requires_inactivity() {
+        assert!(!should_surface_agent_project(false, true, false, false));
+        assert!(should_surface_agent_project(false, true, true, false));
+        assert!(should_surface_agent_project(false, true, false, true));
+    }
+
+    #[test]
+    fn quiet_name_hit_surfaces_regardless_of_markers() {
+        assert!(should_surface_agent_project(true, false, false, false));
+        assert!(should_surface_agent_project(true, true, false, false));
+    }
 }

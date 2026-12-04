@@ -19,9 +19,10 @@ pub use rule::CleanupRule;
 /// migration instead of silently discarding the whole file on a parse error.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
-/// A user-defined cleanup rule: an exact directory name, matched
-/// case-insensitively inside configured scan roots. Kept deliberately narrow
-/// (no globs, no path components) so a typo cannot widen the deletion scope.
+/// A user-defined cleanup rule: a directory name or a restricted glob
+/// (`*` / `?`), matched case-insensitively inside configured scan roots.
+/// Deliberately kept name-only (no path components, no `..`) so a typo cannot
+/// widen the deletion scope beyond a single directory level.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomRule {
     pub name: String,
@@ -33,18 +34,60 @@ impl CustomRule {
     }
 }
 
+/// Whether a rule line is safe to use: no path separators or traversal, and
+/// only `*` / `?` as wildcards. Everything else is treated as a literal name.
+fn is_valid_custom_rule(line: &str) -> bool {
+    !line.is_empty()
+        && !line.contains('/')
+        && !line.contains('\\')
+        && !line.contains("..")
+        && line
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.*? ".contains(c))
+}
+
 pub fn parse_custom_rules(text: &str) -> Vec<CustomRule> {
     let mut seen: HashSet<String> = HashSet::new();
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        // Path separators are refused: custom rules are directory *names*.
-        .filter(|line| !line.contains('/') && !line.contains('\\'))
+        .filter(|line| is_valid_custom_rule(line))
         .filter(|line| seen.insert(line.to_lowercase()))
         .map(|line| CustomRule {
             name: line.to_string(),
         })
         .collect()
+}
+
+/// Restricted glob match: `*` matches any run of characters, `?` exactly one;
+/// all other characters are literal. Case-insensitive. The caller guarantees
+/// the pattern passed validation in [`is_valid_custom_rule`].
+pub fn custom_glob_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut p, mut n) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut retry = 0usize;
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = n;
+        } else if let Some(s) = star {
+            p = s + 1;
+            retry += 1;
+            n = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,9 +126,23 @@ pub struct AppSettings {
     pub scan_budget_ms: u64,
     #[serde(default = "default_max_scan_depth")]
     pub max_scan_depth: usize,
+    /// Minimum file size (MiB) surfaced in the large-files view.
+    #[serde(default = "default_large_file_threshold_mb")]
+    pub large_file_threshold_mb: u64,
+    /// Maximum number of large files kept in a scan report.
+    #[serde(default = "default_large_file_max_count")]
+    pub large_file_max_count: usize,
     /// Report what a cleanup would remove without touching the filesystem.
     #[serde(default)]
     pub dry_run: bool,
+}
+
+fn default_large_file_threshold_mb() -> u64 {
+    100
+}
+
+fn default_large_file_max_count() -> usize {
+    80
 }
 
 fn default_include_system_cleanup() -> bool {
@@ -109,7 +166,9 @@ impl Default for AppSettings {
         Self {
             scan_paths: default_scan_paths(),
             expert_mode: false,
-            soft_delete: true,
+            // Permanent deletion is the default: the tool's primary job is
+            // reclaiming space now. Soft delete stays opt-in via settings.
+            soft_delete: false,
             soft_delete_days: 7,
             include_agent_heuristics: true,
             include_system_cleanup: true,
@@ -124,6 +183,8 @@ impl Default for AppSettings {
             custom_rules: Vec::new(),
             scan_budget_ms: default_scan_budget_ms(),
             max_scan_depth: default_max_scan_depth(),
+            large_file_threshold_mb: default_large_file_threshold_mb(),
+            large_file_max_count: default_large_file_max_count(),
             dry_run: false,
         }
     }
@@ -207,6 +268,14 @@ fn migrate_settings(settings: &mut AppSettings) -> bool {
         settings.max_scan_depth = default_max_scan_depth();
     }
     settings.max_scan_depth = settings.max_scan_depth.min(32);
+    if settings.large_file_threshold_mb == 0 {
+        settings.large_file_threshold_mb = default_large_file_threshold_mb();
+    }
+    settings.large_file_threshold_mb = settings.large_file_threshold_mb.clamp(1, 1024);
+    if settings.large_file_max_count == 0 {
+        settings.large_file_max_count = default_large_file_max_count();
+    }
+    settings.large_file_max_count = settings.large_file_max_count.clamp(10, 1000);
     settings
         .exclude_paths
         .retain(|path| !path.as_os_str().is_empty());
@@ -367,10 +436,52 @@ mod tests {
     }
 
     #[test]
+    fn new_users_default_to_permanent_deletion() {
+        // The tool's primary job is reclaiming space immediately; soft delete
+        // is opt-in. Existing settings.json values are never overwritten by
+        // this default (serde only fills in missing fields).
+        assert!(!AppSettings::default().soft_delete);
+        let stored: AppSettings = serde_json::from_str(
+            r#"{"scan_paths":[],"soft_delete":true,"soft_delete_days":7,"expert_mode":false,"include_agent_heuristics":true,"auto_scan_weekly":false,"onboarding_done":false}"#,
+        )
+        .unwrap();
+        assert!(stored.soft_delete, "migration must not flip a saved choice");
+    }
+
+    #[test]
     fn custom_rules_reject_paths_and_duplicates() {
         let rules = parse_custom_rules("dist\nDIST\n# comment\n../etc\nnested/path\n");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].normalized(), "dist");
+    }
+
+    #[test]
+    fn custom_rules_accept_restricted_globs() {
+        let rules = parse_custom_rules("__snapshots__\n*.log\nbuild-*");
+        assert_eq!(rules.len(), 3);
+        assert!(custom_glob_matches(&rules[0].normalized(), "__snapshots__"));
+        assert!(custom_glob_matches(&rules[1].normalized(), "debug.log"));
+        assert!(custom_glob_matches(&rules[2].normalized(), "build-debug"));
+        assert!(!custom_glob_matches(&rules[1].normalized(), "debug.txt"));
+        // Path separators and traversal stay refused even with wildcards.
+        assert!(parse_custom_rules("**/node_modules\n..\nfoo?bar\n").len() == 1);
+    }
+
+    #[test]
+    fn large_file_settings_default_and_migration() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.large_file_threshold_mb, 100);
+        assert_eq!(settings.large_file_max_count, 80);
+
+        let mut legacy = AppSettings {
+            schema_version: 1,
+            large_file_threshold_mb: 0,
+            large_file_max_count: 0,
+            ..Default::default()
+        };
+        assert!(migrate_settings(&mut legacy));
+        assert_eq!(legacy.large_file_threshold_mb, 100);
+        assert_eq!(legacy.large_file_max_count, 80);
     }
 
     #[test]

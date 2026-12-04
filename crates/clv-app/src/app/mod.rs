@@ -18,6 +18,10 @@ use gpui_kit::component::{WindowExt, notification::Notification};
 use hud::ProgressHud;
 use state::{AppPage, AppStore};
 
+/// Opens from the sidebar brand mark. Kept as a constant so the click handler
+/// stays a one-liner and the target is easy to audit.
+const PRODUCT_SITE_URL: &str = "https://clv3000-plus.netlify.app/";
+
 pub struct ClvApp {
     store: Entity<AppStore>,
     progress_hud: Entity<ProgressHud>,
@@ -273,11 +277,8 @@ impl Render for ClvApp {
                     .bg(ui::sidebar_gradient())
                     .border_r_1()
                     .border_color(colors::panel_divider())
-                    .child(ui::sidebar_logo(window, cx, {
-                        let store = self.store.clone();
-                        move |_, _, cx| {
-                            store.update(cx, |s, cx| s.set_page(AppPage::Dashboard, cx));
-                        }
+                    .child(ui::sidebar_logo(window, cx, move |_, _, _| {
+                        let _ = open::that(PRODUCT_SITE_URL);
                     }))
                     .child(
                         div()
@@ -319,22 +320,6 @@ impl Render for ClvApp {
                                 cx,
                             ))
                             .child(self.nav_icon(
-                                "nav-startup",
-                                ui::NAV_STARTUP,
-                                i18n.nav_startup(),
-                                AppPage::Startup,
-                                window,
-                                cx,
-                            ))
-                            .child(self.nav_icon(
-                                "nav-process",
-                                ui::NAV_PROCESS,
-                                i18n.nav_process(),
-                                AppPage::Process,
-                                window,
-                                cx,
-                            ))
-                            .child(self.nav_icon(
                                 "nav-large-files",
                                 ui::NAV_LARGE_FILES,
                                 i18n.nav_large_files(),
@@ -347,6 +332,26 @@ impl Render for ClvApp {
                                 ui::NAV_APPS,
                                 i18n.nav_apps(),
                                 AppPage::Apps,
+                                window,
+                                cx,
+                            ))
+                            // Cleanup tools above; system tools below. The
+                            // divider makes the two groups legible without
+                            // adding another level of navigation.
+                            .child(div().w(px(28.)).h(px(1.)).bg(colors::panel_divider()))
+                            .child(self.nav_icon(
+                                "nav-startup",
+                                ui::NAV_STARTUP,
+                                i18n.nav_startup(),
+                                AppPage::Startup,
+                                window,
+                                cx,
+                            ))
+                            .child(self.nav_icon(
+                                "nav-process",
+                                ui::NAV_PROCESS,
+                                i18n.nav_process(),
+                                AppPage::Process,
                                 window,
                                 cx,
                             )),

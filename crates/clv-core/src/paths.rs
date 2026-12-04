@@ -473,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "windows")]
     fn installer_cache_matches_only_root_package_files() {
         let root = Path::new(r"C:\Windows\Installer");
         assert!(is_package_in_installer_root(
