@@ -14,6 +14,8 @@ pub enum TechStack {
     Ios,
     Flutter,
     Kmp,
+    Kotlin,
+    Harmony,
     Java,
     Python,
     DotNet,

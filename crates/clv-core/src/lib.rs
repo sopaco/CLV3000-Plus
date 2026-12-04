@@ -95,6 +95,56 @@ mod tests {
     }
 
     #[test]
+    fn scanner_recognizes_new_build_artifacts_with_project_markers() {
+        for (name, marker, artifact, stack) in [
+            ("rust", "Cargo.toml", "target", TechStack::Rust),
+            ("java", "pom.xml", "target", TechStack::Java),
+            ("kotlin", "settings.gradle.kts", "build", TechStack::Kotlin),
+            ("flutter", "pubspec.yaml", "build", TechStack::Flutter),
+            ("swiftpm", "Package.swift", ".build", TechStack::Ios),
+            (
+                "harmony",
+                "build-profile.json5",
+                ".hvigor",
+                TechStack::Harmony,
+            ),
+            (
+                "harmony-ohpm",
+                "oh-package.json5",
+                "oh_modules",
+                TechStack::Harmony,
+            ),
+            ("python", "pyproject.toml", "dist", TechStack::Python),
+            ("php", "composer.json", "var/cache", TechStack::Php),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join(name);
+            std::fs::create_dir_all(project.join(artifact)).unwrap();
+            std::fs::write(project.join(marker), "").unwrap();
+            std::fs::write(
+                project.join(artifact).join("payload"),
+                "x".repeat(1024 * 1024),
+            )
+            .unwrap();
+
+            let report = Scanner::new(isolated_settings(&project)).scan(|_| {});
+            let expected = project.join(artifact);
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|i| i.path == expected && i.stack == stack),
+                "{name}: expected {expected:?} as {stack:?}, got {:?}",
+                report
+                    .items
+                    .iter()
+                    .map(|i| (&i.path, i.stack))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn scanner_prunes_nested_cleanup_inside_matched_parent() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("web-app");

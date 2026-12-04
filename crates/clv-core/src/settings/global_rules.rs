@@ -574,6 +574,36 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     CleanupCategory::GlobalCache,
                     RuleDescription::R170,
                 ),
+                // Java/Kotlin Maven repository: already present on Windows,
+                // but the macOS branch had no equivalent.
+                CleanupRule::global(
+                    ".m2/repository",
+                    TechStack::Java,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R074,
+                ),
+                CleanupRule::global(
+                    "Library/Caches/CocoaPods",
+                    TechStack::Ios,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R209,
+                ),
+                CleanupRule::global(
+                    ".composer/cache",
+                    TechStack::Php,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R210,
+                ),
+                CleanupRule::global(
+                    ".ohpm/cache",
+                    TechStack::Harmony,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R211,
+                ),
                 CleanupRule::global(
                     ".npm/_logs",
                     TechStack::NodeWeb,
@@ -638,6 +668,10 @@ mod tests {
             ".cache/torch",
             "Library/Caches/pypoetry",
             ".cache/pypoetry",
+            ".m2/repository",
+            "Library/Caches/CocoaPods",
+            ".composer/cache",
+            ".ohpm/cache",
         ] {
             assert!(
                 paths.contains(&expected),

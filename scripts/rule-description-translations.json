@@ -192,5 +192,22 @@
   "Windows Installer 缓存中已被取代的补丁包，Windows 已记录更新的补丁": ["Superseded patch package in the Windows Installer cache; Windows records a newer patch", "Windows Installer キャッシュ内の置き換え済みパッチパッケージ。Windows はより新しいパッチを記録しています"],
   "HuggingFace 模型与数据集下载缓存，删除后需重新下载，不默认勾选": ["HuggingFace model and dataset download cache; deleting requires re-download and is never pre-selected", "HuggingFace のモデル・データセットのダウンロードキャッシュ。削除すると再ダウンロードが必要で、既定では選択されません"],
   "PyTorch 下载缓存，删除后需重新下载，不默认勾选": ["PyTorch download cache; deleting requires re-download and is never pre-selected", "PyTorch のダウンロードキャッシュ。削除すると再ダウンロードが必要で、既定では選択されません"],
-  "Poetry 包缓存，删除后可从包仓库重新下载": ["Poetry package cache; can be re-downloaded from the package index", "Poetry のパッケージキャッシュ。パッケージリポジトリから再ダウンロードできます"]
+  "Poetry 包缓存，删除后可从包仓库重新下载": ["Poetry package cache; can be re-downloaded from the package index", "Poetry のパッケージキャッシュ。パッケージリポジトリから再ダウンロードできます"],
+  "HarmonyOS Hvigor 构建缓存，可重新构建": ["HarmonyOS Hvigor build cache; rebuildable", "HarmonyOS Hvigor ビルドキャッシュ。再構築可能です"],
+  "HarmonyOS ohpm 依赖目录，可通过 ohpm install 恢复": ["HarmonyOS ohpm dependencies; restore with ohpm install", "HarmonyOS ohpm 依存ディレクトリ。ohpm install で復元できます"],
+  "HarmonyOS 项目构建输出目录": ["HarmonyOS project build output", "HarmonyOS プロジェクトのビルド出力ディレクトリ"],
+  "Kotlin 项目构建输出目录": ["Kotlin project build output", "Kotlin プロジェクトのビルド出力ディレクトリ"],
+  "Swift Package Manager 构建输出目录": ["Swift Package Manager build output", "Swift Package Manager のビルド出力ディレクトリ"],
+  "Swift Package Manager 工具缓存": ["Swift Package Manager tool cache", "Swift Package Manager のツールキャッシュ"],
+  "Java IntelliJ 编译输出目录": ["Java IntelliJ compiler output", "Java IntelliJ コンパイル出力ディレクトリ"],
+  "Flutter 项目构建输出目录": ["Flutter project build output", "Flutter プロジェクトのビルド出力ディレクトリ"],
+  "Android NDK/JNI 编译缓存": ["Android NDK/JNI build cache", "Android NDK/JNI ビルドキャッシュ"],
+  "PHP 框架缓存目录，可重新生成": ["PHP framework cache directory; regenerable", "PHP フレームワークのキャッシュディレクトリ。再生成可能です"],
+  "Python 项目构建输出目录": ["Python project build output", "Python プロジェクトのビルド出力ディレクトリ"],
+  "Nx 工作区本地计算缓存": ["Nx workspace local computation cache", "Nx ワークスペースのローカル計算キャッシュ"],
+  "前端历史依赖目录，可通过包管理器重新安装": ["Legacy frontend dependency directory; reinstall with a package manager", "レガシーなフロントエンド依存ディレクトリ。パッケージマネージャーで再インストールできます"],
+  "Carthage 构建输出，可通过 carthage build 重新生成": ["Carthage build output; regenerate with carthage build", "Carthage ビルド出力。carthage build で再生成できます"],
+  "CocoaPods 下载缓存（macOS），可通过 pod install 重新获取": ["CocoaPods download cache on macOS; refetch with pod install", "macOS 上の CocoaPods ダウンロードキャッシュ。pod install で再取得できます"],
+  "Composer 下载缓存，可通过 composer install 重新获取": ["Composer download cache; refetch with composer install", "Composer ダウンロードキャッシュ。composer install で再取得できます"],
+  "ohpm 下载缓存（鸿蒙），可通过 ohpm install 重新获取": ["ohpm download cache (HarmonyOS); refetch with ohpm install", "ohpm ダウンロードキャッシュ（HarmonyOS）。ohpm install で再取得できます"]
 }

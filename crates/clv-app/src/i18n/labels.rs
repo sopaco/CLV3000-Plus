@@ -32,6 +32,8 @@ pub fn tech_stack_label(lang: Language, stack: TechStack) -> &'static str {
         TechStack::Ios => "iOS",
         TechStack::Flutter => "Flutter",
         TechStack::Kmp => "KMP",
+        TechStack::Kotlin => "Kotlin",
+        TechStack::Harmony => "HarmonyOS",
         TechStack::Java => "Java",
         TechStack::Python => "Python",
         TechStack::DotNet => ".NET",
