@@ -6,7 +6,11 @@ use crate::prelude::*;
 use crate::theme::{colors, corner, corner_md, corner_sm};
 use crate::ui::icons::*;
 use gpui_kit::component::{Icon, IconName, progress::Progress};
-use gpui_kit::{Hsla, img, linear_color_stop, linear_gradient};
+use gpui_kit::{
+    Animation, AnimationExt, Hsla, Transformation, ease_out_quint, img, linear_color_stop,
+    linear_gradient, point, size, svg,
+};
+use std::time::Duration;
 
 // ── Gradients & atmosphere ───────────────────────────────────────────────────
 
@@ -56,14 +60,118 @@ fn glow_orb(size: f32, color: Hsla, top: f32, right: f32) -> Div {
         .bg(color.opacity(0.22))
 }
 
-fn glow_orb_left(size: f32, color: Hsla, bottom: f32, left: f32) -> Div {
-    div()
-        .absolute()
-        .bottom(px(bottom))
-        .left(px(left))
-        .size(px(size))
-        .rounded_full()
-        .bg(color.opacity(0.16))
+/// Quick fly-in at mount, then the orbs settle into a slow breathing loop.
+const HERO_ORB_ENTRANCE: Duration = Duration::from_millis(1_440);
+/// The orbs start at this fraction of their final size while flying in.
+const HERO_ORB_START_SCALE: f32 = 0.45;
+
+/// A plain white disc. The orb color is applied as the sprite's text color, so
+/// this single tiny asset covers every orb.
+const ORB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="50" fill="#FFFFFF"/></svg>"##;
+
+/// `0` at `t == 0` with zero velocity, peaking at `1` in the middle of the
+/// cycle. Starting and ending at zero lets the looping animation take over from
+/// the entrance animation without a jump or a jerk.
+fn orb_swell(t: f32) -> f32 {
+    (1.0 - (t * std::f32::consts::TAU).cos()) * 0.5
+}
+
+/// `0` at `t == 0` on both axes, tracing one smooth loop per cycle and
+/// returning to the anchor at `t == 1`.
+///
+/// A single frequency keeps the direction of travel continuous: the orb never
+/// doubles back or crosses its own path, which a two-frequency figure-eight
+/// would do and which reads as a tiny shudder on a slow decorative drift.
+fn orb_orbit(t: f32) -> (f32, f32) {
+    let angle = t * std::f32::consts::TAU;
+    (angle.sin(), 1.0 - angle.cos())
+}
+
+/// Very slight hue/saturation/lightness drift so the decorative orbs change
+/// color instead of only fading.
+fn orb_tint(base: Hsla, amount: f32) -> Hsla {
+    Hsla {
+        h: (base.h + 0.012 * amount).rem_euclid(1.),
+        s: (base.s + 0.02 * amount).clamp(0., 1.),
+        l: (base.l + 0.035 * amount).clamp(0., 1.),
+        a: base.a,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OrbCorner {
+    TopRight,
+    BottomLeft,
+}
+
+/// A decorative background orb: a quick entrance, then a slow breathing loop.
+///
+/// The orb's position and size stay fixed in the layout tree and the animation
+/// only moves the painted sprite through an SVG transformation. GPUI snaps
+/// layout geometry to whole device pixels, so animating `top`/`size` makes a
+/// slow drift step one pixel at a time; a paint-time transform keeps every
+/// intermediate position, so the motion stays smooth.
+#[allow(clippy::too_many_arguments)]
+fn hero_orb(
+    id: &'static str,
+    diameter: f32,
+    color: Hsla,
+    corner: OrbCorner,
+    anchor: (f32, f32),
+    entrance_duration: Duration,
+    entrance: (f32, f32),
+    period: Duration,
+    grow: f32,
+    drift: (f32, f32),
+) -> impl IntoElement {
+    let orb = match corner {
+        OrbCorner::TopRight => svg().absolute().top(px(anchor.0)).right(px(anchor.1)),
+        OrbCorner::BottomLeft => svg().absolute().bottom(px(anchor.0)).left(px(anchor.1)),
+    }
+    .data(ORB_SVG)
+    .w(px(diameter))
+    .h(px(diameter))
+    .text_color(color);
+
+    orb.with_animations(
+        id,
+        vec![
+            Animation::new(entrance_duration).with_easing(ease_out_quint()),
+            Animation::new(period).repeat(),
+        ],
+        move |el, animation_ix, t| {
+            let (offset, scale, alpha, tint) = if animation_ix == 0 {
+                // Fly in from just outside the banner: most of the distance is
+                // covered in the first few hundred milliseconds.
+                let remaining = 1.0 - t;
+                (
+                    point(px(entrance.0 * remaining), px(entrance.1 * remaining)),
+                    HERO_ORB_START_SCALE + (1.0 - HERO_ORB_START_SCALE) * t,
+                    t,
+                    remaining * 0.4,
+                )
+            } else {
+                let swell = orb_swell(t);
+                let (ox, oy) = orb_orbit(t);
+                (
+                    point(px(ox * drift.0), px(oy * drift.1)),
+                    1.0 + grow * swell,
+                    1.0 - 0.06 * swell,
+                    swell,
+                )
+            };
+
+            el.with_transformation(
+                Transformation::default()
+                    .with_scaling(size(scale, scale))
+                    .with_translation(offset),
+            )
+            .text_color(Hsla {
+                a: (color.a * alpha).clamp(0., 1.),
+                ..orb_tint(color, tint)
+            })
+        },
+    )
 }
 
 pub fn glass_card() -> Div {
@@ -284,9 +392,42 @@ pub fn hero_banner(
         .overflow_hidden()
         .bg(hero_gradient())
         .shadow_lg()
-        .child(glow_orb(200., colors::accent_cyan(), -50., -30.))
-        .child(glow_orb(140., colors::from_hex(0xa78bfa), 30., 60.))
-        .child(glow_orb_left(100., colors::accent_blue(), -20., -30.))
+        .child(hero_orb(
+            "hero-orb-cyan",
+            200.,
+            colors::accent_cyan().opacity(0.22),
+            OrbCorner::TopRight,
+            (-50., -30.),
+            HERO_ORB_ENTRANCE,
+            (120., -96.),
+            Duration::from_millis(18_000),
+            0.06,
+            (8., 4.5),
+        ))
+        .child(hero_orb(
+            "hero-orb-violet",
+            140.,
+            colors::from_hex(0xa78bfa).opacity(0.22),
+            OrbCorner::TopRight,
+            (30., 60.),
+            HERO_ORB_ENTRANCE + Duration::from_millis(224),
+            (76., -76.),
+            Duration::from_millis(22_000),
+            0.07,
+            (-6., 5.),
+        ))
+        .child(hero_orb(
+            "hero-orb-blue",
+            100.,
+            colors::accent_blue().opacity(0.16),
+            OrbCorner::BottomLeft,
+            (-20., -30.),
+            HERO_ORB_ENTRANCE + Duration::from_millis(448),
+            (-88., 78.),
+            Duration::from_millis(20_000),
+            0.08,
+            (6., -4.),
+        ))
         .child(
             div().px_8().py_7().child(
                 h_flex()
