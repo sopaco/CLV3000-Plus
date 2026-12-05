@@ -113,9 +113,7 @@ impl Render for AppsView {
         let show_stray_links = store_ref.show_stray_links;
         let selected_app_id = store_ref.selected_app_id.clone();
         let cleaning = store_ref.cleaning;
-        // Global apps-view selection (all apps + stray links), used by the
-        // "clean all checked residue" CTA and its size/count label.
-        let app_selected_count = store_ref.app_selected_count();
+        let app_uninstalling = store_ref.app_uninstalling;
 
         let rows = self.visible_rows(report.as_ref(), lang);
         let has_content = report
@@ -139,6 +137,14 @@ impl Render for AppsView {
                 .map(|a| RowKey::App(a.id.clone()))
                 .unwrap_or(RowKey::StrayLinks)
         };
+        // The one-click CTA always acts on the app shown in the detail pane.
+        let uninstall_app = match (&report, &selected_key) {
+            (Some(report), RowKey::App(id)) => report.apps.iter().find(|a| &a.id == id).cloned(),
+            _ => None,
+        };
+        let can_uninstall = uninstall_app
+            .as_ref()
+            .is_some_and(|a| a.uninstall_string.is_some());
         let store = self.store.clone();
         let scroll_handle = self.scroll_handle.clone();
 
@@ -238,17 +244,25 @@ impl Render for AppsView {
                                     })
                                     .child(
                                         ui::std_button(
-                                            Button::new("apps-clean-all")
-                                                .label(i18n.app_clean_all_selected())
+                                            Button::new("apps-uninstall-clean")
+                                                .label(i18n.app_uninstall_and_clean_cta())
                                                 .danger(),
                                         )
-                                        .disabled(app_selected_count == 0 || scanning || cleaning)
+                                        .disabled(
+                                            !can_uninstall
+                                                || scanning
+                                                || cleaning
+                                                || app_uninstalling,
+                                        )
                                         .on_click({
                                             let store = store.clone();
+                                            let app = uninstall_app.clone();
                                             move |_, window, cx| {
-                                                confirm_clean_all_selected(
-                                                    &i18n, window, cx, &store,
-                                                );
+                                                if let Some(app) = app.clone() {
+                                                    confirm_uninstall_and_clean(
+                                                        &i18n, &app, window, cx, &store,
+                                                    );
+                                                }
                                             }
                                         }),
                                     )
@@ -264,7 +278,7 @@ impl Render for AppsView {
                                             true,
                                             cx,
                                         )
-                                        .disabled(scanning)
+                                        .disabled(scanning || app_uninstalling)
                                         .on_click({
                                             let store = store.clone();
                                             move |_, _, cx| {
@@ -390,6 +404,7 @@ impl AppsView {
     ) -> AnyElement {
         let store = self.store.clone();
         let selected_items = self.store.read(cx).selected_app_items(app);
+        let app_uninstalling = self.store.read(cx).app_uninstalling;
         let selected_bytes: u64 = selected_items.iter().map(|i| i.size_bytes).sum();
         let binary_included =
             app.app_path.is_some() && !app.is_running && app.risk != RiskLevel::Protected;
@@ -528,7 +543,8 @@ impl AppsView {
                                                 s.run_app_uninstaller(app, cx);
                                             });
                                         }
-                                    }),
+                                    })
+                                    .disabled(app_uninstalling),
                                 )
                             })
                             .child(
@@ -543,7 +559,7 @@ impl AppsView {
                                     true,
                                     cx,
                                 )
-                                .disabled(!cta_enabled)
+                                .disabled(!cta_enabled || app_uninstalling)
                                 .on_click({
                                     let store = store.clone();
                                     let app = app.clone();
@@ -1326,25 +1342,29 @@ fn confirm_items_cleanup(
     });
 }
 
-/// Confirm cleaning *every* checked residue / stray link in the apps view,
-/// not just the currently shown app. Wired to `cleanup_all_selected_app_items`.
-fn confirm_clean_all_selected(
+/// Confirm the merged "run uninstaller → clean associated residue" action for
+/// the app currently shown in the detail pane.
+fn confirm_uninstall_and_clean(
     i18n: &I18n,
+    app: &AppEntry,
     window: &mut Window,
     cx: &mut App,
     store: &Entity<AppStore>,
 ) {
-    let count = store.read(cx).app_selected_count();
-    let bytes = store.read(cx).app_selected_bytes();
-    if count == 0 {
-        return;
-    }
-    let title = i18n.app_confirm_clean_all_title();
-    let mut body = i18n.app_confirm_clean_all_body(count, &format_bytes(bytes));
+    let residue = store.read(cx).uninstall_cleanup_items(app);
+    let bytes: u64 = residue.iter().map(|i| i.size_bytes).sum();
+    let title = i18n.app_confirm_uninstall_and_clean_title();
+    let mut body =
+        i18n.app_confirm_uninstall_and_clean_body(&app.name, residue.len(), &format_bytes(bytes));
     let dry_run = store.read(cx).settings.dry_run;
     if dry_run {
         body.push_str("\n\n");
         body.push_str(i18n.dry_run_banner());
+    }
+    let elevation_count = store.read(cx).elevation_required_count(&residue);
+    if elevation_count > 0 {
+        body.push_str("\n\n");
+        body.push_str(&i18n.cleanup_elevation_required(elevation_count));
     }
     let ok_text = if dry_run {
         i18n.cleanup_ok_dry_run()
@@ -1352,9 +1372,14 @@ fn confirm_clean_all_selected(
         i18n.dialog_ok()
     };
     let cancel_text = i18n.dialog_cancel();
+    let app = app.clone();
     let store_confirm = store.clone();
 
     window.open_alert_dialog(cx, move |alert, _, _| {
+        // The builder is `Fn` (may run more than once); clone captured values
+        // here so `.on_ok` can take ownership.
+        let app = app.clone();
+        let residue = residue.clone();
         let store_confirm = store_confirm.clone();
         alert
             .title(title)
@@ -1372,7 +1397,7 @@ fn confirm_clean_all_selected(
             )
             .on_ok(move |_, _, cx| {
                 store_confirm.update(cx, |s, cx| {
-                    s.cleanup_all_selected_app_items(cx);
+                    s.uninstall_and_clean_app(app.clone(), residue.clone(), cx);
                 });
                 true
             })

@@ -2963,32 +2963,60 @@ impl I18n {
         self.t("取消扫描", "Cancel scan", "スキャンを中止")
     }
 
-    pub fn app_clean_all_selected(&self) -> &'static str {
+    pub fn app_uninstall_and_clean_cta(&self) -> &'static str {
         self.t(
-            "清理全部已勾选残留",
-            "Clean all checked residue",
-            "選択済みの残留をすべて削除",
+            "一键卸载并清理",
+            "Uninstall & Clean",
+            "アンインストールして一括削除",
         )
     }
 
-    pub fn app_confirm_clean_all_title(&self) -> &'static str {
+    pub fn app_confirm_uninstall_and_clean_title(&self) -> &'static str {
         self.t(
-            "清理全部已勾选残留？",
-            "Clean all checked residue?",
-            "選択済みの残留をすべて削除しますか？",
+            "一键卸载并清理？",
+            "Uninstall and clean in one click?",
+            "ワンクリックでアンインストールと削除しますか？",
         )
     }
 
-    pub fn app_confirm_clean_all_body(&self, count: usize, bytes: &str) -> String {
+    pub fn app_confirm_uninstall_and_clean_body(
+        &self,
+        name: &str,
+        count: usize,
+        bytes: &str,
+    ) -> String {
+        match (self.lang, count) {
+            (Language::Zh, 0) => {
+                format!("将运行「{name}」的官方卸载器；卸载成功后自动重新扫描残留。")
+            }
+            (Language::Zh, count) => format!(
+                "将先运行「{name}」的官方卸载器；卸载成功后自动勾选并清理 {count} 项关联残留（{bytes}），移入回收区，可在设置中恢复。"
+            ),
+            (Language::En, 0) => format!(
+                "This will run the official uninstaller for “{name}” and rescan residue once it succeeds."
+            ),
+            (Language::En, count) => format!(
+                "This will run the official uninstaller for “{name}”. Once it succeeds, {count} related residue items ({bytes}) will be checked and cleaned automatically (moved to the recycle area); you can restore them in Settings."
+            ),
+            (Language::Ja, 0) => format!(
+                "「{name}」の公式アンインストーラーを実行し、成功後に残留を再スキャンします。"
+            ),
+            (Language::Ja, count) => format!(
+                "「{name}」の公式アンインストーラーを実行します。成功後、関連する残留 {count} 件（{bytes}）を自動的に選択してゴミ箱へ移動します。設定から復元できます。"
+            ),
+        }
+    }
+
+    pub fn app_uninstaller_cleanup_skipped(&self, code: i32) -> String {
         match self.lang {
             Language::Zh => {
-                format!("将把所有已勾选的 {count} 项残留（{bytes}）移入回收区，可在设置中恢复。")
+                format!("卸载器未成功完成（代码 {code}），已跳过自动清理。")
             }
             Language::En => format!(
-                "Move all {count} checked residue items ({bytes}) to the recycle area. You can restore them in Settings."
+                "The uninstaller did not finish successfully (code {code}); automatic cleanup was skipped."
             ),
             Language::Ja => format!(
-                "選択済みの残留 {count} 件（{bytes}）をすべてゴミ箱へ移動します。設定から復元できます。"
+                "アンインストーラーが正常に完了しませんでした（コード {code}）。自動削除はスキップされました。"
             ),
         }
     }

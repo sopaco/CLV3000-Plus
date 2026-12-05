@@ -7,8 +7,8 @@ use crate::services::{
 };
 use chrono::Utc;
 use clv_core::{
-    AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, Language, RiskLevel,
-    ScanItem, ScanReport, TrashedEntry, TrashedEntryKind, UiSession, cross_volume_bytes,
+    AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, Language, MatchQuality,
+    RiskLevel, ScanItem, ScanReport, TrashedEntry, TrashedEntryKind, UiSession, cross_volume_bytes,
     default_selected_item_ids, detect_agent_projects, diagnostics_dir, format_bytes,
     item_cleanup_bucket, load_last_app_scan, load_last_scan, load_ui_session, purge_all_trash,
     purge_old_trash, resolve_language, restore_trashed, rule_description_matches_query,
@@ -235,6 +235,10 @@ pub struct AppStore {
     /// figures never absorb app-residue bytes.
     pub app_report: Option<AppScanReport>,
     pub app_scanning: bool,
+    /// An official uninstaller is running (or the one-click flow is waiting
+    /// for it). While set, scan / clean / uninstall actions stay disabled so
+    /// the post-uninstall cleanup cannot race a second click.
+    pub app_uninstalling: bool,
     pub app_scan_current_path: Option<String>,
     pub app_scan_apps_found: usize,
     /// App id shown in the detail pane.
@@ -386,6 +390,7 @@ impl AppStore {
             scan_reminder_days: scan_reminder,
             app_report,
             app_scanning: false,
+            app_uninstalling: false,
             app_scan_current_path: None,
             app_scan_apps_found: 0,
             selected_app_id: None,
@@ -499,13 +504,6 @@ impl AppStore {
             self.status_message = Some(self.i18n().settings_save_failed(&e.to_string()));
         }
         cx.notify();
-    }
-
-    /// Clean every checked residue / stray link in the apps view, not only
-    /// the residues of the currently selected application.
-    pub fn cleanup_all_selected_app_items(&mut self, cx: &mut Context<Self>) -> bool {
-        let items = self.all_app_selected_items();
-        self.start_cleanup(items, cx)
     }
 
     /// Restore the most recent recycle-area entries in one step. Deliberately
@@ -1180,7 +1178,7 @@ impl AppStore {
         if self.app_scanning {
             return;
         }
-        if self.scanning || self.cleaning {
+        if self.scanning || self.cleaning || self.app_uninstalling {
             self.status_message = Some(self.i18n().busy_please_wait().into());
             cx.notify();
             return;
@@ -1369,15 +1367,11 @@ impl AppStore {
             .sum()
     }
 
-    pub fn app_selected_count(&self) -> usize {
-        self.all_app_selected_items().len()
-    }
-
     pub fn start_scan(&mut self, cx: &mut Context<Self>) {
         // One global busy gate. A scan started while cleanup is running used to
         // overwrite `last_report` and rebuild the selection, erasing the
         // reconciliation the cleanup had just performed.
-        if self.cleaning || self.app_scanning {
+        if self.cleaning || self.app_scanning || self.app_uninstalling {
             self.status_message = Some(self.i18n().busy_please_wait().into());
             cx.notify();
             return;
@@ -1585,7 +1579,7 @@ impl AppStore {
         if self.cleaning {
             return false;
         }
-        if self.scanning || self.app_scanning {
+        if self.scanning || self.app_scanning || self.app_uninstalling {
             self.status_message = Some(self.i18n().busy_please_wait().into());
             cx.notify();
             return false;
@@ -1811,6 +1805,28 @@ impl AppStore {
         self.start_cleanup(items, cx)
     }
 
+    /// Residue the one-click uninstall flow auto-checks and cleans: every
+    /// visible, non-protected related item of `app`. Fuzzy matches stay out
+    /// unless expert mode is on (they are hidden in the normal UI). Bundles are
+    /// deliberately excluded — the official uninstaller owns those.
+    pub fn uninstall_cleanup_items(&self, app: &AppEntry) -> Vec<ScanItem> {
+        app.related_items
+            .iter()
+            .filter(|related| related.item.risk != RiskLevel::Protected)
+            .filter(|related| self.settings.expert_mode || related.quality != MatchQuality::Fuzzy)
+            .map(|related| related.item.clone())
+            .collect()
+    }
+
+    fn uninstall_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if !(self.app_uninstalling || self.cleaning || self.app_scanning || self.scanning) {
+            return false;
+        }
+        self.status_message = Some(self.i18n().busy_please_wait().into());
+        cx.notify();
+        true
+    }
+
     /// Windows uninstall orchestration (Revo-style three stages): run the
     /// official uninstaller, wait for it to exit, then rescan residue so the
     /// user can clean what the uninstaller left behind. The button is only
@@ -1819,6 +1835,10 @@ impl AppStore {
         let Some(command) = app.uninstall_string.clone() else {
             return;
         };
+        if self.uninstall_busy(cx) {
+            return;
+        }
+        self.app_uninstalling = true;
         self.status_message = Some(self.i18n().app_uninstaller_running(&app.name));
         cx.notify();
         cx.spawn(async move |weak, cx| {
@@ -1826,11 +1846,72 @@ impl AppStore {
                 .background_spawn(async move { clv_platform::run_uninstaller(&command) })
                 .await;
             weak.update(cx, |store, cx| {
+                store.app_uninstalling = false;
                 match result {
                     Ok(code) => {
                         store.status_message = Some(store.i18n().app_uninstaller_finished(code));
                         // Stage 3: rescan residue after the uninstaller exits.
                         store.start_app_scan(cx);
+                    }
+                    Err(error) => {
+                        store.status_message =
+                            Some(store.i18n().app_uninstaller_failed(&error.to_string()));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// One-click uninstall: run the official uninstaller, then — only when it
+    /// reports success — auto-check every associated residue item and move it
+    /// to the recycle area. A failed/cancelled uninstaller leaves the residue
+    /// alone (but still auto-checked, ready for a manual fallback).
+    pub fn uninstall_and_clean_app(
+        &mut self,
+        app: AppEntry,
+        residue: Vec<ScanItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(command) = app.uninstall_string.clone() else {
+            return;
+        };
+        if self.uninstall_busy(cx) {
+            return;
+        }
+        // Auto-check the associated residue so the UI shows exactly what the
+        // one-click flow will clean.
+        for item in &residue {
+            self.set_app_item_selected(&item.id, true);
+        }
+        let name = app.name.clone();
+        self.app_uninstalling = true;
+        self.status_message = Some(self.i18n().app_uninstaller_running(&name));
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_spawn(async move { clv_platform::run_uninstaller(&command) })
+                .await;
+            weak.update(cx, |store, cx| {
+                store.app_uninstalling = false;
+                match result {
+                    Ok(code) if uninstaller_succeeded(code) => {
+                        if residue.is_empty() {
+                            store.status_message =
+                                Some(store.i18n().app_uninstaller_finished(code));
+                            store.start_app_scan(cx);
+                        } else {
+                            // Same safe cleanup pipeline as the manual CTA; its
+                            // completion handler reconciles the apps report and
+                            // demotes a removed bundle to residue-only.
+                            store.start_cleanup(residue, cx);
+                        }
+                    }
+                    Ok(code) => {
+                        store.status_message =
+                            Some(store.i18n().app_uninstaller_cleanup_skipped(code));
                     }
                     Err(error) => {
                         store.status_message =
@@ -1858,6 +1939,14 @@ impl AppStore {
         let _ = save_settings(&self.settings);
         self.set_page(AppPage::Dashboard, cx);
     }
+}
+
+/// Windows uninstaller exit codes that count as success: 0, plus the MSI
+/// reboot-required codes 1641 (`ERROR_SUCCESS_REBOOT_INITIATED`) and 3010
+/// (`ERROR_SUCCESS_REBOOT_REQUIRED`). Treating those as failure would skip the
+/// post-uninstall cleanup even though the app was removed.
+fn uninstaller_succeeded(code: i32) -> bool {
+    matches!(code, 0 | 1641 | 3010)
 }
 
 fn item_matches_query(item: &ScanItem, query: &str) -> bool {
@@ -1910,6 +1999,18 @@ mod tests {
             description: RuleDescription::R001,
             project_root: None,
             last_modified: None,
+        }
+    }
+
+    /// MSI uninstallers commonly return reboot-required codes even when the
+    /// uninstall itself succeeded; the one-click flow must still clean.
+    #[test]
+    fn uninstaller_success_includes_msi_reboot_codes() {
+        for code in [0, 1641, 3010] {
+            assert!(uninstaller_succeeded(code), "code {code} should succeed");
+        }
+        for code in [1, 2, 1602, 1603] {
+            assert!(!uninstaller_succeeded(code), "code {code} should fail");
         }
     }
 
