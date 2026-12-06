@@ -225,6 +225,11 @@ pub enum RuleDescription {
     R216,
     R217,
     R218,
+    R219,
+    R220,
+    R221,
+    R222,
+    R223,
 }
 
 impl RuleDescription {
@@ -447,6 +452,11 @@ impl RuleDescription {
         Self::R216,
         Self::R217,
         Self::R218,
+        Self::R219,
+        Self::R220,
+        Self::R221,
+        Self::R222,
+        Self::R223,
     ];
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -670,6 +680,11 @@ impl RuleDescription {
             R216 => tr(lang, "卷上的大型文件，请确认用途后再处理，部分为系统文件需要专用工具", "Large file on the volume; review its purpose before acting, some are system files needing dedicated tools", "ボリューム上の大きなファイル。用途を確認してから対処してください。システムファイルは専用ツールが必要です"),
             R217 => tr(lang, "应用自动更新器缓存，更新完成后可安全删除", "Application auto-updater cache; safe to remove after the update completes", "アプリの自動アップデーター キャッシュ。更新完了後は安全に削除できます"),
             R218 => tr(lang, "归档/解压测试的临时产物目录，确认属于测试残留后可删除", "Temporary artifact directory from archive/extraction tests; remove once confirmed as test residue", "アーカイブ／展開テストの一時成果物ディレクトリ。テスト残骸と確認できたら削除できます"),
+            R219 => tr(lang, "Linux 系统临时目录（/tmp），临时文件可清理，不默认勾选", "Linux system temp directory (/tmp); temporary files can be cleaned, never pre-selected", "Linux のシステム一時ディレクトリ（/tmp）。一時ファイルは削除できますが、既定では選択されません"),
+            R220 => tr(lang, "桌面缩略图缓存，删除后桌面环境会自动重建", "Desktop thumbnail cache; the desktop environment rebuilds it automatically", "デスクトップのサムネイルキャッシュ。デスクトップ環境が自動的に再構築します"),
+            R221 => tr(lang, "Playwright 浏览器下载缓存，删除后需重新下载", "Playwright browser download cache; deleting requires re-downloading", "Playwright のブラウザーダウンロードキャッシュ。削除すると再ダウンロードが必要です"),
+            R222 => tr(lang, "Electron 安装包下载缓存，删除后需重新下载", "Electron installer download cache; deleting requires re-downloading", "Electron のインストーラーダウンロードキャッシュ。削除すると再ダウンロードが必要です"),
+            R223 => tr(lang, "Linux 上 pnpm 全局存储，删除后项目需重新安装依赖", "pnpm global store on Linux; projects must reinstall dependencies after deletion", "Linux 上の pnpm グローバルストア。削除後はプロジェクトで依存関係を再インストールする必要があります"),
         }
     }
 }

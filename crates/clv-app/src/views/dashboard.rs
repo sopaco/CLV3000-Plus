@@ -306,22 +306,27 @@ impl Render for DashboardView {
                                     }
                                 },
                             ))
-                            .child(ui::quick_tile(
-                                "tile-startup",
-                                i18n.startup_items(),
-                                startup_value.clone(),
-                                i18n.manage_startup(),
-                                colors::warn_orange(),
-                                &tile_focus[4],
-                                {
-                                    let store = store_entity.clone();
-                                    move |_, _, cx| {
-                                        store.update(cx, |s, cx| {
-                                            s.set_page(AppPage::Startup, cx);
-                                        });
-                                    }
+                            .when(
+                                cfg!(any(target_os = "macos", target_os = "windows")),
+                                |this| {
+                                    this.child(ui::quick_tile(
+                                        "tile-startup",
+                                        i18n.startup_items(),
+                                        startup_value.clone(),
+                                        i18n.manage_startup(),
+                                        colors::warn_orange(),
+                                        &tile_focus[4],
+                                        {
+                                            let store = store_entity.clone();
+                                            move |_, _, cx| {
+                                                store.update(cx, |s, cx| {
+                                                    s.set_page(AppPage::Startup, cx);
+                                                });
+                                            }
+                                        },
+                                    ))
                                 },
-                            )),
+                            ),
                     )
                     .child(system_status_card(
                         disk_pct,

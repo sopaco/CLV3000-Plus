@@ -349,7 +349,7 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
         });
         RULES.as_slice()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         static RULES: LazyLock<Vec<CleanupRule>> = LazyLock::new(|| {
             vec![
@@ -645,6 +645,224 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
         });
         RULES.as_slice()
     }
+    // Linux keeps user data and caches in XDG directories, so the macOS
+    // `Library/...` table cannot be reused. The `~/.cache` entries mirror the
+    // fixed cache families, while the broad whole-`~/.cache` rule is
+    // deliberately omitted: `system_caches` enumerates its children one by
+    // one instead of offering a single unsafe target.
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        static RULES: LazyLock<Vec<CleanupRule>> = LazyLock::new(|| {
+            vec![
+                // --- Rust / Python toolchains ---
+                CleanupRule::global(
+                    ".cargo/registry/cache",
+                    TechStack::Rust,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R060,
+                ),
+                CleanupRule::global(
+                    ".cargo/git",
+                    TechStack::Rust,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R061,
+                ),
+                CleanupRule::global(
+                    ".cargo/registry/index",
+                    TechStack::Rust,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R062,
+                ),
+                CleanupRule::global(
+                    ".rustup/toolchains",
+                    TechStack::Rust,
+                    RiskLevel::Protected,
+                    CleanupCategory::Toolchain,
+                    RuleDescription::R063,
+                ),
+                CleanupRule::global(
+                    ".pyenv/versions",
+                    TechStack::Python,
+                    RiskLevel::Protected,
+                    CleanupCategory::Toolchain,
+                    RuleDescription::R064,
+                ),
+                // --- Node / Web ---
+                CleanupRule::global(
+                    ".npm/_cacache",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R065,
+                ),
+                CleanupRule::global(
+                    ".npm/_logs",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::Logs,
+                    RuleDescription::R171,
+                ),
+                CleanupRule::global(
+                    ".bun/install/cache",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R070,
+                ),
+                CleanupRule::global(
+                    ".cache/yarn",
+                    TechStack::NodeWeb,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R068,
+                ),
+                CleanupRule::global(
+                    ".local/share/pnpm/store",
+                    TechStack::NodeWeb,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R223,
+                ),
+                // --- Java / Android / .NET / Flutter ---
+                CleanupRule::global(
+                    ".gradle/caches",
+                    TechStack::Android,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R072,
+                ),
+                CleanupRule::global(
+                    ".gradle/wrapper/dists",
+                    TechStack::Android,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R170,
+                ),
+                CleanupRule::global(
+                    ".m2/repository",
+                    TechStack::Java,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R074,
+                ),
+                CleanupRule::global(
+                    ".nuget/packages",
+                    TechStack::DotNet,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R077,
+                ),
+                CleanupRule::global(
+                    ".pub-cache",
+                    TechStack::Flutter,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R078,
+                ),
+                // --- Python caches under the XDG cache root ---
+                CleanupRule::global(
+                    ".cache/uv",
+                    TechStack::Python,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R075,
+                ),
+                CleanupRule::global(
+                    ".cache/pip",
+                    TechStack::Python,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R076,
+                ),
+                CleanupRule::global(
+                    ".cache/pypoetry",
+                    TechStack::Python,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R194,
+                ),
+                CleanupRule::global(
+                    ".cache/huggingface",
+                    TechStack::Python,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R192,
+                ),
+                CleanupRule::global(
+                    ".cache/torch",
+                    TechStack::Python,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R193,
+                ),
+                // --- Go / PHP / Harmony ---
+                CleanupRule::global(
+                    ".cache/go-build",
+                    TechStack::Go,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R080,
+                ),
+                CleanupRule::global(
+                    "go/pkg/mod",
+                    TechStack::Go,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R081,
+                ),
+                CleanupRule::global(
+                    ".composer/cache",
+                    TechStack::Php,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R210,
+                ),
+                CleanupRule::global(
+                    ".ohpm/cache",
+                    TechStack::Harmony,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R211,
+                ),
+                // --- Desktop / tool download caches ---
+                CleanupRule::global(
+                    ".cache/thumbnails",
+                    TechStack::System,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R220,
+                ),
+                CleanupRule::global(
+                    ".cache/ms-playwright",
+                    TechStack::NodeWeb,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R221,
+                ),
+                CleanupRule::global(
+                    ".cache/electron",
+                    TechStack::Other,
+                    RiskLevel::Caution,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R222,
+                ),
+                // The scanner replaces this whole-tree item with per-child
+                // hotspots (`temp_hotspots`), so `/tmp` itself is never a
+                // single cleanup target.
+                CleanupRule::global(
+                    "$TEMP",
+                    TechStack::System,
+                    RiskLevel::Caution,
+                    CleanupCategory::SystemTemp,
+                    RuleDescription::R219,
+                ),
+            ]
+        });
+        RULES.as_slice()
+    }
 }
 
 #[cfg(test)]
@@ -658,7 +876,7 @@ mod tests {
         assert!(rules.iter().all(|r| r.global && !r.relative.is_empty()));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_global_rules_include_vscode_and_new_cache_families() {
         let paths: Vec<&str> = global_cache_rules().iter().map(|r| r.relative).collect();
@@ -686,6 +904,36 @@ mod tests {
                 "missing macOS global rule: {expected}"
             );
         }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[test]
+    fn linux_global_rules_use_xdg_cache_layout() {
+        let paths: Vec<&str> = global_cache_rules().iter().map(|r| r.relative).collect();
+        for expected in [
+            ".cache/pip",
+            ".cache/uv",
+            ".cache/pypoetry",
+            ".cache/huggingface",
+            ".cache/torch",
+            ".cache/go-build",
+            ".cache/thumbnails",
+            ".cache/yarn",
+            ".local/share/pnpm/store",
+            ".m2/repository",
+            ".gradle/wrapper/dists",
+            "$TEMP",
+        ] {
+            assert!(
+                paths.contains(&expected),
+                "missing Linux global rule: {expected}"
+            );
+        }
+        // The macOS layout must not leak into the Linux table: a broad
+        // `Library/Caches` path would never resolve on this host.
+        assert!(!paths.iter().any(|p| p.starts_with("Library/")));
+        // `~/.cache` is enumerated child by child, not as one target.
+        assert!(!paths.contains(&".cache"));
     }
 
     #[cfg(target_os = "windows")]

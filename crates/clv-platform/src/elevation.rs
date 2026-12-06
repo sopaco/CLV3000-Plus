@@ -9,8 +9,9 @@
 //!   approve a UAC prompt.
 //!
 //! Keeping them in one module means the installer cache and registry cleanup
-//! agree on what "elevated" means. Non-Windows builds have no UAC gate and
-//! report `true`, so callers never offer a meaningless elevation flow there.
+//! agree on what "elevated" means. macOS has no UAC gate and reports `true`,
+//! so callers never offer a meaningless elevation flow there. Linux reports
+//! the real effective UID because cleanup can only be retried as root.
 
 /// True when the current process runs with an elevated (administrator) token.
 ///
@@ -21,7 +22,16 @@ pub fn is_elevated() -> bool {
     {
         windows_impl::is_elevated()
     }
-    #[cfg(not(windows))]
+    // Linux has no `runas` equivalent in this app, but the effective UID is
+    // still meaningful: running as root is the only way a permission-denied
+    // removal can succeed. macOS reports `true` because cleanup has no
+    // elevation gate there.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Safety: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(target_os = "macos")]
     {
         true
     }

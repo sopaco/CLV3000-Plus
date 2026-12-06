@@ -108,7 +108,7 @@ pub fn is_temp_root_rule_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    name.eq_ignore_ascii_case("Temp")
+    name.eq_ignore_ascii_case("Temp") || name.eq_ignore_ascii_case("tmp")
 }
 
 #[cfg(test)]

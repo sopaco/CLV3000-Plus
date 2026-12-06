@@ -216,5 +216,10 @@
   "WinSxS 组件存储，仅可通过 DISM StartComponentCleanup 清理，请勿直接删除": ["WinSxS component store; clean only with DISM StartComponentCleanup, never delete directly", "WinSxS コンポーネント ストア。DISM StartComponentCleanup でのみ清理可能。直接削除しないでください"],
   "卷上的大型文件，请确认用途后再处理，部分为系统文件需要专用工具": ["Large file on the volume; review its purpose before acting, some are system files needing dedicated tools", "ボリューム上の大きなファイル。用途を確認してから対処してください。システムファイルは専用ツールが必要です"],
   "应用自动更新器缓存，更新完成后可安全删除": ["Application auto-updater cache; safe to remove after the update completes", "アプリの自動アップデーター キャッシュ。更新完了後は安全に削除できます"],
-  "归档/解压测试的临时产物目录，确认属于测试残留后可删除": ["Temporary artifact directory from archive/extraction tests; remove once confirmed as test residue", "アーカイブ／展開テストの一時成果物ディレクトリ。テスト残骸と確認できたら削除できます"]
+  "归档/解压测试的临时产物目录，确认属于测试残留后可删除": ["Temporary artifact directory from archive/extraction tests; remove once confirmed as test residue", "アーカイブ／展開テストの一時成果物ディレクトリ。テスト残骸と確認できたら削除できます"],
+  "Linux 系统临时目录（/tmp），临时文件可清理，不默认勾选": ["Linux system temp directory (/tmp); temporary files can be cleaned, never pre-selected", "Linux のシステム一時ディレクトリ（/tmp）。一時ファイルは削除できますが、既定では選択されません"],
+  "桌面缩略图缓存，删除后桌面环境会自动重建": ["Desktop thumbnail cache; the desktop environment rebuilds it automatically", "デスクトップのサムネイルキャッシュ。デスクトップ環境が自動的に再構築します"],
+  "Playwright 浏览器下载缓存，删除后需重新下载": ["Playwright browser download cache; deleting requires re-downloading", "Playwright のブラウザーダウンロードキャッシュ。削除すると再ダウンロードが必要です"],
+  "Electron 安装包下载缓存，删除后需重新下载": ["Electron installer download cache; deleting requires re-downloading", "Electron のインストーラーダウンロードキャッシュ。削除すると再ダウンロードが必要です"],
+  "Linux 上 pnpm 全局存储，删除后项目需重新安装依赖": ["pnpm global store on Linux; projects must reinstall dependencies after deletion", "Linux 上の pnpm グローバルストア。削除後はプロジェクトで依存関係を再インストールする必要があります"]
 }

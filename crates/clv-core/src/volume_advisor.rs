@@ -14,7 +14,9 @@
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, ScanItem, TechStack};
-use crate::scanner::{MIN_SCAN_ITEM_BYTES, is_symlink_or_unreadable, latest_change_bounded};
+#[cfg(target_os = "windows")]
+use crate::scanner::MIN_SCAN_ITEM_BYTES;
+use crate::scanner::{is_symlink_or_unreadable, latest_change_bounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;

@@ -101,7 +101,7 @@ pub fn discover_system_caches(
 ) -> Vec<ScanItem> {
     let mut items = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let claimed = claimed_cache_children();
+    let claimed = claimed_cache_children(home);
     let deadline = Instant::now() + SCAN_BUDGET;
     let expired = |c: &AtomicBool| c.load(Ordering::Relaxed) || Instant::now() >= deadline;
 
@@ -330,15 +330,40 @@ fn recently_written(modified: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool
 
 /// First-level cache names already covered by a fixed global rule. Listing
 /// them again would either duplicate the item or be pruned as a nested child.
-fn claimed_cache_children() -> HashSet<String> {
+fn claimed_cache_children(home: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
+    let root = cache_root(home);
+    // macOS keeps caches under `~/Library/Caches`, Linux under `~/.cache` or a
+    // custom `$XDG_CACHE_HOME`. Only a rule anchored at the *active* root can
+    // claim a name; otherwise a custom XDG root would silently lose entries.
+    let roots = [
+        ("Library/Caches/", home.join("Library/Caches")),
+        (".cache/", home.join(".cache")),
+    ];
     for rule in global_cache_rules() {
-        if let Some(rest) = rule.relative.strip_prefix("Library/Caches/")
-            && let Some(first) = rest.split('/').next()
-            && !first.is_empty()
-        {
-            out.insert(first.to_ascii_lowercase());
+        for (prefix, base) in &roots {
+            if root.as_ref() != Some(base) {
+                continue;
+            }
+            if let Some(rest) = rule.relative.strip_prefix(*prefix)
+                && let Some(first) = rest.split('/').next()
+                && !first.is_empty()
+            {
+                out.insert(first.to_ascii_lowercase());
+            }
         }
+    }
+    // Browser cache roots are enumerated with an allow-list by `browser_roots`.
+    // Without this they would also surface as one whole app-cache item.
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    for name in [
+        "google-chrome",
+        "chromium",
+        "microsoft-edge",
+        "bravesoftware",
+        "mozilla",
+    ] {
+        out.insert(name.to_string());
     }
     out
 }
@@ -353,9 +378,21 @@ fn cache_root(_home: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn cache_root(home: &Path) -> Option<PathBuf> {
     Some(home.join("Library/Caches"))
+}
+
+/// XDG cache root. `XDG_CACHE_HOME` is an absolute override; the spec's
+/// default is `~/.cache`.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn cache_root(home: &Path) -> Option<PathBuf> {
+    Some(
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".cache")),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -404,17 +441,33 @@ fn browser_roots(_home: &Path) -> Vec<BrowserRoot> {
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn browser_roots(home: &Path) -> Vec<BrowserRoot> {
+    // Chromium-family caches live under `~/.cache/<vendor>`, not inside the
+    // `~/.config` profile directory, so the cache-side roots are what the
+    // allow-list below must inspect. Firefox profiles carry `cache2` under
+    // `~/.cache/mozilla/firefox`.
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"));
     vec![
         BrowserRoot {
-            path: home.join(".config/google-chrome"),
+            path: cache.join("google-chrome"),
             firefox: false,
         },
         BrowserRoot {
-            path: home.join(".config/chromium"),
+            path: cache.join("chromium"),
             firefox: false,
         },
         BrowserRoot {
-            path: home.join(".cache/mozilla/firefox"),
+            path: cache.join("microsoft-edge"),
+            firefox: false,
+        },
+        BrowserRoot {
+            path: cache.join("BraveSoftware/Brave-Browser"),
+            firefox: false,
+        },
+        BrowserRoot {
+            path: cache.join("mozilla/firefox"),
             firefox: true,
         },
     ]
@@ -425,7 +478,7 @@ fn review_children_folders(_home: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn review_children_folders(home: &Path) -> Vec<PathBuf> {
     let xcode = home.join("Library/Developer/Xcode");
     [
@@ -440,6 +493,13 @@ fn review_children_folders(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// Linux has no Xcode archives; expensive rebuildable caches are already
+/// covered by the per-app `ExpensiveCache` classification.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn review_children_folders(_home: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 fn review_whole_paths(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".m2/repository"),
@@ -448,23 +508,35 @@ fn review_whole_paths(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-// The fixtures below assume the macOS/Linux `~/Library` layout. Windows uses a
-// deliberately different root table (`cache_root` returns `None` and
-// `browser_roots` reads `%LOCALAPPDATA%`), so these assertions cannot apply
-// there; keep them on the targets whose layout they describe.
+// The fixtures below assume the macOS (`~/Library/Caches`) or Linux
+// (`$XDG_CACHE_HOME` / `~/.cache`) layout. Windows uses a deliberately
+// different root table (`cache_root` returns `None` and `browser_roots` reads
+// `%LOCALAPPDATA%`), so these assertions cannot apply there.
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
     use chrono::Duration;
 
-    fn cache_dir(home: &Path, relative: &str, bytes: usize) -> PathBuf {
+    const SIZE: usize = 2 * 1024 * 1024;
+
+    /// Relative cache root, or `None` when `XDG_CACHE_HOME` points outside the
+    /// temporary home (the test must not write there).
+    fn cache_root_rel(home: &Path) -> Option<PathBuf> {
+        let root = cache_root(home)?;
+        root.strip_prefix(home).ok().map(Path::to_path_buf)
+    }
+
+    fn cache_dir(home: &Path, relative: impl AsRef<Path>, bytes: usize) -> PathBuf {
         let path = home.join(relative);
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("data.bin"), "x".repeat(bytes)).unwrap();
         path
     }
 
-    const SIZE: usize = 2 * 1024 * 1024;
+    fn big_file(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("data.bin"), "x".repeat(SIZE)).unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -477,10 +549,8 @@ mod tests {
             "Library/Application Support/Google/Chrome/Default/Cache",
             SIZE,
         );
-        std::fs::create_dir_all(profile.join("Local Storage")).unwrap();
-        std::fs::write(profile.join("Local Storage/data.bin"), "x".repeat(SIZE)).unwrap();
-        std::fs::create_dir_all(profile.join("Cookies")).unwrap();
-        std::fs::write(profile.join("Cookies/data.bin"), "x".repeat(SIZE)).unwrap();
+        big_file(&profile.join("Local Storage"));
+        big_file(&profile.join("Cookies"));
 
         let items = discover_system_caches(home, &AtomicBool::new(false), Utc::now());
         let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();
@@ -500,13 +570,57 @@ mod tests {
         );
     }
 
+    /// Linux stores Chromium-family caches under `~/.cache/<vendor>`, so the
+    /// cache-side roots must be scanned through the same allow-list.
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[test]
+    fn linux_browser_caches_are_allow_listed_under_the_cache_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let Some(root_rel) = cache_root_rel(home) else {
+            return;
+        };
+        let browser_root = home.join(&root_rel).join("google-chrome");
+        let profile = browser_root.join("Default");
+        let cache = cache_dir(home, root_rel.join("google-chrome/Default/Cache"), SIZE);
+        big_file(&profile.join("Local Storage"));
+        big_file(&profile.join("Cookies"));
+
+        let items = discover_system_caches(home, &AtomicBool::new(false), Utc::now());
+        let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();
+        assert!(paths.contains(&cache), "cache missing: {paths:?}");
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.to_string_lossy().contains("Local Storage")
+                    || p.to_string_lossy().contains("Cookies")),
+            "profile data must never be listed: {paths:?}"
+        );
+        // The browser root is claimed by `browser_roots`, not listed whole.
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.path == browser_root && i.category == CleanupCategory::SystemAppCache),
+            "browser root must not be a whole app-cache item: {paths:?}"
+        );
+    }
+
     #[test]
     fn app_caches_skip_apple_and_rule_claimed_names() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        cache_dir(home, "Library/Caches/com.apple.Safari", SIZE);
-        cache_dir(home, "Library/Caches/Homebrew", SIZE); // claimed by a fixed rule
-        let kept = cache_dir(home, "Library/Caches/com.example.editor", SIZE);
+        let Some(root) = cache_root_rel(home) else {
+            return;
+        };
+        cache_dir(home, root.join("com.apple.Safari"), SIZE);
+        // A fixed rule already claims this name; the per-app pass must not
+        // list it a second time.
+        #[cfg(target_os = "macos")]
+        let claimed = "Homebrew";
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let claimed = "uv";
+        cache_dir(home, root.join(claimed), SIZE);
+        let kept = cache_dir(home, root.join("com.example.editor"), SIZE);
 
         // Look 200 days ahead so a freshly written cache is not "recent".
         let now = Utc::now() + Duration::days(200);
@@ -515,9 +629,8 @@ mod tests {
         assert!(paths.contains(&kept), "expected app cache: {paths:?}");
         assert!(!paths.iter().any(|p| p.to_string_lossy().contains("Safari")));
         assert!(
-            !paths
-                .iter()
-                .any(|p| p.to_string_lossy().contains("Homebrew"))
+            !paths.iter().any(|p| p.ends_with(claimed)),
+            "rule-claimed cache must not be listed again: {paths:?}"
         );
         let item = items.iter().find(|i| i.path == kept).unwrap();
         assert_eq!(item.category, CleanupCategory::SystemAppCache);
@@ -528,8 +641,11 @@ mod tests {
     fn expensive_and_recently_written_caches_are_not_pre_selected() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        cache_dir(home, "Library/Caches/JetBrains", SIZE);
-        cache_dir(home, "Library/Caches/com.example.fresh", SIZE);
+        let Some(root) = cache_root_rel(home) else {
+            return;
+        };
+        cache_dir(home, root.join("JetBrains"), SIZE);
+        cache_dir(home, root.join("com.example.fresh"), SIZE);
 
         let items = discover_system_caches(home, &AtomicBool::new(false), Utc::now());
         let expensive = items
@@ -545,6 +661,7 @@ mod tests {
         assert_eq!(fresh.risk, RiskLevel::Caution);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn xcode_archives_are_listed_per_archive_and_never_preselected() {
         let temp = tempfile::tempdir().unwrap();
@@ -569,10 +686,16 @@ mod tests {
     fn symlinked_cache_root_is_not_followed() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
+        let Some(root_rel) = cache_root_rel(home) else {
+            return;
+        };
         let elsewhere = temp.path().join("elsewhere");
         cache_dir(&elsewhere, "com.example.editor", SIZE);
-        std::fs::create_dir_all(home.join("Library")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, home.join("Library/Caches")).unwrap();
+        let root = home.join(&root_rel);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
 
         let items = discover_system_caches(home, &AtomicBool::new(false), Utc::now());
         assert!(

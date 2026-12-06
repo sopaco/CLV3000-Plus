@@ -459,31 +459,38 @@ impl Render for SettingsView {
                                     }
                                 }),
                         ))
-                        .child(ui::setting_row(
-                            i18n.self_startup_label(),
-                            i18n.self_startup_desc(),
-                            Switch::new("self-startup")
-                                .checked(clv_platform::self_startup_enabled())
-                                .cursor_pointer()
-                                .on_click({
-                                    let store = store.clone();
-                                    let i18n_error = i18n;
-                                    move |checked, window, cx| {
-                                        // 注册表/LaunchAgent 是唯一事实来源：
-                                        // 开关状态每次渲染时回读系统真实状态。
-                                        if let Err(e) = clv_platform::set_self_startup(*checked) {
-                                            tracing::warn!("self startup toggle: {e}");
-                                            window.push_notification(
-                                                Notification::error(
-                                                    i18n_error.self_startup_failed(&e.to_string()),
-                                                ),
-                                                cx,
-                                            );
+                        // Self-startup is backed by the registry / LaunchAgents;
+                        // Linux has no implementation yet, so the row is hidden
+                        // instead of offering a switch that always fails.
+                        .when(cfg!(any(target_os = "macos", target_os = "windows")), |this| {
+                            this.child(ui::setting_row(
+                                i18n.self_startup_label(),
+                                i18n.self_startup_desc(),
+                                Switch::new("self-startup")
+                                    .checked(clv_platform::self_startup_enabled())
+                                    .cursor_pointer()
+                                    .on_click({
+                                        let store = store.clone();
+                                        let i18n_error = i18n;
+                                        move |checked, window, cx| {
+                                            // 注册表/LaunchAgent 是唯一事实来源：
+                                            // 开关状态每次渲染时回读系统真实状态。
+                                            if let Err(e) = clv_platform::set_self_startup(*checked)
+                                            {
+                                                tracing::warn!("self startup toggle: {e}");
+                                                window.push_notification(
+                                                    Notification::error(
+                                                        i18n_error
+                                                            .self_startup_failed(&e.to_string()),
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            store.update(cx, |_, cx| cx.notify());
                                         }
-                                        store.update(cx, |_, cx| cx.notify());
-                                    }
-                                }),
-                        ))
+                                    }),
+                            ))
+                        })
                     })
                     .when(self.active_tab == SettingsTab::Scan, |this| {
                         this.child(
@@ -694,27 +701,31 @@ impl Render for SettingsView {
                                             }
                                         }),
                                 ))
-                                .child(ui::setting_row_inline(
-                                    i18n.settings_installer_cache_label(),
-                                    i18n.settings_installer_cache_desc(),
-                                    Switch::new("installer-cache")
-                                        .checked(settings.include_installer_cache)
-                                        .cursor_pointer()
-                                        .on_click({
-                                            let store = store.clone();
-                                            move |checked, _, cx| {
-                                                store.update(cx, |s, cx| {
-                                                    s.update_settings(
-                                                        |settings| {
-                                                            settings.include_installer_cache =
-                                                                *checked
-                                                        },
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        }),
-                                ))
+                                // The Windows Installer cache does not exist on
+                                // other platforms.
+                                .when(cfg!(target_os = "windows"), |this| {
+                                    this.child(ui::setting_row_inline(
+                                        i18n.settings_installer_cache_label(),
+                                        i18n.settings_installer_cache_desc(),
+                                        Switch::new("installer-cache")
+                                            .checked(settings.include_installer_cache)
+                                            .cursor_pointer()
+                                            .on_click({
+                                                let store = store.clone();
+                                                move |checked, _, cx| {
+                                                    store.update(cx, |s, cx| {
+                                                        s.update_settings(
+                                                            |settings| {
+                                                                settings.include_installer_cache =
+                                                                    *checked
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    ))
+                                })
                                 .child(ui::setting_row_inline(
                                     i18n.settings_dry_run_label(),
                                     i18n.settings_dry_run_desc(),

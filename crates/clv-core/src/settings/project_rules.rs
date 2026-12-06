@@ -726,8 +726,12 @@ mod tests {
             );
         }
         // The scanner's protected-path gate is what keeps OS roots out.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         for system in ["/System/Library/Caches", "/usr/bin", "/Library/Caches"] {
+            assert!(crate::settings::is_protected_system_path(Path::new(system)));
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        for system in ["/usr/bin", "/etc/passwd", "/var/lib/docker"] {
             assert!(crate::settings::is_protected_system_path(Path::new(system)));
         }
         #[cfg(target_os = "windows")]

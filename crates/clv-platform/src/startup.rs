@@ -31,6 +31,9 @@ pub struct StartupItem {
 }
 
 /// 按名称/命令行启发式估计启动项的开机影响度
+///
+/// Linux 没有启动项后端，本函数只在 macOS/Windows 的枚举器里使用。
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn guess_impact(name: &str) -> StartupImpact {
     let lower = name.to_lowercase();
     if lower.contains("docker")

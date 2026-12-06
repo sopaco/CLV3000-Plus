@@ -327,26 +327,32 @@ impl Render for ClvApp {
                                 window,
                                 cx,
                             ))
-                            .child(self.nav_icon(
-                                "nav-apps",
-                                ui::NAV_APPS,
-                                i18n.nav_apps(),
-                                AppPage::Apps,
-                                window,
-                                cx,
-                            ))
+                            // App bundles and login items are only enumerated
+                            // on macOS/Windows; Linux has no backend for them.
+                            .when(cfg!(any(target_os = "macos", target_os = "windows")), |this| {
+                                this.child(self.nav_icon(
+                                    "nav-apps",
+                                    ui::NAV_APPS,
+                                    i18n.nav_apps(),
+                                    AppPage::Apps,
+                                    window,
+                                    cx,
+                                ))
+                            })
                             // Cleanup tools above; system tools below. The
                             // divider makes the two groups legible without
                             // adding another level of navigation.
                             .child(div().w(px(28.)).h(px(1.)).bg(colors::panel_divider()))
-                            .child(self.nav_icon(
-                                "nav-startup",
-                                ui::NAV_STARTUP,
-                                i18n.nav_startup(),
-                                AppPage::Startup,
-                                window,
-                                cx,
-                            ))
+                            .when(cfg!(any(target_os = "macos", target_os = "windows")), |this| {
+                                this.child(self.nav_icon(
+                                    "nav-startup",
+                                    ui::NAV_STARTUP,
+                                    i18n.nav_startup(),
+                                    AppPage::Startup,
+                                    window,
+                                    cx,
+                                ))
+                            })
                             .child(self.nav_icon(
                                 "nav-process",
                                 ui::NAV_PROCESS,

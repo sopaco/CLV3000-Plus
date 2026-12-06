@@ -34,7 +34,7 @@ pub fn default_scan_paths() -> Vec<PathBuf> {
         ]
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         vec![
             home.join("Projects"),
@@ -45,6 +45,30 @@ pub fn default_scan_paths() -> Vec<PathBuf> {
             home.join("dev"),
             home.join("code"),
             home.join("Code"),
+        ]
+    }
+
+    // Linux users keep repositories in more varied top-level folders, and the
+    // XDG source layout (`~/src`) is common. Listing candidates is cheap: the
+    // scanner drops any that do not exist.
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        vec![
+            home.join("Projects"),
+            home.join("projects"),
+            home.join("Workspace"),
+            home.join("workspace"),
+            home.join("Documents"),
+            home.join("Desktop"),
+            home.join("Developer"),
+            home.join("dev"),
+            home.join("code"),
+            home.join("Code"),
+            home.join("src"),
+            home.join("repos"),
+            home.join("Repos"),
+            home.join("git"),
+            home.join("Downloads"),
         ]
     }
 }
@@ -104,11 +128,25 @@ pub fn is_large_file_skip_dir(path: &Path) -> bool {
 }
 
 pub fn env_temp_dir() -> Option<PathBuf> {
-    env::var("TEMP")
-        .or_else(|_| env::var("TMP"))
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| user_home_dir().map(|home| home.join("AppData").join("Local").join("Temp")))
+    #[cfg(target_os = "windows")]
+    {
+        env::var("TEMP")
+            .or_else(|_| env::var("TMP"))
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| user_home_dir().map(|home| home.join("AppData").join("Local").join("Temp")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // XDG / POSIX order: TMPDIR is the user override, then the legacy
+        // TEMP/TMP variables, then the always-present `/tmp`.
+        env::var("TMPDIR")
+            .or_else(|_| env::var("TEMP"))
+            .or_else(|_| env::var("TMP"))
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from("/tmp")))
+    }
 }
 
 pub fn expand_scan_path(line: &str) -> PathBuf {
@@ -246,7 +284,7 @@ fn unix_top_component(path: &Path) -> Option<String> {
         .next()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn is_protected_unix_path(path: &Path) -> bool {
     let s = path.to_string_lossy().to_lowercase();
     // macOS temp lives under /var/folders — do not treat as system
@@ -274,6 +312,19 @@ fn is_protected_unix_path(path: &Path) -> bool {
     unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
 }
 
+/// Linux system paths. Unlike macOS, user homes live under `/home`, so the
+/// `home` component must stay scannable. `/opt`, `/media` and `/mnt` are
+/// deliberately left out: they commonly hold user-installed software and
+/// external volumes, not the OS install itself.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn is_protected_unix_path(path: &Path) -> bool {
+    const BLOCKED: &[&str] = &[
+        "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "proc", "root", "run", "sbin",
+        "snap", "sys", "usr", "var",
+    ];
+    unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
+}
+
 /// Execution-time gate for destructive operations.
 ///
 /// Deliberately narrower than [`is_protected_system_path`], which also drives
@@ -292,7 +343,7 @@ pub fn is_destructive_system_path(path: &Path) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn is_destructive_unix_path(path: &Path) -> bool {
     let s = path.to_string_lossy().to_lowercase();
     if s.contains("/var/folders/") {
@@ -301,6 +352,24 @@ fn is_destructive_unix_path(path: &Path) -> bool {
     const BLOCKED: &[&str] = &[
         "system", "usr", "bin", "sbin", "etc", "private", "dev", "proc", "sys", "boot", "cores",
         "home", "root", "network",
+    ];
+    unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
+}
+
+/// Linux counterpart of [`is_destructive_unix_path`]. `/home` must remain
+/// deletable or every user project/cache would be refused at execution time.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn is_destructive_unix_path(path: &Path) -> bool {
+    // The shared temp root holds sockets, locks and system state; a stale rule
+    // must never rename it. Its children stay deletable: the scanner lists
+    // `/tmp` subdirectories individually (`temp_hotspots`), and tests build
+    // fixtures under `/tmp`.
+    if path == Path::new("/tmp") {
+        return true;
+    }
+    const BLOCKED: &[&str] = &[
+        "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "proc", "root", "run", "sbin",
+        "snap", "sys", "usr", "var",
     ];
     unix_top_component(path).is_some_and(|top| BLOCKED.contains(&top.as_str()))
 }
@@ -444,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     fn unix_protection_uses_component_boundaries() {
         assert!(is_protected_system_path(Path::new("/Library/Caches")));
         assert!(is_protected_system_path(Path::new("/private/var/db")));
@@ -458,7 +527,21 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    fn linux_protection_keeps_home_scannable() {
+        assert!(is_protected_system_path(Path::new("/usr/bin")));
+        assert!(is_protected_system_path(Path::new("/etc/passwd")));
+        assert!(is_protected_system_path(Path::new("/var/lib/docker")));
+        // `/home` is the normal user home on Linux and must stay scannable.
+        assert!(!is_protected_system_path(Path::new(
+            "/home/me/project/target"
+        )));
+        assert!(!is_protected_system_path(Path::new("/tmp/build")));
+        assert!(!is_protected_system_path(Path::new("/opt/acme/cache")));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn destructive_gate_blocks_os_paths_but_allows_app_bundles() {
         assert!(is_destructive_system_path(Path::new("/usr/bin")));
         assert!(is_destructive_system_path(Path::new("/etc/passwd")));
@@ -470,6 +553,21 @@ mod tests {
         assert!(!is_destructive_system_path(Path::new(
             "/var/folders/xy/T/com.example/cache"
         )));
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    fn linux_destructive_gate_keeps_home_and_tmp_deletable() {
+        assert!(is_destructive_system_path(Path::new("/usr/bin")));
+        assert!(is_destructive_system_path(Path::new("/etc/passwd")));
+        assert!(is_destructive_system_path(Path::new("/var/log/syslog")));
+        assert!(!is_destructive_system_path(Path::new(
+            "/home/me/project/target"
+        )));
+        // The shared root is refused; its children remain deletable.
+        assert!(is_destructive_system_path(Path::new("/tmp")));
+        assert!(!is_destructive_system_path(Path::new("/tmp/build")));
+        assert!(!is_destructive_system_path(Path::new("/opt/acme/cache")));
     }
 
     #[test]

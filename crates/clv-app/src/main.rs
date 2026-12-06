@@ -26,7 +26,9 @@ use gpui_kit::*;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use theme::apply_theme;
-use tray::{TrayAction, TrayController, TrayPending, new_pending_slot, take_pending};
+#[cfg(not(target_os = "linux"))]
+use tray::TrayController;
+use tray::{TrayAction, TrayPending, new_pending_slot, take_pending};
 
 static TRAY_PENDING: OnceLock<TrayPending> = OnceLock::new();
 static MAIN_WINDOW: Mutex<Option<WindowHandle<Root>>> = Mutex::new(None);
@@ -56,8 +58,19 @@ fn tray_pending() -> TrayPending {
         .get_or_init(|| {
             let pending = new_pending_slot();
             let lang = resolve_language(load_settings().language);
-            if !TrayController::install("CLV3000 Plus", pending.clone(), lang) {
-                tracing::warn!("system tray unavailable on this platform");
+            #[cfg(not(target_os = "linux"))]
+            {
+                if !TrayController::install("CLV3000 Plus", pending.clone(), lang) {
+                    tracing::warn!("system tray unavailable on this platform");
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // `tray-icon`/`muda` build GTK menus, which require `gtk::init`
+                // and a running GTK main loop. GPUI owns its own event loop, so
+                // creating the tray here panics with "GTK has not been
+                // initialized". Skip it until a StatusNotifier backend is added.
+                let _ = lang;
             }
             pending
         })
@@ -103,7 +116,8 @@ fn main() {
     let settings = load_settings();
     let theme = settings.theme;
     // 开机自启（LaunchAgent / HKCU Run）以该参数启动：常驻托盘、不开主窗口。
-    let minimized = std::env::args().any(|arg| arg == "--minimized");
+    // Linux 暂无托盘后端，隐藏窗口会让进程没有任何入口，因此始终开窗。
+    let minimized = !cfg!(target_os = "linux") && std::env::args().any(|arg| arg == "--minimized");
     // 提权重启（"以管理员身份重启"）以该参数启动：开窗后立即扫描，让只有
     // 管理员令牌才能列出的安装包缓存项直接出现。
     let scan_on_start = std::env::args().any(|arg| arg == "--scan");

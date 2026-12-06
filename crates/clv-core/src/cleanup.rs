@@ -996,10 +996,11 @@ fn is_permission_denied(error: &anyhow::Error) -> bool {
 }
 
 /// A permission denial is actionable when the process can be relaunched with
-/// an elevated token. Non-Windows hosts pass `elevated = true`, so the
-/// elevation flow is never advertised where it does not exist.
+/// an elevated token. Only Windows has that `runas` flow; on Unix the denial is
+/// reported as an ordinary failure (with its OS message) instead of a
+/// dead-end "restart as administrator" banner.
 fn needs_elevation(elevated: bool, error: &anyhow::Error) -> bool {
-    !elevated && is_permission_denied(error)
+    cfg!(windows) && !elevated && is_permission_denied(error)
 }
 
 /// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) and
@@ -1545,7 +1546,9 @@ mod tests {
     #[test]
     fn permission_denials_flag_elevation_only_when_unelevated() {
         let denied = anyhow::Error::new(io::Error::from_raw_os_error(5));
-        assert!(needs_elevation(false, &denied));
+        // Only Windows can relaunch through `runas`; Unix reports the failure
+        // as an ordinary permission denial.
+        assert_eq!(needs_elevation(false, &denied), cfg!(windows));
         assert!(!needs_elevation(true, &denied));
 
         // A lock or a genuinely missing file is not an elevation problem.

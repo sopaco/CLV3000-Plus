@@ -12,9 +12,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
+
+      # gpui-pre-linux、rfd（xdg-portal）以及 tray-icon/muda 的构建脚本
+      # 都通过 pkg-config 探测 GTK / Wayland / X11 / xkbcommon。
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev
 
       # channel 与最低版本由根目录 rust-toolchain.toml 声明（stable，>= 1.85）。
       - name: Install Rust toolchain
