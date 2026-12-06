@@ -452,6 +452,13 @@ impl CleanupExecutor {
         if item.id.trim().is_empty() {
             return Err("scan item has no stable id".into());
         }
+        // Advisory system items are diagnostic hints only. They stay visible
+        // in the scan report but can never be removed, including in Expert
+        // Mode: freeing them requires an OS-level tool (DISM, powercfg,
+        // System Properties), not a file deletion.
+        if item.category == CleanupCategory::SystemAdvisor {
+            return Err("system advisor items are never deleted; use the OS tool named in the description".into());
+        }
         if is_destructive_system_path(path) {
             return Err("path belongs to the operating system".into());
         }

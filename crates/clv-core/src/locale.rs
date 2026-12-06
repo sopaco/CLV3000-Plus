@@ -141,6 +141,16 @@ pub(crate) fn scan_phase_orphan_residue(lang: Language) -> String {
     .to_string()
 }
 
+pub(crate) fn scan_phase_volume_advisor(lang: Language) -> String {
+    tr(
+        lang,
+        "检查系统盘空间占用",
+        "Checking system volume usage",
+        "システム ボリュームの使用量を確認中",
+    )
+    .to_string()
+}
+
 pub(crate) fn scan_phase_installer_cache(lang: Language) -> String {
     tr(
         lang,

@@ -337,6 +337,14 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     CleanupCategory::SystemTemp,
                     RuleDescription::R139,
                 ),
+                // --- Application auto-updater caches ---
+                CleanupRule::global(
+                    "$LOCALAPPDATA/@genieworkbuddy-desktop-updater",
+                    TechStack::Other,
+                    RiskLevel::Safe,
+                    CleanupCategory::GlobalCache,
+                    RuleDescription::R217,
+                ),
             ]
         });
         RULES.as_slice()

@@ -3,6 +3,7 @@ use crate::locale::{
     resolve_language, scan_phase_agent_sessions, scan_phase_discovering,
     scan_phase_installer_cache, scan_phase_orphan_residue, scan_phase_preparing,
     scan_phase_scanning_path, scan_phase_scanning_projects, scan_phase_system_caches,
+    scan_phase_volume_advisor,
 };
 use crate::messages::{AgentReasonPart, RuleDescription};
 use crate::models::{RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack};
@@ -21,6 +22,16 @@ use walkdir::WalkDir;
 
 /// Ignore scan hits smaller than this threshold to reduce list noise.
 pub const MIN_SCAN_ITEM_BYTES: u64 = 1024 * 1024;
+
+/// Maximum age of a cached directory size before it must be recomputed.
+///
+/// Recursive directory contents can change without touching any single
+/// directory's mtime: a file added three levels down only updates its direct
+/// parent. Encoding that signal in one mtime (the old implementation used the
+/// parent's) silently froze sizes for days. A short TTL bounds staleness
+/// without depending on an unreliable signal: repeated scans within the
+/// window stay cheap, anything older is measured again.
+pub const REUSE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Cap the collected error list so a permission-heavy volume cannot bloat the
 /// serialized `last_scan.json`.
@@ -270,6 +281,43 @@ impl Scanner {
             if ctx.excluded(&path) {
                 continue;
             }
+            // The system-temp root is a container, not a single cleanup target.
+            // Replace the whole-tree item with per-child hotspots so a large
+            // test-artifact folder is visible and individually actionable.
+            if rule.category == CleanupCategory::SystemTemp
+                && crate::temp_hotspots::is_temp_root_rule_path(&path)
+                && !ctx.rule_disabled(rule.description)
+            {
+                let hotspots =
+                    crate::temp_hotspots::discover_temp_hotspots(&path, cancel, Utc::now());
+                if !hotspots.is_empty() {
+                    // Reserve the root so a later duplicate rule (R097/R098
+                    // resolve to the same path) cannot re-add the whole tree.
+                    seen_paths.insert(path.clone());
+                    for hotspot in hotspots {
+                        if ctx.past_deadline() {
+                            break;
+                        }
+                        // R097 ($TEMP) and R098 (%LOCALAPPDATA%\Temp) resolve
+                        // to the same root on Windows; dedupe children too.
+                        if !seen_paths.insert(hotspot.path.clone()) {
+                            continue;
+                        }
+                        bytes_found += hotspot.size_bytes;
+                        items.push(hotspot);
+                    }
+                    on_progress.emit(
+                        ctx.progress(
+                            scan_phase_system_caches(lang),
+                            Some(path.clone()),
+                            items.len(),
+                            bytes_found,
+                        ),
+                        false,
+                    );
+                    continue;
+                }
+            }
             self.try_add_rule_path(
                 &path,
                 None,
@@ -298,6 +346,25 @@ impl Scanner {
             self.add_discovered_items(
                 caches,
                 scan_phase_system_caches(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
+        }
+        if !cancelled
+            && !ctx.past_deadline()
+            && self.settings.include_system_cleanup
+            && let Some(home) = crate::paths::user_home_dir()
+        {
+            let advisories = crate::volume_advisor::discover_volume_advisories(&home, cancel);
+            self.add_discovered_items(
+                advisories,
+                scan_phase_volume_advisor(lang),
                 &mut items,
                 &mut seen_paths,
                 &mut bytes_found,
@@ -499,7 +566,12 @@ impl Scanner {
             if ctx.past_deadline() {
                 break;
             }
-            if is_protected_system_path(&item.path)
+            // System-advisor items intentionally point at OS-owned paths
+            // (WinSxS, hiberfil.sys) to make them visible for diagnosis. They
+            // are Protected and the executor refuses to delete them, so the
+            // normal protected-path filter must not drop them here.
+            let advisory = item.category == CleanupCategory::SystemAdvisor;
+            if (!advisory && is_protected_system_path(&item.path))
                 || ctx.excluded(&item.path)
                 || !seen.insert(item.path.clone())
             {
@@ -840,7 +912,7 @@ fn measured_size(path: &Path, cancel: &AtomicBool, ctx: &mut ScanContext) -> (u6
         Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at),
         None => (None, None),
     };
-    match reuse_previous_size(previous_size, parent_mtime(path), scanned_at) {
+    match reuse_previous_size(previous_size, scanned_at, Utc::now(), REUSE_TTL) {
         Some(size) => (size, false),
         None => scan_dir_size(path, cancel, ctx),
     }
@@ -983,23 +1055,25 @@ fn build_reuse_cache(last: Option<ScanReport>, roots: &HashSet<PathBuf>) -> Opti
     })
 }
 
-fn parent_mtime(path: &Path) -> Option<DateTime<Utc>> {
-    let parent = path.parent()?;
-    let modified = std::fs::metadata(parent).ok()?.modified().ok()?;
-    Some(DateTime::<Utc>::from(modified))
-}
-
-/// Conservative incremental reuse: the path must have been measured before
-/// and its parent directory must not have been written since the last scan.
-/// `None` means "recompute". Kept pure so path/mtime changes are unit-testable.
+/// Conservative incremental reuse: a size may be reused only while the
+/// previous snapshot is still fresh. Directory contents can grow deep inside
+/// the tree without changing any one directory's mtime, so no single mtime is
+/// a sound invalidation signal. The TTL bounds staleness instead.
+///
+/// `None` means "recompute". Kept pure so the time boundary is unit-testable.
 fn reuse_previous_size(
     previous_size: Option<u64>,
-    parent_mtime: Option<DateTime<Utc>>,
     scanned_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    ttl: Duration,
 ) -> Option<u64> {
     let size = previous_size?;
-    let (mtime, at) = (parent_mtime?, scanned_at?);
-    (mtime <= at).then_some(size)
+    let at = scanned_at?;
+    // A future timestamp (clock skew) is never trusted; only a snapshot in
+    // `[now - ttl, now]` is reusable.
+    let age = now.signed_duration_since(at);
+    let max_age = chrono::Duration::from_std(ttl).ok()?;
+    (age >= chrono::Duration::zero() && age <= max_age).then_some(size)
 }
 
 fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
@@ -1404,25 +1478,55 @@ mod tests {
     }
 
     #[test]
-    fn reuse_requires_matching_path_and_stable_parent_mtime() {
-        use chrono::{Duration, TimeZone, Utc as Utc2};
-        let at = Utc2.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
-        let older = at - Duration::days(1);
-        let newer = at + Duration::days(1);
+    fn reuse_expires_after_ttl_and_never_trusts_future_timestamps() {
+        use chrono::{Duration as ChronoDuration, TimeZone, Utc as Utc2};
+        let now = Utc2.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+        let ttl = Duration::from_secs(15 * 60);
 
         // No previous measurement (path changed / new path) -> recompute.
-        assert_eq!(reuse_previous_size(None, Some(older), Some(at)), None);
-        // Parent written after the previous scan -> recompute (mtime changed).
-        assert_eq!(reuse_previous_size(Some(42), Some(newer), Some(at)), None);
-        // Unknown parent mtime or missing scan timestamp -> recompute.
-        assert_eq!(reuse_previous_size(Some(42), None, Some(at)), None);
-        assert_eq!(reuse_previous_size(Some(42), Some(older), None), None);
-        // Unchanged parent -> reuse the measured size.
+        assert_eq!(reuse_previous_size(None, Some(now), now, ttl), None);
+        // Missing scan timestamp -> recompute.
+        assert_eq!(reuse_previous_size(Some(42), None, now, ttl), None);
+        // Fresh snapshot inside the TTL window -> reuse.
         assert_eq!(
-            reuse_previous_size(Some(42), Some(older), Some(at)),
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(30)), now, ttl),
             Some(42)
         );
-        assert_eq!(reuse_previous_size(Some(42), Some(at), Some(at)), Some(42));
+        // Exactly at the TTL boundary -> still reusable.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(900)), now, ttl),
+            Some(42)
+        );
+        // One second past the TTL -> recompute, regardless of any mtime.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(901)), now, ttl),
+            None
+        );
+        // Day-old snapshot (the frozen-report case) -> recompute.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::days(1)), now, ttl),
+            None
+        );
+        // Clock skew: a future timestamp is never trusted.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now + ChronoDuration::seconds(1)), now, ttl),
+            None
+        );
+    }
+
+    #[test]
+    fn reuse_does_not_freeze_size_when_contents_grow_under_a_stale_parent() {
+        // Reproduces the reported failure: the previous scan was long ago,
+        // the parent directory mtime never changed, and the target grew by
+        // several GB. The old mtime-only predicate reused the stale size.
+        use chrono::{Duration as ChronoDuration, Utc as Utc2};
+        let now = Utc2::now();
+        let stale = Some(now - ChronoDuration::days(1));
+        assert_eq!(
+            reuse_previous_size(Some(43 * 1024 * 1024), stale, now, REUSE_TTL),
+            None,
+            "a day-old size must never be reused even if the parent mtime is stable"
+        );
     }
 
     #[test]

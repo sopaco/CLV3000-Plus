@@ -163,6 +163,12 @@ pub fn scan_category_label(lang: Language, category: CleanupCategory) -> &'stati
             "Installer Cache",
             "インストーラー キャッシュ",
         ),
+        SystemAdvisor => tr(
+            lang,
+            "系统盘提示",
+            "System Advisory",
+            "システムに関するヒント",
+        ),
     }
 }
 

@@ -62,6 +62,11 @@ pub enum CleanupCategory {
     /// Windows: cached `.msi` / `.msp` packages in `C:\Windows\Installer` that
     /// no installed product or patch references any more.
     InstallerCache,
+    /// Advisory-only system items (hibernation file, page file, WinSxS, large
+    /// files on the volume). They are surfaced for diagnosis and never
+    /// deleted: `CleanupExecutor::validate_item` refuses this category even
+    /// in Expert Mode, and `ScanReport` excludes them from reclaimable totals.
+    SystemAdvisor,
 }
 
 impl CleanupCategory {
@@ -69,7 +74,7 @@ impl CleanupCategory {
         match self {
             Self::AgentCache | Self::AgentSession => CleanupBucket::AiGenerated,
             Self::GlobalCache | Self::SystemTemp => CleanupBucket::SharedToolCache,
-            Self::SystemAppCache | Self::BrowserCache | Self::ExpensiveCache => {
+            Self::SystemAppCache | Self::BrowserCache | Self::ExpensiveCache | Self::SystemAdvisor => {
                 CleanupBucket::SystemCache
             }
             // Orphan residue is a first-class Clean-page bucket; the apps

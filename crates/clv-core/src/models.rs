@@ -72,6 +72,7 @@ pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
             | CleanupCategory::ExpensiveCache
             | CleanupCategory::OrphanResidue
             | CleanupCategory::InstallerCache
+            | CleanupCategory::SystemAdvisor
     ) {
         return item.category.cleanup_bucket();
     }

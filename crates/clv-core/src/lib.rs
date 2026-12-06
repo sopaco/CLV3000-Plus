@@ -14,6 +14,8 @@ pub mod paths;
 pub mod scanner;
 pub mod settings;
 pub mod system_caches;
+pub mod temp_hotspots;
+pub mod volume_advisor;
 
 pub use agent::detect_agent_projects;
 pub use apps::{
@@ -503,5 +505,44 @@ mod tests {
         };
         let report = Scanner::new(settings).scan_cancellable(|_| {}, &cancel);
         assert!(report.cancelled || cancel.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod advisory_smoke {
+    use super::*;
+
+    /// Manual smoke test: verifies the real home scan now surfaces the temp
+    /// hotspot and volume advisories. Run with:
+    /// `cargo test -p clv-core real_home_advisory_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the real user home; run manually"]
+    fn real_home_advisory_smoke() {
+        let mut settings = AppSettings::default();
+        settings.scan_paths = vec![];
+        settings.include_system_cleanup = true;
+        settings.include_agent_heuristics = false;
+        settings.include_installer_cache = false;
+        let report = Scanner::new(settings).scan(|_| {});
+        let hotspots: Vec<_> = report
+            .items
+            .iter()
+            .filter(|i| i.category == CleanupCategory::SystemTemp)
+            .collect();
+        let advisories: Vec<_> = report
+            .items
+            .iter()
+            .filter(|i| i.category == CleanupCategory::SystemAdvisor)
+            .collect();
+        println!("temp hotspots: {}", hotspots.len());
+        for i in &hotspots {
+            println!("  {} MB  {} ({:?})", i.size_bytes / 1024 / 1024, i.path.display(), i.description);
+        }
+        println!("volume advisories: {}", advisories.len());
+        for i in &advisories {
+            println!("  {} MB  {} ({:?})", i.size_bytes / 1024 / 1024, i.path.display(), i.description);
+        }
+        assert!(!hotspots.is_empty(), "expected at least one temp hotspot on a real machine");
+        assert!(advisories.iter().all(|i| i.risk == RiskLevel::Protected));
     }
 }
