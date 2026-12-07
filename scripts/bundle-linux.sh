@@ -75,6 +75,9 @@ Name=${APP_NAME}
 Comment=Find and clean build caches, agent residue and large files
 Exec=${BIN_NAME}
 Icon=${BIN_NAME}
+# 与窗口 WM_CLASS / Wayland app_id 一致，桌面环境才能把运行中的窗口
+# 归到该启动图标下，避免点击图标后出现第二个任务栏条目。
+StartupWMClass=${BIN_NAME}
 Terminal=false
 Categories=Utility;System;Filesystem;
 Keywords=cleanup;disk;cache;storage;

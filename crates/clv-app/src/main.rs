@@ -187,6 +187,11 @@ fn window_options(cx: &App) -> WindowOptions {
         // eight items no longer fit at that height. The default 1280×920 is
         // unchanged — Bounds::centered caps it at the visible bounds.
         window_min_size: Some(size(px(1024.), px(680.))),
+        // Linux 桌面环境靠窗口的 app id 把运行中的窗口关联到启动图标：
+        // X11 下写入 WM_CLASS，Wayland 下写入 xdg_toplevel.app_id。
+        // 这里必须与 `.desktop` 文件名（clv3000-plus.desktop）一致，否则
+        // 点击应用图标会被当成新应用启动，任务栏出现重复条目。
+        app_id: Some("clv3000-plus".to_string()),
         titlebar: Some(TitleBar::title_bar_options()),
         ..WindowOptions::default()
     }
