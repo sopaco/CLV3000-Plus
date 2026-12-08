@@ -9,7 +9,7 @@
 
 这个模块处理三件容易被当成\"附属品\"、但实际上决定产品质感的事：**说哪种语言**、**长什么样**、**怎么打包出去**。
 
-国际化的难点不在于翻译，而在于\"领域层不能存文案\"。项目用两套机制解决：领域枚举 + UI 投影（`RuleDescription`、`CleanupCategory`、`AgentReasonPart`），以及一套三语 `tr(zh, en, ja)` 辅助函数。主题的难点不在于配色，而在于\"内置按钮变体必须跟随调色板\"——gpui-kit 的按钮颜色来自 `theme.tokens`，而这个 token 是一次性派生的，改完 `theme.colors` 必须显式重算。构建的难点在于两个平台的图标与资源嵌入方式完全不同。
+国际化的难点不在于翻译，而在于\"领域层不能存文案\"。项目用两套机制解决：领域枚举 + UI 投影（`RuleDescription`、`CleanupCategory`、`AgentReasonPart`），以及一套三语 `tr(zh, en, ja)` 辅助函数。主题的难点不在于配色，而在于\"内置按钮变体必须跟随调色板\"——gpui-kit 的按钮颜色来自 `theme.tokens`，而这个 token 是一次性派生的，改完 `theme.colors` 必须显式重算。构建的难点在于各平台的图标、资源嵌入方式与发布产物都不一样：macOS/Windows 把图标嵌进二进制或 bundle，Linux 则把 PNG 与 `.desktop` 文件按 FHS 布局打进压缩包。
 
 ## 核心功能点
 
@@ -31,9 +31,9 @@
 
 9. **跟随系统外观**：`observe_window_appearance` 在仅 `System` 偏好时重新解析明暗，其他皮肤不受系统切换影响（`theme.rs:699`）。
 
-10. **构建按目标 OS 分支**：`build.rs` 读 `CARGO_CFG_TARGET_OS`，macOS 嵌 `.icns`，Windows 嵌 `.ico` 与版本资源；`assets.rs` 注册图标与字体资源。
+10. **构建按目标 OS 分支**：`build.rs` 读 `CARGO_CFG_TARGET_OS`，macOS 嵌 `.icns`，Windows 嵌 `.ico` 与版本资源；`assets.rs` 注册图标与字体资源。Linux 不嵌平台图标，改由打包脚本把 `icon_app.png` 放进 `hicolor` 主题目录。
 
-11. **双平台打包脚本**：`scripts/bundle-macos.sh` 生成 `.app` 与 DMG；`scripts/bundle-windows.ps1` 生成便携版/安装包并支持可选签名。
+11. **三平台打包脚本**：`scripts/bundle-macos.sh` 生成 `.app` 与 DMG；`scripts/bundle-windows.ps1` 生成便携版/安装包并支持可选签名；`scripts/bundle-linux.sh` 生成 FHS 布局的 tar.gz（`usr/bin/clv3000-plus`、`usr/share/applications/clv3000-plus.desktop`、`usr/share/icons/hicolor/512x512/apps/clv3000-plus.png`），`dpkg-deb` 可用时再产出一个 `.deb`。`.desktop` 文件名与应用窗口的 `app_id` 必须一致，否则任务栏会把同一个进程显示成两个图标。
 
 12. **release 体积优化**：workspace 的 release profile 用 `lto = "fat"`、`panic = "abort"`、`opt-level = "z"`、`strip = true`（`Cargo.toml:33-38`）。
 
@@ -56,6 +56,7 @@
 | `apply_clv_theme` | `crates/clv-app/src/theme.rs:693` | 快捷入口 |
 | `rule-description-translations.json` | `scripts/` | 人工维护的翻译表 |
 | `generate-rule-descriptions.py` | `scripts/` | 生成枚举并 patch 源文件 |
+| `bundle-linux.sh` | `scripts/` | FHS tar.gz 与可选 `.deb` 打包 |
 | `build.rs` | `crates/clv-app/build.rs` | 平台资源嵌入 |
 
 `theme.rs` 的结构值得注意：`ThemePalette` 是纯数据，`build_gpui_palette` 是纯映射，`apply_theme` 是唯一有副作用的函数。这种拆分让\"新增一套皮肤\"只需要加一个 `const fn`，不需要碰应用逻辑。
@@ -109,7 +110,7 @@ flowchart TD
 | 视图 | 被依赖 | `I18n`、`labels::*`、`theme::colors` | 全部展示 |
 | 规则表 | 反向依赖 | 规则源文件被脚本 patch | 生成链 |
 | 构建 | 内部 | `build.rs`、`assets.rs` | 资源嵌入 |
-| 打包脚本 | 内部 | `bundle-macos.sh`、`bundle-windows.ps1` | 产物 |
+| 打包脚本 | 内部 | `bundle-macos.sh`、`bundle-windows.ps1`、`bundle-linux.sh` | 产物 |
 
 ## 跨模块协作场景
 

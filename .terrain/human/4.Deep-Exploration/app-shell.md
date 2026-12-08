@@ -15,13 +15,13 @@
 
 1. **窗口生命周期集中管理**：`MAIN_WINDOW` 保存唯一主窗口句柄；`tracked_window()` 在 `cx.active_window()` 返回 `None`（应用非前台）时兜底；macOS 关闭最后一个窗口不退出，靠托盘与 `on_reopen` 的 `ensure_main_window` 恢复（`main.rs:31-97`）。
 
-2. **关窗必须延迟执行**：`close_active_window` 用 `cx.defer(move |cx| handle.update(...))`，因为 action 派发时窗口正被 `take()` 出 `App::windows`，直接 `update` 会取不到（`main.rs:207-222`）。这是 `AGENTS.md` 里专门记录的坑。
+2. **关窗必须延迟执行**：`close_active_window` 用 `cx.defer(move |cx| handle.update(...))`，因为 action 派发时窗口正被 `take()` 出 `App::windows`，直接 `update` 会取不到（`main.rs:226-241`）。这是 `AGENTS.md` 里专门记录的坑。
 
-3. **启动参数**：`--minimized` 常驻托盘不打开窗口（开机自启用）；`--scan` 开窗后立即扫描（提权重启用）（`main.rs:99-160`）。
+3. **启动参数**：`--minimized` 常驻托盘不打开窗口（开机自启用）；`--scan` 开窗后立即扫描（提权重启用）（`main.rs:112-174`）。Linux 没有托盘后端，`--minimized` 在 Linux 上被忽略（`main.rs:120`），否则进程会变成没有任何入口的孤儿。
 
-4. **全局快捷键与菜单**：F5 扫描、Ctrl+1..8 导航、⌘W/Ctrl+W 关窗；macOS 有 File（导出报告/恢复上次清理/打开诊断目录）与 Window 菜单（`main.rs:267-360`）。
+4. **全局快捷键与菜单**：F5 扫描、Ctrl+1..8 导航、⌘W/Ctrl+W 关窗；macOS 有 File（导出报告/恢复上次清理/打开诊断目录）与 Window 菜单（`main.rs:372-378`）。
 
-5. **`ClvApp` 懒加载视图**：持有 `store`、`ProgressHud`、9 个 `Option<Entity<View>>`，首次进入某页才构造视图（`app/mod.rs:25-41`）。侧栏 88px，页面切换有过渡动画。
+5. **`ClvApp` 懒加载视图**：持有 `store`、`ProgressHud`、9 个 `Option<Entity<View>>`，首次进入某页才构造视图（`app/mod.rs:25-41`）。侧栏 88px，页面切换有过渡动画。Linux 上「应用清理」与「启动项」两个导航项用 `cfg!` 条件隐藏（`app/mod.rs:327-356`）——`AppPage` 枚举本身不变，只是没有入口，因为这两个页面在 Linux 上没有可用的数据源。
 
 6. **`AppStore` 是状态 + 编排器**：忙门、取消令牌、选择集、过滤器、应用扫描状态、托盘请求轮询、周报提醒、状态消息 TTL、磁盘用量、回收区统计，全在这里（`state.rs:189-259`）。
 
@@ -29,18 +29,21 @@
 
 8. **轮询频率按敏感度区分**：扫描 200ms、清理 80ms、应用扫描相近；`ProgressHud` 订阅 store 但只随进度字段刷新（`state.rs:696`）。
 
-9. **托盘三动作**：打开、扫描、退出；`TrayController` 用 `tray-icon` + `muda`，pending slot 每 250ms 轮询；托盘扫描通过 `SCAN_REQUESTED` 原子标志转交给 UI（`tray.rs:11-40`）。
+9. **托盘三动作**：打开、扫描、退出；`TrayController` 用 `tray-icon` + `muda`，pending slot 每 250ms 轮询；托盘扫描通过 `SCAN_REQUESTED` 原子标志转交给 UI（`tray.rs:11-40`）。Linux 上不安装托盘：`tray-icon`/`muda` 会构建 GTK 菜单，需要 `gtk::init` 和运行中的 GTK 主循环，而 GPUI 自己持有事件循环，强行创建会 panic；因此 `tray_pending()` 在 Linux 上直接跳过安装，等有 StatusNotifier 后端再补（`main.rs:58-76`）。
 
-10. **日志与崩溃兜底**：release 也写 `diagnostics/clv3000-plus.log`，2MB 轮转；`panic = "abort"` 下 panic hook 在 abort 前写 `crash-<stamp>.txt`（`main.rs:362-455`）。
+10. **日志与崩溃兜底**：release 也写 `diagnostics/clv3000-plus.log`，2MB 轮转；`panic = "abort"` 下 panic hook 在 abort 前写 `crash-<stamp>.txt`（`main.rs:381-460`）。
+
+11. **窗口 app id 与任务栏归并**：`window_options` 显式设置 `app_id = "clv3000-plus"`（`main.rs:187-195`）。X11 下它写入 `WM_CLASS`，Wayland 下写入 `xdg_toplevel.app_id`，必须与打包脚本产出的 `clv3000-plus.desktop` 同名；否则点击启动图标会被桌面环境当成一个新应用另起进程，任务栏出现重复条目。
 
 ## 关键组件
 
 | 组件/类型 | 文件路径 | 核心职责 |
 |---|---|---|
-| `main` | `crates/clv-app/src/main.rs:99` | 入口：日志、托盘、action 绑定、开窗 |
-| `MAIN_WINDOW` | `crates/clv-app/src/main.rs:32` | 唯一主窗口句柄 |
-| `APP_STORE` | `crates/clv-app/src/main.rs:36` | 全局 store 句柄，供 action 使用 |
-| `close_active_window` | `crates/clv-app/src/main.rs:207` | 延迟关窗 |
+| `main` | `crates/clv-app/src/main.rs:112` | 入口：日志、托盘、action 绑定、开窗 |
+| `MAIN_WINDOW` | `crates/clv-app/src/main.rs:34` | 唯一主窗口句柄 |
+| `APP_STORE` | `crates/clv-app/src/main.rs:38` | 全局 store 句柄，供 action 使用 |
+| `close_active_window` | `crates/clv-app/src/main.rs:226` | 延迟关窗 |
+| `window_options` | `crates/clv-app/src/main.rs:176` | 窗口尺寸与 `app_id`（任务栏归并） |
 | `ClvApp` | `crates/clv-app/src/app/mod.rs:25` | 根视图、导航、侧栏、状态栏 |
 | `AppStore` | `crates/clv-app/src/app/state.rs:189` | 全局状态与编排 |
 | `AppPage` | `crates/clv-app/src/app/state.rs:50` | 9 个页面枚举 |
@@ -85,7 +88,7 @@ flowchart TD
 
 **关键步骤说明**：
 
-1. `main` 先初始化日志与 panic hook，再装托盘——如果托盘失败只记 warning，不影响主功能。
+1. `main` 先初始化日志与 panic hook，再装托盘——如果托盘失败只记 warning，不影响主功能；Linux 上这一步被整段跳过，所以不存在\"托盘失败\"这条路径。
 2. action 绑定发生在窗口创建前，因为 GPUI 的快捷键是应用级的；导航 action 通过 `with_app_store` 修改 store 并 `notify`。
 3. `AppStore::new` 会加载设置、UI 会话、上次扫描报告、清理历史、回收区统计，并恢复 `selected_item_ids`——如果上次保存的是 `None`，则按 Safe 项重新预勾。
 4. 视图首次进入某页才构造，减少启动时的构造开销；切换页面时旧视图保留在 `Option` 里，避免来回切换重复构造。

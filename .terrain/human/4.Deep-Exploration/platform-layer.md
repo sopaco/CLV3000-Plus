@@ -9,7 +9,7 @@
 
 这个 crate 是整个 workspace 里**唯一允许直接调用操作系统 API** 的地方。它的职责不是做业务判断，而是把\"文件系统之外的机器状态\"翻译成领域层能理解的结构：磁盘卷、进程、启动项、注册表、MSI 库存、UAC 提权、系统对话框。
 
-它存在的意义可以用一句话概括：**让 `clv-core` 在 Linux CI 上也能编译和测试**。所有 `#[cfg(windows)]` 的 Win32 调用、所有 `objc`/`sysinfo` 的平台分支，都被关在这个 crate 里；非目标平台上，它们退化为返回空值的 stub，而不是 `unimplemented!()`。
+它存在的意义可以用一句话概括：**让 `clv-core` 在任意主机上都能编译和测试**。所有 `#[cfg(windows)]` 的 Win32 调用、所有 `objc`/`sysinfo`/`libc` 的平台分支，都被关在这个 crate 里；非目标平台上，它们退化为返回空值的 stub，而不是 `unimplemented!()`。目前它服务三个目标：macOS（objc + plist）、Windows（Win32 + MSI）与 Linux（libc + XDG 约定），三者共享磁盘/进程/对话框，后两者的独有能力彼此不重叠。
 
 ## 核心功能点
 
@@ -17,9 +17,9 @@
 
 2. **进程枚举与终止**：`ProcessEnumerator` 按 `ProcessSort` 排序返回 `ProcessInfo`；`kill_process` 在 Unix 上\"仅在确认是进程组 leader 时才整组终止\"，Windows 上直接 `TerminateProcess`（`process.rs:93-230`）。`running_executable_paths()` 给应用扫描判断\"应用是否在运行\"。
 
-3. **启动项枚举与开关**：`list_startup_items` 覆盖 LaunchAgent、LoginItem、HKCU Run 等；`set_startup_enabled` 在禁用前备份原值以支持精确回滚；`set_self_startup` 管理应用自身开机自启（`startup.rs:50-110`）。
+3. **启动项枚举与开关**：`list_startup_items` 覆盖 LaunchAgent、LoginItem、HKCU Run 等；`set_startup_enabled` 在禁用前备份原值以支持精确回滚；`set_self_startup` 管理应用自身开机自启（`startup.rs:50-110`）。Linux 没有启动项后端，`list_startup_items` 返回空集合，UI 侧直接把入口隐藏，而不是展示一个永远为空的页面。
 
-4. **UAC 提权**：`is_elevated()` 用 `OpenProcessToken` + `TokenElevation` 判断；`relaunch_elevated()` 用 `ShellExecuteW` 的 `runas` 动词重启自身并携带 `--scan`，在独立线程里跑 COM STA，失败时把 `SE_ERR_*` 映射成可读原因（`elevation.rs:19-137`）。
+4. **UAC 提权**：`is_elevated()` 在 Windows 上用 `OpenProcessToken` + `TokenElevation` 判断；`relaunch_elevated()` 用 `ShellExecuteW` 的 `runas` 动词重启自身并携带 `--scan`，在独立线程里跑 COM STA，失败时把 `SE_ERR_*` 映射成可读原因（`elevation.rs:20-140`）。macOS 没有提权闸门，固定返回 `true`；Linux 没有 `runas` 流程，返回真实的 `libc::geteuid() == 0`，因为"当前是不是 root"仍然决定一次权限拒绝能否重试成功（`elevation.rs:29-38`）。
 
 5. **文件选择对话框**：`pick_folders` 用 `rfd` 弹出原生多选目录对话框（`dialog.rs`）。
 
@@ -27,7 +27,7 @@
 
 7. **MSI 普查与复核（Windows）**：`collect_installer_cache_census` 与 `verify_installer_item` 封装 `MsiEnumProductsExW` 等 API，向 `clv-core` 提供只读库存（见\"Windows 安装包缓存\"模块）。
 
-8. **跨平台编译保证**：每个文件都有 `#[cfg(not(windows))]` 或 `#[cfg(not(target_os = "macos"))]` 的替代实现，返回空集合或 `Ok(())`，保证 workspace 在任意主机上 `cargo check` 通过。
+8. **跨平台编译保证**：每个文件都有 `#[cfg(not(windows))]` 或 `#[cfg(target_os = "macos")]` / `#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]` 的替代实现，返回空集合或 `Ok(())`，保证 workspace 在任意主机上 `cargo check` 通过。Linux 现在既是测试宿主也是发布目标，因此它的分支不是"降级 stub"，而是真实实现：`is_elevated` 读有效 UID，启动项与自启仍为空实现（`startup.rs:33-36`）。
 
 ## 关键组件
 
@@ -42,7 +42,7 @@
 | `running_executable_paths` | `crates/clv-platform/src/process.rs:107` | 运行中可执行文件路径集合 |
 | `StartupItem` | `crates/clv-platform/src/startup.rs:23` | 启动项：名称、命令、来源、影响 |
 | `set_startup_enabled` | `crates/clv-platform/src/startup.rs:65` | 启用/禁用（带备份） |
-| `is_elevated` | `crates/clv-platform/src/elevation.rs:19` | 当前是否管理员 |
+| `is_elevated` | `crates/clv-platform/src/elevation.rs:20` | 当前是否具备管理员/root 权限（三平台语义不同） |
 | `relaunch_elevated` | `crates/clv-platform/src/elevation.rs:30` | UAC 重启自身 |
 | `pick_folders` | `crates/clv-platform/src/dialog.rs` | 原生目录选择 |
 | `collect_windows_scan_inputs` | `crates/clv-platform/src/windows_apps.rs:44` | 注册表 / AppData / 快捷方式输入 |
@@ -50,7 +50,7 @@
 | `run_uninstaller` | `crates/clv-platform/src/windows_apps.rs:105` | 执行官方卸载串 |
 | `collect_installer_cache_census` | `crates/clv-platform/src/windows_installer.rs` | MSI 库存普查 |
 
-这个表的组织方式反映了 crate 的边界：`disk`/`process`/`startup` 是跨平台的（内部按 `cfg` 分派），`windows_apps`/`windows_installer`/`elevation` 是 Windows 专属，`dialog` 由 `rfd` 统一。`lib.rs` 只做再导出，把 `windows_*` 也导出，是因为上层用 `cfg` 决定是否调用，而不是靠模块可见性。
+这个表的组织方式反映了 crate 的边界：`disk`/`process`/`startup` 是跨平台的（内部按 `cfg` 分派），`windows_apps`/`windows_installer` 是 Windows 专属，`elevation` 是平台语义差异最大的模块（Windows 有提权流程、Linux 读有效 UID、macOS 恒为真），`dialog` 由 `rfd` 统一。`lib.rs` 只做再导出，把 `windows_*` 也导出，是因为上层用 `cfg` 决定是否调用，而不是靠模块可见性。
 
 ## 内部数据流
 
@@ -99,7 +99,7 @@ flowchart TD
 
 **在\"跨卷预检\"中**：`AppStore` 在清理前调用 `MountTable` 判断回收区与选中项是否在同一卷；如果跨卷且 `soft_delete` 且字节数超过目标卷可用空间，直接拒绝，避免\"复制到一半把系统盘填满\"。
 
-**在\"提权重启\"中**：清理遇到 `elevation_required` → UI 显示按钮 → `request_elevation` → `relaunch_elevated` → 新进程带 `--scan` 启动 → 第二次扫描拿到完整 MSI 普查。
+**在\"提权重启\"中**：清理遇到 `elevation_required` → UI 显示按钮 → `request_elevation` → `relaunch_elevated` → 新进程带 `--scan` 启动 → 第二次扫描拿到完整 MSI 普查。这条链路只在 Windows 成立：`needs_elevation` 现在带 `cfg!(windows)` 守卫（`cleanup.rs:1004-1010`），Linux 上的权限拒绝按普通失败上报并保留系统错误信息，而不是给出一个本应用无法执行的"以管理员身份重启"。
 
 **在\"应用卸载\"中**：`run_uninstaller` 执行官方卸载串；成功后应用重新扫描；`clean_registry_keys` 清理残留键，备份文件进入回收区，恢复时 `restore_registry_backup` 用 `reg import`。
 

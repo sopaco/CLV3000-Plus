@@ -25,13 +25,13 @@
 
 6. **UI 会话与设置分离**：`UiSession` 存在 `ui_session.json`，`selected_item_ids` 是 `Option<Vec<String>>`——`None` 表示"还没保存过"，与"用户刻意清空选择"区分开（`settings/mod.rs:196-210`）。这样 UI 状态的解析失败永远不会重置扫描根或语言。
 
-7. **路径保护有两档**：`is_protected_system_path` 是扫描期宽保护（`/Library`、`/Applications`、`C:\Windows`、`Program Files` 全挡）；`is_destructive_system_path` 是执行期窄保护（放行 `/Applications/*.app`、Installer 根级包，仍拒绝 `/usr`、`/System`）。两者的差异在 `paths.rs:277-306` 有完整注释。
+7. **路径保护有两档**：`is_protected_system_path` 是扫描期宽保护（`/Library`、`/Applications`、`C:\Windows`、`Program Files` 全挡）；`is_destructive_system_path` 是执行期窄保护（放行 `/Applications/*.app`、Installer 根级包，仍拒绝 `/usr`、`/System`）。Linux 有各自的一套顶层黑名单（`bin`/`boot`/`etc`/`usr`/`var`/`snap` 等），但 `/home` 必须保持可扫可删，`/tmp` 只拒绝根目录本身（`paths.rs:288-375`）。两者的差异在 `paths.rs:330-375` 有完整注释。
 
 8. **全局路径支持环境变量前缀**：`resolve_global_path` 支持 `$LOCALAPPDATA/`、`$APPDATA/`、`$TEMP/`、`$USERPROFILE/`，其余相对路径按 home 解析（`paths.rs:52-85`）。这样同一张规则表可以同时描述 macOS 的 `~/.cargo` 和 Windows 的 `%LOCALAPPDATA%\npm-cache`。
 
 9. **扫描路径支持 `~` 与 `%VAR%`**：`expand_scan_path` 展开 `~/`、`~` 和 Windows 百分号变量，并带 32 次循环保护防止自引用（`paths.rs:114-162`）。
 
-10. **默认扫描根分平台**：Windows 覆盖 `Projects`、`source\repos`、`Documents\GitHub`、`dev`、`code`、`workspace`、`Downloads` 等 18 个常见位置；macOS 覆盖 `Projects`、`Developer`、`dev`、`code` 等 8 个（`paths.rs:10-50`）。
+10. **默认扫描根分平台**：Windows 覆盖 `Projects`、`source\repos`、`Documents\GitHub`、`dev`、`code`、`workspace`、`Downloads` 等 18 个常见位置；macOS 覆盖 `Projects`、`Developer`、`dev`、`code` 等 8 个；Linux 覆盖 `Projects`/`projects`、`Workspace`/`workspace`、`src`、`repos`、`git`、`dev`、`Downloads` 等 15 个候选（不存在的不产生条目）（`paths.rs:10-74`）。
 
 ## 关键组件
 

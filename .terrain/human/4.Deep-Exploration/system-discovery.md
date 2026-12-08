@@ -15,8 +15,8 @@
 
 ### 逐应用与浏览器缓存（`system_caches.rs`）
 
-1. **一级子目录即一个缓存条目**：用户缓存根下的一级子目录（排除 Apple 自有名称与规则表已占用的名称）各算一条，对应\"每个应用一份缓存\"（`system_caches.rs:333-357`）。
-2. **浏览器只认白名单**：`CHROMIUM_CACHE_NAMES` 与 `FIREFOX_CACHE_NAMES` 是允许清理的缓存目录名；`Cookies`、`Local Storage`、`Extensions`、`places.sqlite` 永远不列（`system_caches.rs:44-61`）。
+1. **一级子目录即一个缓存条目**：用户缓存根下的一级子目录（排除 Apple 自有名称与规则表已占用的名称）各算一条，对应\"每个应用一份缓存\"（`system_caches.rs:333-370`）。缓存根本身是平台化的：macOS 固定 `~/Library/Caches`，Linux 优先 `$XDG_CACHE_HOME`、否则 `~/.cache`（`system_caches.rs:374-397`），并且只有锚定在**当前**根上的规则才能\"认领\"一级名字，否则自定义 XDG 根会静默丢条目。
+2. **浏览器只认白名单**：`CHROMIUM_CACHE_NAMES` 与 `FIREFOX_CACHE_NAMES` 是允许清理的缓存目录名；`Cookies`、`Local Storage`、`Extensions`、`places.sqlite` 永远不列（`system_caches.rs:44-61`）。Linux 上浏览器缓存根也在 XDG 缓存根下（`google-chrome`、`chromium`、`microsoft-edge`、`BraveSoftware/Brave-Browser`、`mozilla/firefox`），这些名字会先从\"整目录应用缓存\"里排除，避免同一路径出现两次。
 3. **昂贵缓存单独提级**：IDE 索引、语言服务器、Playwright 浏览器等重建代价高的缓存放入 `EXPENSIVE_CACHE_NAMES`，风险为 Caution、类别为 `ExpensiveCache`，而不是混在 Safe 缓存里（`system_caches.rs:63-79`）。
 4. **最近写入降级**：7 天内被写过的缓存不按\"可直接清理\"处理，避免删掉正在使用的缓存（`system_caches.rs:81`、`323-331`）。
 5. **预算硬上限**：20 秒、500 条目、变化探测深度 3/2000 条目（`system_caches.rs:82-87`）。
@@ -29,12 +29,12 @@
 
 ### 临时目录热点（`temp_hotspots.rs`）
 
-9. **不把整个 Temp 算一条**：`discover_temp_hotspots` 把 `$TEMP` 拆成逐子项，用户能看到\"哪个子目录占了 8GB\"，而不是一个笼统的\"Temp 12GB\"（`temp_hotspots.rs:46`）。
+9. **不把整个 Temp 算一条**：`discover_temp_hotspots` 把临时目录拆成逐子项，用户能看到\"哪个子目录占了 8GB\"，而不是一个笼统的\"Temp 12GB\"（`temp_hotspots.rs:46`）。临时目录由 `paths::env_temp_dir` 解析：Windows 走 `TEMP`/`TMP`，其他平台走 `TMPDIR` 并回退 `/tmp`（`paths.rs:130-148`）。
 10. **归档测试残留识别**：`is_archive_test_residue` 识别解压测试留下的目录命名模式（`temp_hotspots.rs:35`）。
 
 ### 卷诊断（`volume_advisor.rs`）
 
-11. **只诊断不删除**：`hiberfil.sys`、`pagefile.sys`、`WinSxS` 被标记为 `CleanupCategory::SystemAdvisor` + `RiskLevel::Protected`（`volume_advisor.rs:33-51`、`66-103`）。它们需要 `powercfg`/DISM 这类系统工具处理，文件删除既不安全也无效。
+11. **只诊断不删除**：`hiberfil.sys`、`pagefile.sys`、`WinSxS` 被标记为 `CleanupCategory::SystemAdvisor` + `RiskLevel::Protected`（`volume_advisor.rs:33-51`、`66-103`）。它们需要 `powercfg`/DISM 这类系统工具处理，文件删除既不安全也无效。这三项是 Windows 专属的；\"散落大文件\"那一段是三平台通用的。
 12. **顺带发现散落大文件**：在 home 下有界遍历（2 万条目），把不在任何项目内的大文件作为诊断项（`volume_advisor.rs:106-130`）。
 
 ### 大文件（`large_files.rs`）
