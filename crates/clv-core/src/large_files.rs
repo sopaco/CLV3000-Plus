@@ -168,10 +168,24 @@ mod tests {
             .unwrap()
             .set_len(LARGE_FILE_THRESHOLD_BYTES + 8)
             .unwrap();
+        // The recovery area lives at a volume root and can hold arbitrarily
+        // large payloads; offering them as "large files" would invite
+        // deleting the user's undo copy.
+        fs::create_dir_all(root.join(".clv-trash")).unwrap();
+        fs::File::create(root.join(".clv-trash/backup.bin"))
+            .unwrap()
+            .set_len(LARGE_FILE_THRESHOLD_BYTES + 8)
+            .unwrap();
 
         let found = scan_large_files(&[root.to_path_buf()]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, big);
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.path.starts_with(root.join(".clv-trash"))),
+            "recovery area must not be suggested as a large file"
+        );
     }
 
     #[test]

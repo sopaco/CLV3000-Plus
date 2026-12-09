@@ -4,7 +4,7 @@ use crate::prelude::*;
 use crate::theme::{ThemePalette, appearance_is_dark, apply_theme, colors};
 use clv_core::{
     LanguagePreference, ThemePreference, diagnostics_dir, format_scan_paths, parse_custom_rules,
-    parse_scan_paths, resolve_theme, save_settings,
+    parse_exclude_paths, parse_scan_paths, resolve_theme, save_settings,
 };
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -792,7 +792,8 @@ impl Render for SettingsView {
                                             let large_count_text =
                                                 large_count.read(cx).value().to_string();
 
-                                            let exclude_paths = parse_scan_paths(&exclude_text);
+                                            let (exclude_paths, rejected_excludes) =
+                                                parse_exclude_paths(&exclude_text);
                                             let custom_rules = parse_custom_rules(&custom_text);
                                             let disabled_rule_ids: Vec<String> = disabled_text
                                                 .lines()
@@ -856,11 +857,16 @@ impl Render for SettingsView {
                                                     },
                                                     cx,
                                                 );
-                                                s.status_message = Some(if invalid {
-                                                    i18n.settings_number_invalid().into()
-                                                } else {
-                                                    i18n.settings_advanced_saved().into()
-                                                });
+                                                s.status_message =
+                                                    Some(if !rejected_excludes.is_empty() {
+                                                        i18n.settings_exclude_paths_rejected(
+                                                            &rejected_excludes.join(", "),
+                                                        )
+                                                    } else if invalid {
+                                                        i18n.settings_number_invalid().into()
+                                                    } else {
+                                                        i18n.settings_advanced_saved().into()
+                                                    });
                                             });
                                         }
                                     }),

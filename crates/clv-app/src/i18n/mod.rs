@@ -755,6 +755,41 @@ impl I18n {
         }
     }
 
+    /// Purge succeeded on every mounted volume, but some areas were skipped
+    /// because their volume is unplugged. Never say "emptied" in this case.
+    pub fn purge_done_unavailable(&self, size: &str, removed: usize, volumes: &str) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("已永久删除 {removed} 项，实际释放 {size}；{volumes} 未挂载，本次未清理")
+            }
+            Language::En => format!(
+                "Permanently deleted {removed} item(s), {size} actually freed; {volumes} is not mounted and was not cleaned"
+            ),
+            Language::Ja => format!(
+                "{removed} 件を完全削除し、{size} を実際に解放しました。{volumes} はマウントされていないため今回は未処理です"
+            ),
+        }
+    }
+
+    pub fn purge_done_unavailable_notification(
+        &self,
+        size: &str,
+        remaining: usize,
+        volumes: &str,
+    ) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "已释放 {size}，另有 {remaining} 项仍在回收区；{volumes} 未挂载，接回后可继续清理"
+            ),
+            Language::En => format!(
+                "Freed {size}; {remaining} item(s) remain in recovery areas; {volumes} is not mounted, reconnect it to finish"
+            ),
+            Language::Ja => format!(
+                "{size} を解放しました。復元エリアには {remaining} 件が残っています。{volumes} がマウントされていないため、再接続後に処理してください"
+            ),
+        }
+    }
+
     // ── Weekly checkup reminder ──────────────────────────────────────────
 
     pub fn weekly_checkup_label(&self) -> &'static str {
@@ -813,16 +848,46 @@ impl I18n {
         self.t("稍后提醒", "Remind me later", "後で通知")
     }
 
-    pub fn cross_volume_blocked(&self, cross: &str, free: &str) -> String {
+    /// The restore target lives on a volume that is not mounted right now.
+    pub fn restore_volume_unavailable(&self, label: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("{label} 未挂载，接回该卷后再恢复这一项"),
+            Language::En => {
+                format!("{label} is not mounted; reconnect that volume and restore again")
+            }
+            Language::Ja => {
+                format!("{label} がマウントされていません。再接続してから復元してください")
+            }
+        }
+    }
+
+    /// Dashboard row for one recovery area.
+    pub fn trash_volume_row(&self, label: &str, size: &str, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("{label}：{size}（{count} 项）"),
+            Language::En => format!("{label}: {size} ({count} item(s))"),
+            Language::Ja => format!("{label}：{size}（{count} 件）"),
+        }
+    }
+
+    /// Compact badge for an entry/area whose volume is not mounted.
+    pub fn volume_unmounted_badge(&self) -> &'static str {
+        self.t("卷未挂载", "volume not mounted", "ボリューム未接続")
+    }
+
+    /// Exclusions that were dropped because they were not absolute: a relative
+    /// entry matches no scan item and would look like protection while doing
+    /// nothing. `list` is the joined raw text of the rejected lines.
+    pub fn settings_exclude_paths_rejected(&self, list: &str) -> String {
         match self.lang {
             Language::Zh => format!(
-                "所选项目中有 {cross} 位于其他磁盘，需先复制到系统盘回收区，但回收区所在磁盘仅剩 {free}。已取消本次清理：请先永久释放回收区，或只选择系统盘内的项目。"
+                "排除路径必须是绝对路径，或以 ~/ 开头（例如 C:\\Users\\me\\cache）。以下条目未被保存：{list}"
             ),
             Language::En => format!(
-                "{cross} of the selection lives on another drive and must be copied into the system-drive recovery area first, but only {free} is free there. Cleanup cancelled: permanently delete the recovery area first, or select items on the system drive only."
+                "Exclusion paths must be absolute or start with ~/ (for example C:\\Users\\me\\cache). These entries were not saved: {list}"
             ),
             Language::Ja => format!(
-                "選択した項目のうち {cross} は別ドライブにあり、システムドライブの復元エリアへコピーする必要がありますが、空き容量は {free} しかありません。削除を中止しました。先に復元エリアを完全削除するか、システムドライブ内の項目のみを選択してください。"
+                "除外パスは絶対パス、または ~/ で始まる形式で指定してください（例: C:\\Users\\me\\cache）。次の項目は保存されませんでした: {list}"
             ),
         }
     }
@@ -1803,18 +1868,50 @@ impl I18n {
         }
     }
 
-    pub fn cleanup_dry_run_summary(&self, count: usize, bytes: u64) -> String {
+    pub fn cleanup_dry_run_summary(
+        &self,
+        count: usize,
+        bytes: u64,
+        trash_unavailable: &[(std::path::PathBuf, String)],
+    ) -> String {
         let size = format_bytes(bytes);
+        let suffix = self.trash_unavailable_suffix(trash_unavailable);
         match self.lang {
             Language::Zh => {
-                format!("试运行：将清理 {count} 项，预计释放 {size}（未做任何改动）")
+                format!("试运行：将清理 {count} 项，预计释放 {size}（未做任何改动）{suffix}")
             }
             Language::En => {
-                format!("Dry run: {count} item(s), {size} would be freed — nothing was changed")
+                format!(
+                    "Dry run: {count} item(s), {size} would be freed — nothing was changed{suffix}"
+                )
             }
             Language::Ja => {
-                format!("ドライラン：{count} 件、{size} を解放予定（変更はありません）")
+                format!("ドライラン：{count} 件、{size} を解放予定（変更はありません）{suffix}")
             }
+        }
+    }
+
+    /// `，N 项因 D: 无法建立回收区而未处理` — shared by the real and dry-run
+    /// summaries so a refused item is never silently dropped from the count.
+    fn trash_unavailable_suffix(&self, items: &[(std::path::PathBuf, String)]) -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        let count = items.len();
+        let mut labels: Vec<&str> = items.iter().map(|(_, label)| label.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let labels = labels.join(", ");
+        match self.lang {
+            Language::Zh => {
+                format!("，{count} 项因 {labels} 无法建立回收区而未处理（原文件未改动）")
+            }
+            Language::En => format!(
+                ", {count} item(s) were kept because {labels} cannot host a recovery area (originals untouched)"
+            ),
+            Language::Ja => format!(
+                "、{count} 件は {labels} に復元エリアを作成できないため未処理です（元のファイルは変更していません）"
+            ),
         }
     }
 
@@ -1910,6 +2007,9 @@ impl I18n {
                     "、{kept} 件のサンドボックスコンテナは macOS に保護され削除できません（Finder で削除してください）"
                 ),
             });
+        }
+        if !report.trash_unavailable.is_empty() {
+            failed_suffix.push_str(&self.trash_unavailable_suffix(&report.trash_unavailable));
         }
         let failed_suffix = failed_suffix.as_str();
         let count = report.success_count;

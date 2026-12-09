@@ -8,14 +8,15 @@ use crate::services::{
 use chrono::Utc;
 use clv_core::{
     AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, Language, MatchQuality,
-    RiskLevel, ScanItem, ScanReport, TrashedEntry, TrashedEntryKind, UiSession, cross_volume_bytes,
+    RiskLevel, ScanItem, ScanReport, TrashRootUsage, TrashedEntry, TrashedEntryKind, UiSession,
     default_selected_item_ids, detect_agent_projects, diagnostics_dir, format_bytes,
-    item_cleanup_bucket, load_last_app_scan, load_last_scan, load_ui_session, purge_all_trash,
-    purge_old_trash, resolve_language, restore_trashed, rule_description_matches_query,
-    save_last_app_scan, save_last_scan, save_settings, save_ui_session, scan_phase_preparing,
-    scan_reminder_days, trash_dir, trash_usage,
+    item_cleanup_bucket, load_last_app_scan, load_last_scan, load_ui_session,
+    non_absolute_excludes, purge_all_trash, purge_old_trash, resolve_language, restore_trashed,
+    rule_description_matches_query, save_last_app_scan, save_last_scan, save_settings,
+    save_ui_session, scan_phase_preparing, scan_reminder_days, trash_dir, trash_usage,
+    trashed_entry_available, trashed_volume_present,
 };
-use clv_platform::{MountTable, pick_folders, primary_disk_usage};
+use clv_platform::{pick_folders, primary_disk_usage};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -227,6 +228,10 @@ pub struct AppStore {
     /// Bytes sitting in the recycle area: cleaned but not yet returned to the OS.
     pub pending_trash_bytes: u64,
     pub pending_trash_count: usize,
+    /// Per-volume rows: each recovery area, its bytes, and whether its volume
+    /// is mounted. The dashboard shows more than one row only when the user
+    /// cleaned items on other volumes.
+    pub pending_trash_roots: Vec<TrashRootUsage>,
     pub purging_trash: bool,
     /// Days since the last scan when the weekly checkup reminder should show.
     pub scan_reminder_days: Option<i64>,
@@ -386,6 +391,7 @@ impl AppStore {
             pending_cleanup_notification: None,
             pending_trash_bytes: 0,
             pending_trash_count: 0,
+            pending_trash_roots: Vec::new(),
             purging_trash: false,
             scan_reminder_days: scan_reminder,
             app_report,
@@ -511,29 +517,39 @@ impl AppStore {
     /// would steal the native undo shortcut from text inputs.
     pub fn undo_last_cleanup(&mut self, cx: &mut Context<Self>) {
         // Restore the whole most recent cleanup, not an arbitrary slice of it.
-        let entries: Vec<TrashedEntry> =
-            self.cleanup_history
-                .records
+        // Pick the newest record that holds file entries even when its volume is
+        // currently unplugged, so "undo" explains the situation instead of
+        // claiming there is nothing to restore.
+        let Some(record) = self.cleanup_history.records.iter().rev().find(|record| {
+            record
+                .trashed
                 .iter()
-                .rev()
-                .find(|record| {
-                    record.trashed.iter().any(|entry| {
-                        entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
-                    })
-                })
-                .map(|record| {
-                    record
-                        .trashed
-                        .iter()
-                        .filter(|entry| {
-                            entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-        if entries.is_empty() {
+                .any(|entry| entry.kind == TrashedEntryKind::File)
+        }) else {
             self.status_message = Some(self.i18n().undo_nothing().into());
+            cx.notify();
+            return;
+        };
+        let locator = clv_platform::trash_volumes();
+        let unavailable_label = record
+            .trashed
+            .iter()
+            .find(|entry| {
+                entry.kind == TrashedEntryKind::File
+                    && !trashed_volume_present(entry, locator.as_ref())
+            })
+            .map(clv_core::trashed_entry_volume_label);
+        let entries: Vec<TrashedEntry> = record
+            .trashed
+            .iter()
+            .filter(|entry| entry.kind == TrashedEntryKind::File && trashed_entry_available(entry))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.status_message = Some(match unavailable_label {
+                Some(label) => self.i18n().restore_volume_unavailable(&label),
+                None => self.i18n().undo_nothing().into(),
+            });
             cx.notify();
             return;
         }
@@ -541,7 +557,7 @@ impl AppStore {
         let mut restored = 0usize;
         let mut failed = 0usize;
         for entry in &entries {
-            match restore_trashed(entry) {
+            match restore_trashed(entry, locator.as_ref()) {
                 Ok(()) => {
                     restored += 1;
                     self.cleanup_history.remove_trashed(&entry.trash_path);
@@ -601,10 +617,15 @@ impl AppStore {
     fn purge_expired_trash(&mut self, days: u32, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             let _ = cx
-                .background_spawn(async move { purge_old_trash(days) })
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    purge_old_trash(locator.as_ref(), days)
+                })
                 .await;
             weak.update(cx, |store, cx| {
-                store.cleanup_history.prune_missing_trash();
+                store
+                    .cleanup_history
+                    .prune_missing_trash(clv_platform::trash_volumes().as_ref());
                 let _ = store.cleanup_history.save();
                 store.refresh_pending_trash(cx);
                 cx.notify();
@@ -615,11 +636,18 @@ impl AppStore {
     }
 
     pub fn refresh_pending_trash(&mut self, cx: &mut Context<Self>) {
+        let history = self.cleanup_history.clone();
         cx.spawn(async move |weak, cx| {
-            let (bytes, count) = cx.background_spawn(async { trash_usage() }).await;
+            let usage = cx
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    trash_usage(locator.as_ref(), &history)
+                })
+                .await;
             weak.update(cx, |store, cx| {
-                store.pending_trash_bytes = bytes;
-                store.pending_trash_count = count;
+                store.pending_trash_bytes = usage.bytes;
+                store.pending_trash_count = usage.count;
+                store.pending_trash_roots = usage.roots;
                 cx.notify();
             })
             .ok();
@@ -660,21 +688,41 @@ impl AppStore {
         self.purging_trash = true;
         self.status_message = Some(self.i18n().purge_in_progress().into());
         cx.notify();
+        let history = self.cleanup_history.clone();
 
         cx.spawn(async move |weak, cx| {
-            let result = cx.background_spawn(async move { purge_all_trash() }).await;
+            let result = cx
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    purge_all_trash(locator.as_ref(), &history)
+                })
+                .await;
             weak.update(cx, |store, cx| {
                 store.purging_trash = false;
                 let i18n = store.i18n();
                 match result {
-                    Ok((freed, removed, remaining)) => {
-                        store.cleanup_history.prune_missing_trash();
+                    Ok(summary) => {
+                        store
+                            .cleanup_history
+                            .prune_missing_trash(clv_platform::trash_volumes().as_ref());
                         let _ = store.cleanup_history.save();
                         store.refresh_pending_trash(cx);
-                        let size = format_bytes(freed);
-                        store.status_message = Some(i18n.purge_done(&size, removed));
-                        store.pending_cleanup_notification =
-                            Some(i18n.purge_done_notification(&size, remaining));
+                        let size = format_bytes(summary.freed_bytes);
+                        if summary.unavailable.is_empty() {
+                            store.status_message = Some(i18n.purge_done(&size, summary.removed));
+                            store.pending_cleanup_notification =
+                                Some(i18n.purge_done_notification(&size, summary.remaining));
+                        } else {
+                            let labels = summary.unavailable.join(", ");
+                            store.status_message =
+                                Some(i18n.purge_done_unavailable(&size, summary.removed, &labels));
+                            store.pending_cleanup_notification =
+                                Some(i18n.purge_done_unavailable_notification(
+                                    &size,
+                                    summary.remaining,
+                                    &labels,
+                                ));
+                        }
                         store.refresh_disk_usage_async(cx);
                     }
                     Err(e) => {
@@ -690,7 +738,13 @@ impl AppStore {
 
     /// Where the recycle area lives, for the "open folder" affordance.
     pub fn trash_location(&self) -> Option<PathBuf> {
-        trash_dir()
+        // Prefer the first recovery area that is reachable right now, so the
+        // "open folder" button never points at an unplugged volume.
+        self.pending_trash_roots
+            .iter()
+            .find(|root| root.available)
+            .map(|root| root.path.clone())
+            .or_else(trash_dir)
     }
 
     pub fn attach_progress_hud(&mut self, hud: Entity<super::hud::ProgressHud>) {
@@ -807,6 +861,18 @@ impl AppStore {
             // Entering the apps view refreshes a stale (≥24h) or missing
             // report; a fresh one is reused (PRD §5.2).
             self.ensure_app_scan(cx);
+        }
+        if page == AppPage::Settings {
+            // Exclusions saved before relative entries were rejected can still
+            // be in settings.json. They protect nothing, so name them here; the
+            // next save drops them through the same validation.
+            let stale = non_absolute_excludes(&self.settings.exclude_paths);
+            if !stale.is_empty() {
+                let notice = self
+                    .i18n()
+                    .settings_exclude_paths_rejected(&stale.join(", "));
+                self.status_message = Some(notice);
+            }
         }
         cx.notify();
     }
@@ -1585,28 +1651,10 @@ impl AppStore {
             return false;
         }
 
-        // Soft delete moves entries into the recycle area. Entries on another
-        // volume are copied there first, so a cleanup can fill the system drive
-        // before anything is removed. Refuse up front instead of failing
-        // halfway through with a half-cleaned tree.
-        if self.settings.soft_delete
-            && let Some(trash) = trash_dir()
-        {
-            let mounts = MountTable::detect();
-            let cross = cross_volume_bytes(&selected, &trash, |path| mounts.key(path));
-            if cross > 0 {
-                let free = mounts.free_bytes(&trash).unwrap_or(0);
-                if cross > free {
-                    self.status_message = Some(
-                        self.i18n()
-                            .cross_volume_blocked(&format_bytes(cross), &format_bytes(free)),
-                    );
-                    cx.notify();
-                    return false;
-                }
-            }
-        }
-
+        // Soft delete now uses the recovery area on each item's own volume, so
+        // there is no cross-volume copy left to pre-check and no "skipped N
+        // items" case. The executor refuses an item whose volume cannot host an
+        // area, and the report names that volume.
         self.cleaning = true;
         self.cleanup_completed = 0;
         self.cleanup_total = selected.len();
@@ -1645,20 +1693,22 @@ impl AppStore {
                             store.cleanup_freed_bytes = 0;
                             store.cleanup_current_path = None;
                             if result.dry_run {
-                                store.status_message = Some(store.i18n().cleanup_dry_run_summary(
+                                let i18n = store.i18n();
+                                let summary = i18n.cleanup_dry_run_summary(
                                     result.preview.len(),
                                     result.freed_bytes,
-                                ));
+                                    &result.trash_unavailable,
+                                );
+                                store.status_message = Some(summary);
                                 store.pending_cleanup_notification = None;
                                 // Preview only: the report, history, trash and
                                 // disk figures are all unchanged on purpose.
                                 cx.notify();
                             } else {
-                                store.status_message = Some(
-                                    store
-                                        .i18n()
-                                        .cleanup_summary(&result, store.settings.soft_delete),
-                                );
+                                let summary = store
+                                    .i18n()
+                                    .cleanup_summary(&result, store.settings.soft_delete);
+                                store.status_message = Some(summary);
                                 store.pending_cleanup_notification =
                                     Some(store.i18n().cleanup_complete_notification(
                                         &result,
@@ -1765,6 +1815,16 @@ impl AppStore {
     }
 
     pub fn restore_trashed_entry(&mut self, entry: TrashedEntry, cx: &mut Context<Self>) {
+        if entry.kind == TrashedEntryKind::File
+            && !trashed_volume_present(&entry, clv_platform::trash_volumes().as_ref())
+        {
+            // The entry is not lost; its volume is unplugged. Say that instead
+            // of surfacing the generic "trash item is gone".
+            let label = clv_core::trashed_entry_volume_label(&entry);
+            self.status_message = Some(self.i18n().restore_volume_unavailable(&label));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |weak, cx| {
             let restore_result = cx
                 .background_spawn({
@@ -1773,7 +1833,7 @@ impl AppStore {
                         if entry.kind == TrashedEntryKind::RegistryKey {
                             clv_platform::restore_registry_backup(&entry)
                         } else {
-                            restore_trashed(&entry)
+                            restore_trashed(&entry, clv_platform::trash_volumes().as_ref())
                         }
                     }
                 })

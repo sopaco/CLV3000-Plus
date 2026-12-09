@@ -4,6 +4,14 @@ use crate::models::{RiskLevel, TechStack};
 use crate::settings::rule::CleanupRule;
 use std::sync::LazyLock;
 
+/// Expensive-to-rebuild children of the broad `~/.cache` rule.
+///
+/// Deleting `~/.cache` whole would take these with it, and they cost real time
+/// and bandwidth to fetch again. The rule is therefore not offered while any of
+/// them exists; the dedicated rules (huggingface / torch) or system-cache
+/// discovery handle them instead. Paths are relative to the rule root.
+const BROAD_CACHE_PROTECTED_SUBPATHS: &[&str] = &["huggingface", "torch", "ms-playwright"];
+
 pub fn global_cache_rules() -> &'static [CleanupRule] {
     #[cfg(target_os = "windows")]
     {
@@ -94,7 +102,8 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     RiskLevel::Caution,
                     CleanupCategory::GlobalCache,
                     RuleDescription::R071,
-                ),
+                )
+                .excluding(BROAD_CACHE_PROTECTED_SUBPATHS),
                 // --- Java / Android / .NET / Flutter ---
                 CleanupRule::global(
                     ".gradle/caches",
@@ -170,8 +179,13 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                 CleanupRule::global(
                     "$LOCALAPPDATA/Docker",
                     TechStack::Other,
-                    RiskLevel::Caution,
-                    CleanupCategory::GlobalCache,
+                    // Docker's data root holds images and named volumes. Those
+                    // are user data, not rebuildable cache: deleting them
+                    // destroys volumes. Diagnostic only, like the volume
+                    // advisor, so it stays visible but can never be cleaned
+                    // here. Use `docker system prune` instead.
+                    RiskLevel::Protected,
+                    CleanupCategory::SystemAdvisor,
                     RuleDescription::R082,
                 ),
                 // --- IDE / Editor ---
@@ -419,15 +433,18 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                 CleanupRule::global(
                     "Library/Containers/com.docker.docker/Data",
                     TechStack::System,
-                    RiskLevel::Caution,
-                    CleanupCategory::GlobalCache,
+                    // VM disk image plus named volumes: user data, not cache.
+                    RiskLevel::Protected,
+                    CleanupCategory::SystemAdvisor,
                     RuleDescription::R135,
                 ),
                 CleanupRule::global(
                     "/var/lib/docker",
                     TechStack::System,
-                    RiskLevel::Caution,
-                    CleanupCategory::GlobalCache,
+                    // Images and named volumes live here; deletion destroys
+                    // volumes. Diagnostic only; use `docker system prune`.
+                    RiskLevel::Protected,
+                    CleanupCategory::SystemAdvisor,
                     RuleDescription::R135,
                 ),
                 CleanupRule::global(
@@ -633,14 +650,18 @@ pub fn global_cache_rules() -> &'static [CleanupRule] {
                     CleanupCategory::GlobalCache,
                     RuleDescription::R173,
                 ),
-                // Broad by nature: listed but never pre-selected.
+                // Broad by nature: listed but never pre-selected. It is also
+                // withheld while an expensive child (huggingface / torch /
+                // ms-playwright) exists, because a whole-directory delete
+                // cannot spare it.
                 CleanupRule::global(
                     ".cache",
                     TechStack::Other,
                     RiskLevel::Caution,
                     CleanupCategory::GlobalCache,
                     RuleDescription::R174,
-                ),
+                )
+                .excluding(BROAD_CACHE_PROTECTED_SUBPATHS),
             ]
         });
         RULES.as_slice()

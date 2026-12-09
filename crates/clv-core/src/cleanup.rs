@@ -1,6 +1,6 @@
 use crate::category::CleanupCategory;
 use crate::models::{RiskLevel, ScanItem};
-use crate::paths::{is_destructive_system_path, user_home_dir};
+use crate::paths::{is_destructive_system_path, is_under, path_has_trash_component, user_home_dir};
 use crate::settings::{AppSettings, trash_dir};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,95 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
+
+/// Name of the provenance file a recovery area keeps for itself.
+///
+/// It lives inside the area so a volume-root recovery area never has to write
+/// into the volume root. Every walk over a recovery area skips it.
+const TRASH_INDEX_FILE: &str = ".clv-trash-index.json";
+
+/// File the platform layer writes to prove a recovery area accepts writes and
+/// removes immediately. Declared here so every area walk skips a leftover probe
+/// from a crashed process instead of counting it as a trashed item.
+pub const TRASH_WRITE_PROBE: &str = ".clv-trash-write-probe";
+
+/// One recovery area: the system one, or a per-volume `<volume>/.clv-trash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRoot {
+    pub path: PathBuf,
+    /// Human label for the volume (`C:`, `D:`, `/Volumes/Ext`). The system
+    /// area's label is the system volume, not the app-data directory.
+    pub label: String,
+}
+
+impl TrashRoot {
+    /// Whether this is the per-user recovery area on the system volume.
+    pub fn is_system(&self) -> bool {
+        trash_dir().as_deref() == Some(self.path.as_path())
+    }
+}
+
+/// Why a volume cannot host a recovery area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashUnavailableReason {
+    /// A network share: refused rather than writing a recovery area into
+    /// someone else's share.
+    NetworkShare,
+    /// No local volume was found for the path.
+    UnknownVolume,
+    /// The area could not be created (read-only media, root ACL, …).
+    CreateFailed(String),
+}
+
+impl std::fmt::Display for TrashUnavailableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NetworkShare => write!(f, "network shares are not used for recovery areas"),
+            Self::UnknownVolume => write!(f, "no local volume found for this path"),
+            Self::CreateFailed(e) => write!(f, "recovery area could not be created: {e}"),
+        }
+    }
+}
+
+/// A volume that cannot hold a recovery area, with the label the UI shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashUnavailable {
+    pub label: String,
+    pub reason: TrashUnavailableReason,
+}
+
+impl std::fmt::Display for TrashUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.label, self.reason)
+    }
+}
+
+/// Resolves the recovery area for a path. Implemented by `clv-platform`, which
+/// owns volume enumeration; core only consumes the result so it stays free of
+/// platform `cfg` branches.
+pub trait TrashLocator: Send + Sync {
+    /// Recovery area for `path`'s volume. With `create`, the area is created
+    /// (and creation failure is reported); without it nothing touches disk, so
+    /// a dry run can ask the same question.
+    fn root_for(&self, path: &Path, create: bool) -> Result<TrashRoot, TrashUnavailable>;
+
+    /// Recovery areas that already exist on mounted volumes, system area first.
+    fn roots(&self) -> Vec<TrashRoot>;
+
+    /// Whether the volume that holds the recovery area `area` is mounted right
+    /// now. This must not be answered by checking a parent directory: a mount
+    /// point (`D:\Mount\X`, `/mnt/ext`) survives unmounting, so its existence
+    /// proves nothing.
+    ///
+    /// The default is the safe answer for callers that cannot ask the platform:
+    /// only the area itself existing counts as reachable. That keeps records
+    /// for an unplugged volume instead of mistaking it for a deleted file. A
+    /// false negative (a manually deleted area) only means records are kept
+    /// longer, never that provenance is destroyed.
+    fn volume_available(&self, area: &Path) -> bool {
+        area.exists()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CleanupProgress {
@@ -38,6 +127,11 @@ pub struct CleanupReport {
     pub elevation_required: bool,
     pub trashed: Vec<PathBuf>,
     pub trashed_entries: Vec<TrashedEntry>,
+    /// Items refused because their volume has no usable recovery area
+    /// (read-only, no permission, network share). The original was not touched
+    /// and nothing was copied elsewhere; the second element is the volume
+    /// label for the summary.
+    pub trash_unavailable: Vec<(PathBuf, String)>,
     /// True when the executor only reported what it would remove. In that
     /// case `success_count` is 0 and `successful_paths` is empty, so the UI
     /// keeps the report intact; `preview` carries the would-be removals.
@@ -128,18 +222,24 @@ impl CleanupHistory {
         atomic_write(&path, &json)
     }
 
-    pub fn append(&mut self, record: CleanupHistoryRecord) {
+    pub fn append(&mut self, record: CleanupHistoryRecord, locator: &dyn TrashLocator) {
         self.records.push(record);
-        self.prune_old();
+        self.prune_old(locator);
     }
 
-    fn prune_old(&mut self) {
+    fn prune_old(&mut self, locator: &dyn TrashLocator) {
         let cutoff = Utc::now() - Duration::days(90);
         // A record is the only provenance for its trashed files. Dropping it
-        // while those files still exist would orphan them and make an
-        // age-based purge unable to tell how old they are.
-        self.records
-            .retain(|r| r.timestamp >= cutoff || r.trashed.iter().any(|e| e.trash_path.exists()));
+        // while those files still exist — or while the volume that holds them
+        // is merely unplugged — would orphan them and make an age-based purge
+        // unable to tell how old they are. The unmounted case must be answered
+        // by the platform: a mount-point directory survives unmounting.
+        self.records.retain(|r| {
+            r.timestamp >= cutoff
+                || r.trashed
+                    .iter()
+                    .any(|e| e.trash_path.exists() || !trashed_volume_present(e, locator))
+        });
     }
 
     pub fn freed_in_days(&self, days: i64) -> u64 {
@@ -177,13 +277,18 @@ impl CleanupHistory {
             .count()
     }
 
+    /// Entries that can be shown in the restore list.
+    ///
+    /// Deliberately does not filter on `trash_path.exists()`: an entry on an
+    /// unplugged volume still exists, and hiding it would look like data loss.
+    /// Callers ask [`trashed_entry_available`] / [`trashed_entry_volume_present`]
+    /// to render the unavailable state.
     pub fn restorable_entries(&self) -> Vec<TrashedEntry> {
         let mut entries: Vec<TrashedEntry> = self
             .records
             .iter()
             .rev()
             .flat_map(|r| r.trashed.iter().cloned())
-            .filter(|e| e.trash_path.exists())
             .collect();
         entries.dedup_by(|a, b| a.trash_path == b.trash_path);
         entries
@@ -197,9 +302,15 @@ impl CleanupHistory {
 
     /// Forget recycle-area records whose files are gone (purged by hand, by
     /// age, or by a failed purge that left a remainder).
-    pub fn prune_missing_trash(&mut self) {
+    ///
+    /// An entry whose volume is not mounted is kept: the file is not gone, we
+    /// just cannot see it. Pruning it here would destroy the only provenance
+    /// and make the file permanently un-purgeable.
+    pub fn prune_missing_trash(&mut self, locator: &dyn TrashLocator) {
         for record in &mut self.records {
-            record.trashed.retain(|e| e.trash_path.exists());
+            record
+                .trashed
+                .retain(|e| e.trash_path.exists() || !trashed_volume_present(e, locator));
         }
     }
 }
@@ -213,6 +324,78 @@ impl Default for CleanupHistory {
 fn cleanup_history_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "clv3000", "plus")
         .map(|d| d.config_dir().join("cleanup_history.json"))
+}
+
+/// Recovery area that holds `trash_path`, derived from the path itself.
+///
+/// Path-based on purpose: it must work for an unplugged volume, where nothing
+/// can be enumerated. The system area is recognised by prefix; a per-volume
+/// area by its `.clv-trash` component.
+pub fn trash_root_of(trash_path: &Path) -> Option<PathBuf> {
+    if let Some(system) = trash_dir()
+        && trash_path.starts_with(&system)
+    {
+        return Some(system);
+    }
+    trash_path
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::paths::is_trash_dir_name)
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Whether the volume holding a trashed entry is mounted right now.
+///
+/// The question is answered by the platform locator, never by checking a
+/// parent path: a mount point (`D:\Mount\X`, `/mnt/ext`) is an ordinary
+/// directory that survives unmounting, so `parent().exists()` would report an
+/// unplugged volume as online and let the retention code drop the only
+/// provenance for files that are merely unreachable.
+pub fn trashed_volume_present(entry: &TrashedEntry, locator: &dyn TrashLocator) -> bool {
+    trash_root_of(&entry.trash_path).is_some_and(|root| locator.volume_available(&root))
+}
+
+/// The per-user recovery area on the system volume, used when no per-volume
+/// locator is configured (unit tests and non-desktop callers).
+fn system_trash_root(create: bool) -> Result<TrashRoot, TrashUnavailable> {
+    let Some(path) = trash_dir() else {
+        return Err(TrashUnavailable {
+            label: "system".into(),
+            reason: TrashUnavailableReason::UnknownVolume,
+        });
+    };
+    if create {
+        fs::create_dir_all(&path).map_err(|e| TrashUnavailable {
+            label: "system".into(),
+            reason: TrashUnavailableReason::CreateFailed(e.to_string()),
+        })?;
+    }
+    Ok(TrashRoot {
+        path,
+        label: String::new(),
+    })
+}
+
+/// Whether the trashed payload itself still exists.
+pub fn trashed_entry_available(entry: &TrashedEntry) -> bool {
+    entry.trash_path.exists()
+}
+
+/// Display label of the volume a trashed entry came from / lives on.
+pub fn trashed_entry_volume_label(entry: &TrashedEntry) -> String {
+    let Some(root) = trash_root_of(&entry.trash_path) else {
+        return String::new();
+    };
+    let label = root_label_from_path(&root);
+    if label.is_empty() {
+        "system".into()
+    } else {
+        label
+    }
 }
 
 /// Provenance for recycle-area entries. Kept OUTSIDE the recycle area so it
@@ -235,23 +418,51 @@ pub struct TrashIndexEntry {
     pub size_bytes: u64,
 }
 
-fn trash_index_path(trash: &Path) -> PathBuf {
+/// Where older versions kept the provenance index: next to the recovery area.
+fn legacy_trash_index_path(trash: &Path) -> PathBuf {
     trash
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("clv_trash_index.json")
 }
 
+/// Current provenance location: inside the recovery area, so a per-volume area
+/// never writes into the volume root. Walks over the area skip this file.
+fn primary_trash_index_path(trash: &Path) -> PathBuf {
+    trash.join(TRASH_INDEX_FILE)
+}
+
+/// Whether a directory entry is the recovery area's own bookkeeping file.
+///
+/// The write probe is included: a process that dies between probing and
+/// cleanup would otherwise leave a file that usage counts as a trashed item
+/// and age-based purge keeps forever for lack of provenance.
+fn is_trash_meta(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == TRASH_INDEX_FILE || name == TRASH_WRITE_PROBE)
+}
+
 fn load_trash_index(trash: &Path) -> TrashIndex {
-    fs::read_to_string(trash_index_path(trash))
+    // Read the current index and, underneath it, the legacy sibling file an
+    // older version wrote. Existing users keep their age-based purge even after
+    // this version starts writing the index inside the area.
+    let mut index = fs::read_to_string(legacy_trash_index_path(trash))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .and_then(|s| serde_json::from_str::<TrashIndex>(&s).ok())
+        .unwrap_or_default();
+    if let Some(current) = fs::read_to_string(primary_trash_index_path(trash))
+        .ok()
+        .and_then(|s| serde_json::from_str::<TrashIndex>(&s).ok())
+    {
+        index.entries.extend(current.entries);
+    }
+    index
 }
 
 fn save_trash_index(trash: &Path, index: &TrashIndex) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(index)?;
-    atomic_write(&trash_index_path(trash), &json)
+    atomic_write(&primary_trash_index_path(trash), &json)
 }
 
 fn record_trash_entry(trash: &Path, dest: &Path, original: &Path, size: u64) -> anyhow::Result<()> {
@@ -278,6 +489,28 @@ fn forget_trash_entries(trash: &Path, removed: &[PathBuf]) {
     {
         tracing::warn!("trash index cleanup failed: {e}");
     }
+    // Keep the legacy file from shadowing a removed entry: it is read as a
+    // fallback, so a stale key there would resurrect provenance for a path
+    // that no longer exists.
+    let legacy_path = legacy_trash_index_path(trash);
+    if legacy_path.exists()
+        && let Some(mut legacy) = fs::read_to_string(&legacy_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<TrashIndex>(&s).ok())
+    {
+        let before = legacy.entries.len();
+        for path in removed {
+            legacy.entries.remove(path);
+        }
+        if legacy.entries.len() != before {
+            let _ = save_trash_index_at(&legacy_path, &legacy);
+        }
+    }
+}
+
+fn save_trash_index_at(path: &Path, index: &TrashIndex) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(index)?;
+    atomic_write(path, &json)
 }
 
 /// Write JSON via a sibling temp file + rename so an interrupted write never
@@ -327,7 +560,10 @@ pub fn cleanup_allowed_roots(settings: &AppSettings) -> Vec<PathBuf> {
 /// Persist a cleanup result from the worker thread, not from a UI callback.
 /// If the window dies before it can render the completion event, the undo
 /// information is still on disk.
-pub fn persist_cleanup_history(report: &CleanupReport) -> anyhow::Result<()> {
+pub fn persist_cleanup_history(
+    report: &CleanupReport,
+    locator: &dyn TrashLocator,
+) -> anyhow::Result<()> {
     if report.dry_run {
         return Ok(());
     }
@@ -349,7 +585,7 @@ pub fn persist_cleanup_history(report: &CleanupReport) -> anyhow::Result<()> {
         elevation_required: report.elevation_required,
     };
     let mut history = CleanupHistory::load();
-    history.append(record);
+    history.append(record, locator);
     history.save()
 }
 
@@ -358,6 +594,9 @@ pub struct CleanupExecutor {
     /// Recycle-area root override. `None` falls back to [`trash_dir`]; tests
     /// inject a temp directory so they never touch real application data.
     trash_root: Option<PathBuf>,
+    /// Per-volume recovery areas. `None` keeps every item on the system area,
+    /// which is also how tests and non-desktop callers run.
+    trash_locator: Option<Arc<dyn TrashLocator>>,
     /// When non-empty, a path may only be deleted if it lives under one of
     /// these roots. Production passes the configured scan roots plus the
     /// per-user roots that global and app-residue rules legitimately target.
@@ -382,6 +621,7 @@ impl CleanupExecutor {
         Self {
             settings,
             trash_root: None,
+            trash_locator: None,
             allowed_roots: Vec::new(),
             installer_verifier: None,
             elevated: true,
@@ -400,6 +640,14 @@ impl CleanupExecutor {
     /// this to keep `cargo test` from writing into the real recycle area.
     pub fn with_trash_root(mut self, root: PathBuf) -> Self {
         self.trash_root = Some(root);
+        self
+    }
+
+    /// Places each item in the recovery area of its own volume. Without this,
+    /// everything falls back to the system area (and a cross-volume move is a
+    /// copy).
+    pub fn with_trash_locator(mut self, locator: Arc<dyn TrashLocator>) -> Self {
+        self.trash_locator = Some(locator);
         self
     }
 
@@ -426,8 +674,21 @@ impl CleanupExecutor {
         self
     }
 
-    fn trash_root(&self) -> Option<PathBuf> {
-        self.trash_root.clone().or_else(trash_dir)
+    /// Recovery area that will hold `path`.
+    ///
+    /// A configured `trash_root` (tests, and callers that want one area) wins,
+    /// then the locator's per-volume answer, then the per-user system area.
+    fn trash_root_for(&self, path: &Path, create: bool) -> Result<TrashRoot, TrashUnavailable> {
+        if let Some(root) = &self.trash_root {
+            return Ok(TrashRoot {
+                path: root.clone(),
+                label: String::new(),
+            });
+        }
+        match &self.trash_locator {
+            Some(locator) => locator.root_for(path, create),
+            None => system_trash_root(create),
+        }
     }
 
     /// Last line of defence before any destructive operation. A stale cached
@@ -457,7 +718,10 @@ impl CleanupExecutor {
         // Mode: freeing them requires an OS-level tool (DISM, powercfg,
         // System Properties), not a file deletion.
         if item.category == CleanupCategory::SystemAdvisor {
-            return Err("system advisor items are never deleted; use the OS tool named in the description".into());
+            return Err(
+                "system advisor items are never deleted; use the OS tool named in the description"
+                    .into(),
+            );
         }
         if is_destructive_system_path(path) {
             return Err("path belongs to the operating system".into());
@@ -467,9 +731,18 @@ impl CleanupExecutor {
         {
             return Err("refusing to delete the home directory".into());
         }
-        if let Some(trash) = self.trash_root()
-            && path.starts_with(&trash)
+        if let Some(trash) = self.trash_root.as_ref()
+            && path.starts_with(trash)
         {
+            return Err("path is inside the recycle area".into());
+        }
+        // Recovery areas can live on any volume, and the volume may be
+        // unenumerable (permissions, an unplugged drive). Refuse by name first,
+        // then by the two roots this process knows about.
+        if path_has_trash_component(path) {
+            return Err("path is inside a recovery area".into());
+        }
+        if trash_dir().is_some_and(|trash| path.starts_with(&trash)) {
             return Err("path is inside the recycle area".into());
         }
         if !self.allowed_roots.is_empty()
@@ -477,9 +750,48 @@ impl CleanupExecutor {
         {
             return Err("path is outside the configured scan roots".into());
         }
+        // The user's exclusion list is a promise, not a hint: a cached report
+        // (last_scan.json and selected_item_ids survive restarts) or a rule
+        // hit produced before the exclusion was added must not delete the
+        // path anyway. The scanner applies the same predicate while walking.
+        if self
+            .settings
+            .exclude_paths
+            .iter()
+            .any(|exclude| is_under(path, exclude))
+        {
+            return Err("path is under a directory the user excluded".into());
+        }
         let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot stat path: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("symbolic links are never deleted".into());
+        // Junctions are reparse points on Windows and `is_symlink` does not see
+        // them. Deleting through one would leave the scanned scope.
+        if is_link_or_reparse(&meta) {
+            return Err("links and reparse points are never deleted".into());
+        }
+        // Whole-directory rules remove the entire subtree, so an exclusion
+        // nested inside the item matters as much as one that contains it:
+        // deleting `~/.cache` must not take the excluded
+        // `~/.cache/huggingface` with it. Refusing the directory is the
+        // fail-closed reading of an exclusion.
+        if meta.is_dir()
+            && self
+                .settings
+                .exclude_paths
+                .iter()
+                .any(|exclude| is_under(exclude, path))
+        {
+            return Err("directory contains a path the user excluded".into());
+        }
+        // The rule table carries the same promise: a broad cache rule such as
+        // `~/.cache` must not take huggingface / torch with it. The scanner
+        // stops offering such a rule, but a cached report can still hold it, so
+        // re-check here exactly like the user exclusions above.
+        if meta.is_dir()
+            && crate::settings::policy_protected_subpaths(item)
+                .iter()
+                .any(|protect| is_under(protect, path))
+        {
+            return Err("directory contains data a cleanup rule protects".into());
         }
         Ok(())
     }
@@ -489,8 +801,8 @@ impl CleanupExecutor {
     /// by a symlink or re-pointed at a system location.
     fn revalidate_before_remove(&self, path: &Path) -> anyhow::Result<()> {
         let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("path turned into a symbolic link after validation");
+        if is_link_or_reparse(&meta) {
+            anyhow::bail!("path turned into a link or reparse point after validation");
         }
         if is_destructive_system_path(path) {
             anyhow::bail!("path now resolves to a system location");
@@ -541,6 +853,7 @@ impl CleanupExecutor {
             elevation_required: false,
             trashed: Vec::new(),
             trashed_entries: Vec::new(),
+            trash_unavailable: Vec::new(),
             dry_run: self.settings.dry_run,
             preview: Vec::new(),
         };
@@ -648,6 +961,35 @@ impl CleanupExecutor {
                 continue;
             }
 
+            // Soft delete needs a recovery area on the item's own volume. If the
+            // volume cannot host one (read-only media, root ACL, network share)
+            // the item is refused and left untouched — never copied onto the
+            // system volume, which is what this design removes. A dry run asks
+            // the same question without creating anything.
+            let trash_root = if self.settings.soft_delete {
+                match self.trash_root_for(&item.path, !self.settings.dry_run) {
+                    Ok(root) => Some(root),
+                    Err(unavailable) => {
+                        tracing::warn!(
+                            "cleanup: no recovery area for {} ({unavailable})",
+                            item.path.display()
+                        );
+                        report
+                            .trash_unavailable
+                            .push((item.path.clone(), unavailable.label));
+                        on_progress(CleanupProgress {
+                            completed: index + 1,
+                            total,
+                            current_path: item.path.clone(),
+                            freed_bytes: report.freed_bytes,
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             // Dry run still runs every safety check, but never touches the
             // filesystem or writes cleanup history.
             if self.settings.dry_run {
@@ -662,7 +1004,7 @@ impl CleanupExecutor {
                 continue;
             }
 
-            match self.remove_path(&item.path, size) {
+            match self.remove_path(&item.path, size, trash_root.as_ref()) {
                 Ok(trash_path) => {
                     report.freed_bytes += size;
                     report.success_count += 1;
@@ -686,7 +1028,7 @@ impl CleanupExecutor {
                 // per-entry sweep instead of failing the whole item.
                 Err(e) if item.path.is_dir() && is_dir_in_use(&e) => {
                     let mut sweep = Sweep::default();
-                    self.sweep_dir(&item.path, &mut sweep);
+                    self.sweep_dir(&item.path, trash_root.as_ref(), &mut sweep);
                     if sweep.removed == 0 && sweep.skipped > 0 {
                         tracing::warn!(
                             "cleanup: nothing inside {} was removable either: {e}",
@@ -715,7 +1057,7 @@ impl CleanupExecutor {
                                 (trash_path.clone(), original.clone(), *bytes)
                             })
                             .collect();
-                        self.record_trash_moves(&moves);
+                        self.record_trash_moves(trash_root.as_ref(), &moves);
                         for (original, trash_path, bytes, name) in sweep.trashed {
                             report.trashed.push(trash_path.clone());
                             report.trashed_entries.push(TrashedEntry {
@@ -742,25 +1084,29 @@ impl CleanupExecutor {
         report
     }
 
-    fn remove_path(&self, path: &Path, size: u64) -> anyhow::Result<Option<PathBuf>> {
+    fn remove_path(
+        &self,
+        path: &Path,
+        size: u64,
+        root: Option<&TrashRoot>,
+    ) -> anyhow::Result<Option<PathBuf>> {
         if !path.exists() {
             return Ok(None);
         }
 
         if self.settings.soft_delete {
-            self.move_to_trash(path, size).map(Some)
+            let root = root.ok_or_else(|| anyhow::anyhow!("no recovery area resolved"))?;
+            self.move_to_trash(path, size, root).map(Some)
         } else {
             force_remove(path)?;
             Ok(None)
         }
     }
 
-    /// Moves one entry into the recycle area and records its provenance.
-    fn move_to_trash(&self, path: &Path, size: u64) -> anyhow::Result<PathBuf> {
-        let dest = self.stage_trash_move(path)?;
-        if let Some(trash) = self.trash_root()
-            && let Err(e) = record_trash_entry(&trash, &dest, path, size)
-        {
+    /// Moves one entry into the recovery area and records its provenance.
+    fn move_to_trash(&self, path: &Path, size: u64, root: &TrashRoot) -> anyhow::Result<PathBuf> {
+        let dest = self.stage_trash_move(path, root)?;
+        if let Err(e) = record_trash_entry(&root.path, &dest, path, size) {
             tracing::warn!(
                 "trash provenance for {} could not be written: {e}",
                 dest.display()
@@ -769,20 +1115,20 @@ impl CleanupExecutor {
         Ok(dest)
     }
 
-    /// Moves `path` into the recycle area without touching the provenance
+    /// Moves `path` into the recovery area without touching the provenance
     /// index: a directory sweep stages hundreds of moves and records them in
     /// one batch, instead of rewriting the whole index once per entry.
-    fn stage_trash_move(&self, path: &Path) -> anyhow::Result<PathBuf> {
-        let trash = self
-            .trash_root()
-            .ok_or_else(|| anyhow::anyhow!("no trash dir"))?;
-        fs::create_dir_all(&trash)?;
+    ///
+    /// The area is on the item's own volume, so this is a rename; the copy
+    /// fallback only remains for restoring a legacy entry to another volume.
+    fn stage_trash_move(&self, path: &Path, root: &TrashRoot) -> anyhow::Result<PathBuf> {
+        fs::create_dir_all(&root.path)?;
         let stamp = Utc::now().format("%Y%m%d-%H%M%S");
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "item".into());
-        let dest = trash.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
+        let dest = root.path.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
         move_entry(path, &dest)?;
         // Provenance is written by the caller after a successful move. If it
         // fails, the entry is still restorable through CleanupHistory, and the
@@ -791,14 +1137,14 @@ impl CleanupExecutor {
     }
 
     /// Records a batch of staged moves in one index write.
-    fn record_trash_moves(&self, moves: &[(PathBuf, PathBuf, u64)]) {
+    fn record_trash_moves(&self, root: Option<&TrashRoot>, moves: &[(PathBuf, PathBuf, u64)]) {
         if moves.is_empty() {
             return;
         }
-        let Some(trash) = self.trash_root() else {
+        let Some(root) = root else {
             return;
         };
-        let mut index = load_trash_index(&trash);
+        let mut index = load_trash_index(&root.path);
         for (dest, original, size) in moves {
             index.entries.insert(
                 dest.clone(),
@@ -809,7 +1155,7 @@ impl CleanupExecutor {
                 },
             );
         }
-        if let Err(e) = save_trash_index(&trash, &index) {
+        if let Err(e) = save_trash_index(&root.path, &index) {
             tracing::warn!(
                 "trash provenance for {} moved entries could not be written: {e}",
                 moves.len()
@@ -850,7 +1196,7 @@ impl CleanupExecutor {
     /// in use — by the browser, by installers, often by this very process.
     /// Sweeping the contents is what a "clean TEMP" user actually wants, and a
     /// locked sub-directory is swept in turn instead of blocking its siblings.
-    fn sweep_dir(&self, dir: &Path, sweep: &mut Sweep) {
+    fn sweep_dir(&self, dir: &Path, root: Option<&TrashRoot>, sweep: &mut Sweep) {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -884,7 +1230,10 @@ impl CleanupExecutor {
             // Soft delete stages the move here; the caller records every
             // staged move in one index write once the sweep is done.
             let moved = if self.settings.soft_delete {
-                self.stage_trash_move(&path).map(Some)
+                match root {
+                    Some(root) => self.stage_trash_move(&path, root).map(Some),
+                    None => Err(anyhow::anyhow!("no recovery area resolved")),
+                }
             } else {
                 force_remove(&path)
                     .map(|()| None)
@@ -903,7 +1252,7 @@ impl CleanupExecutor {
                     }
                 }
                 Err(e) if meta.is_dir() && is_dir_in_use(&e) => {
-                    self.sweep_dir(&path, sweep);
+                    self.sweep_dir(&path, root, sweep);
                 }
                 Err(e) => {
                     tracing::debug!("cleanup: kept {} ({e})", path.display());
@@ -925,23 +1274,6 @@ struct Sweep {
     /// `(original, trash path, bytes, name)` for entries moved into the
     /// recycle area; empty when hard deletion is configured.
     trashed: Vec<(PathBuf, PathBuf, u64, String)>,
-}
-
-/// Total size of `items` that live on a different volume than the recycle area.
-///
-/// Moving those entries into the trash needs a copy+delete fallback, which
-/// temporarily consumes space on the trash volume. Callers use this to refuse a
-/// cleanup that would fill the system drive before deleting anything.
-pub fn cross_volume_bytes<F>(items: &[ScanItem], trash: &Path, volume_of: F) -> u64
-where
-    F: Fn(&Path) -> String,
-{
-    let trash_volume = volume_of(trash);
-    items
-        .iter()
-        .filter(|item| volume_of(&item.path) != trash_volume)
-        .map(|item| item.size_bytes)
-        .sum()
 }
 
 /// Move or rename `src` to `dest`, falling back to copy+delete on cross-volume moves (Windows).
@@ -1098,11 +1430,22 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let target = dst.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
+        // `DirEntry::file_type` does not report Windows junctions, and both the
+        // recursive branch and `fs::copy` would follow one out of the tree.
+        let meta = fs::symlink_metadata(entry.path())?;
+        if is_link_or_reparse(&meta) {
+            #[cfg(windows)]
+            if fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+                // A junction or directory symlink cannot be recreated without
+                // elevation. Keep an empty placeholder: the original is removed
+                // with the item and the link's target is never touched, so no
+                // content is lost, while the copy stays inside the scope.
+                fs::create_dir_all(&target)?;
+                continue;
+            }
             copy_symlink(&entry.path(), &target)?;
+        } else if meta.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target)?;
         }
@@ -1125,17 +1468,117 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     fs::copy(src, dst).map(|_| ())
 }
 
-/// Actual bytes and entry count currently in the recycle area.
+/// One row of the recovery-area usage table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRootUsage {
+    pub label: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub count: usize,
+    /// `false` when the volume is not mounted right now. The bytes/count then
+    /// come from cleanup history, so the UI can show what is waiting there
+    /// without pretending it is reachable.
+    pub available: bool,
+}
+
+/// Aggregate of every known recovery area.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrashUsage {
+    pub bytes: u64,
+    pub count: usize,
+    pub roots: Vec<TrashRootUsage>,
+    /// Labels of recovery areas whose volume is not mounted.
+    pub unavailable: Vec<String>,
+}
+
+/// Every recovery area this process knows about: the ones enumerated on
+/// mounted volumes, plus the ones cleanup history still references (a volume
+/// that is currently unplugged has no enumerable area, but its records remain).
+pub fn known_trash_roots(locator: &dyn TrashLocator, history: &CleanupHistory) -> Vec<TrashRoot> {
+    let mut roots = locator.roots();
+    let mut seen: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
+    for entry in history.restorable_entries() {
+        if entry.kind != TrashedEntryKind::File {
+            continue;
+        }
+        let Some(root) = trash_root_of(&entry.trash_path) else {
+            continue;
+        };
+        if seen.contains(&root) {
+            continue;
+        }
+        seen.push(root.clone());
+        roots.push(TrashRoot {
+            label: root_label_from_path(&root),
+            path: root,
+        });
+    }
+    roots
+}
+
+/// Label for a recovery area derived from its path alone (no enumeration): the
+/// volume root for a per-volume area, empty for the per-user system area.
+fn root_label_from_path(root: &Path) -> String {
+    if trash_dir().as_deref() == Some(root) {
+        return String::new();
+    }
+    root.parent()
+        .map(|volume| volume.display().to_string())
+        .unwrap_or_default()
+}
+
+fn root_label(root: &TrashRoot) -> String {
+    if root.label.is_empty() {
+        "system".into()
+    } else {
+        root.label.clone()
+    }
+}
+
+/// Bytes and entry count a recovery area accounts for in history. Used for an
+/// unmounted volume, where walking is impossible.
+fn history_usage_for(root: &Path, history: &CleanupHistory) -> (u64, usize) {
+    history
+        .restorable_entries()
+        .iter()
+        .filter(|entry| {
+            entry.kind == TrashedEntryKind::File
+                && trash_root_of(&entry.trash_path).as_deref() == Some(root)
+        })
+        .fold((0u64, 0usize), |(bytes, count), entry| {
+            (bytes + entry.size_bytes, count + 1)
+        })
+}
+
+/// Actual bytes and entry count in every known recovery area.
 ///
-/// Walks the trash directory instead of summing history records: recorded
-/// `size_bytes` are scan-time snapshots and can differ from what is on disk,
-/// while orphaned entries have no record at all. The UI must report what a
-/// permanent delete will really free.
-pub fn trash_usage() -> (u64, usize) {
-    let Some(trash) = trash_dir() else {
-        return (0, 0);
-    };
-    trash_usage_at(&trash)
+/// Walks the area instead of summing history records: recorded `size_bytes` are
+/// scan-time snapshots and can differ from what is on disk, while orphaned
+/// entries have no record at all. An unmounted volume is reported separately
+/// with its history figures rather than dropped or presented as empty.
+pub fn trash_usage(locator: &dyn TrashLocator, history: &CleanupHistory) -> TrashUsage {
+    let mut usage = TrashUsage::default();
+    for root in known_trash_roots(locator, history) {
+        let available = locator.volume_available(&root.path);
+        let (bytes, count) = if available {
+            trash_usage_at(&root.path)
+        } else {
+            history_usage_for(&root.path, history)
+        };
+        if !available {
+            usage.unavailable.push(root_label(&root));
+        }
+        usage.bytes += bytes;
+        usage.count += count;
+        usage.roots.push(TrashRootUsage {
+            label: root_label(&root),
+            path: root.path,
+            bytes,
+            count,
+            available,
+        });
+    }
+    usage
 }
 
 fn trash_usage_at(trash: &Path) -> (u64, usize) {
@@ -1146,6 +1589,10 @@ fn trash_usage_at(trash: &Path) -> (u64, usize) {
     let mut count = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
+        // The area's own provenance file is bookkeeping, not a trashed item.
+        if is_trash_meta(&path) {
+            continue;
+        }
         let size = match entry.metadata() {
             Ok(meta) if meta.is_dir() => dir_size_on_disk(&path),
             Ok(meta) => on_disk_size(&meta),
@@ -1157,8 +1604,19 @@ fn trash_usage_at(trash: &Path) -> (u64, usize) {
     (bytes, count)
 }
 
-pub fn purge_old_trash(days: u32) -> anyhow::Result<u64> {
-    purge_old_trash_at(days, Utc::now(), &CleanupHistory::load())
+/// Age-based purge across every mounted recovery area. Unmounted volumes are
+/// skipped untouched so their entries keep their real age.
+pub fn purge_old_trash(locator: &dyn TrashLocator, days: u32) -> anyhow::Result<u64> {
+    let history = CleanupHistory::load();
+    let now = Utc::now();
+    let mut freed = 0;
+    for root in locator.roots() {
+        if !locator.volume_available(&root.path) {
+            continue;
+        }
+        freed += purge_old_trash_in(&root.path, days, now, &history)?;
+    }
+    Ok(freed)
 }
 
 /// Age-based purge.
@@ -1169,17 +1627,6 @@ pub fn purge_old_trash(days: u32) -> anyhow::Result<u64> {
 /// build directory moved into the recycle area today would otherwise be
 /// permanently deleted on the next launch. Entries with no provenance are
 /// kept and logged instead of being guessed at.
-fn purge_old_trash_at(
-    days: u32,
-    now: DateTime<Utc>,
-    history: &CleanupHistory,
-) -> anyhow::Result<u64> {
-    let Some(trash) = trash_dir() else {
-        return Ok(0);
-    };
-    purge_old_trash_in(&trash, days, now, history)
-}
-
 fn purge_old_trash_in(
     trash: &Path,
     days: u32,
@@ -1211,6 +1658,9 @@ fn purge_old_trash_in(
     let mut removed_paths: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(trash)?.flatten() {
         let path = entry.path();
+        if is_trash_meta(&path) {
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(e) => {
@@ -1251,19 +1701,41 @@ fn purge_old_trash_in(
     Ok(freed)
 }
 
-/// Permanently delete everything in the recycle area.
+/// Result of emptying every reachable recovery area.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeSummary {
+    pub freed_bytes: u64,
+    pub removed: usize,
+    pub remaining: usize,
+    /// Volumes that could not be cleaned because they are not mounted. The UI
+    /// must say so instead of reporting a complete purge.
+    pub unavailable: Vec<String>,
+}
+
+/// Permanently delete everything in every reachable recovery area.
 ///
-/// Returns `(freed_bytes, removed_count, remaining_count)`. Entries that cannot
-/// be removed (locked, or owned by another user) are skipped with a warning so
-/// one bad file does not abort the whole purge; `remaining_count` is how many
-/// top-level entries are still there afterwards, so the UI can avoid claiming
-/// "emptied" when it is not. The caller re-reads [`trash_usage`] to refresh the
-/// pending figure.
-pub fn purge_all_trash() -> anyhow::Result<(u64, usize, usize)> {
-    let Some(trash) = trash_dir() else {
-        return Ok((0, 0, 0));
-    };
-    purge_trash_dir(&trash)
+/// Entries that cannot be removed (locked, or owned by another user) are skipped
+/// with a warning so one bad file does not abort the whole purge;
+/// `remaining` is how many top-level entries are still there afterwards, so the
+/// UI can avoid claiming "emptied" when it is not. An unmounted volume is never
+/// treated as emptied: it is returned in `unavailable`. The caller re-reads
+/// [`trash_usage`] to refresh the pending figure.
+pub fn purge_all_trash(
+    locator: &dyn TrashLocator,
+    history: &CleanupHistory,
+) -> anyhow::Result<PurgeSummary> {
+    let mut summary = PurgeSummary::default();
+    for root in known_trash_roots(locator, history) {
+        if !locator.volume_available(&root.path) {
+            summary.unavailable.push(root_label(&root));
+            continue;
+        }
+        let (freed, removed, remaining) = purge_trash_dir(&root.path)?;
+        summary.freed_bytes += freed;
+        summary.removed += removed;
+        summary.remaining += remaining;
+    }
+    Ok(summary)
 }
 
 fn purge_trash_dir(trash: &Path) -> anyhow::Result<(u64, usize, usize)> {
@@ -1275,8 +1747,13 @@ fn purge_trash_dir(trash: &Path) -> anyhow::Result<(u64, usize, usize)> {
     let mut total = 0usize;
     let mut removed_paths: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(trash)?.flatten() {
-        total += 1;
         let path = entry.path();
+        // Never delete the area's own provenance file: it is not a trashed
+        // item and losing it would strand the remaining entries' age.
+        if is_trash_meta(&path) {
+            continue;
+        }
+        total += 1;
         let size = match entry.metadata() {
             Ok(meta) if meta.is_dir() => dir_size_on_disk(&path),
             Ok(meta) => on_disk_size(&meta),
@@ -1298,18 +1775,14 @@ fn purge_trash_dir(trash: &Path) -> anyhow::Result<(u64, usize, usize)> {
     Ok((freed, removed, total - removed))
 }
 
-pub fn restore_trashed(entry: &TrashedEntry) -> anyhow::Result<()> {
+pub fn restore_trashed(entry: &TrashedEntry, locator: &dyn TrashLocator) -> anyhow::Result<()> {
     if entry.kind != TrashedEntryKind::File {
         anyhow::bail!("registry backups are restored by the platform layer");
     }
-    if !entry.trash_path.exists() {
-        anyhow::bail!("trash item is gone");
-    }
-    if entry.original.exists() {
-        anyhow::bail!("original path already exists");
-    }
     // The restore target comes from a JSON file on disk. Never let a stale or
-    // hand-edited record write into an OS location or a filesystem root.
+    // hand-edited record write into an OS location or a filesystem root. This
+    // is checked before availability so a tampered record is refused even when
+    // its volume happens to be offline.
     if !entry.original.is_absolute() || entry.original.components().count() < 3 {
         anyhow::bail!("restore target is not a concrete absolute path");
     }
@@ -1320,6 +1793,17 @@ pub fn restore_trashed(entry: &TrashedEntry) -> anyhow::Result<()> {
         && entry.original == home
     {
         anyhow::bail!("refusing to restore over the home directory");
+    }
+    // Distinguish "the volume is unplugged" from "the entry is gone": the first
+    // is temporary and must not read as data loss.
+    if !trashed_volume_present(entry, locator) {
+        anyhow::bail!("the volume holding this item is not mounted");
+    }
+    if !entry.trash_path.exists() {
+        anyhow::bail!("trash item is gone");
+    }
+    if entry.original.exists() {
+        anyhow::bail!("original path already exists");
     }
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
@@ -1372,6 +1856,7 @@ mod tests {
     use crate::category::CleanupCategory;
     use crate::messages::RuleDescription;
     use crate::models::{RiskLevel, ScanItem, TechStack};
+    use crate::paths::TRASH_DIR_NAME;
     use crate::settings::AppSettings;
 
     fn scan_item(path: PathBuf) -> ScanItem {
@@ -1599,8 +2084,12 @@ mod tests {
             .with_trash_root(trash.clone())
             .with_elevated(true);
 
+        let root = TrashRoot {
+            path: trash.clone(),
+            label: String::new(),
+        };
         let mut sweep = Sweep::default();
-        executor.sweep_dir(&live, &mut sweep);
+        executor.sweep_dir(&live, Some(&root), &mut sweep);
 
         assert!(live.is_dir(), "the swept directory itself must survive");
         assert!(!live.join("a.tmp").exists());
@@ -1619,7 +2108,7 @@ mod tests {
             .iter()
             .map(|(original, trash_path, bytes, _)| (trash_path.clone(), original.clone(), *bytes))
             .collect();
-        executor.record_trash_moves(&moves);
+        executor.record_trash_moves(Some(&root), &moves);
         assert_eq!(load_trash_index(&trash).entries.len(), 2);
     }
 
@@ -1639,7 +2128,7 @@ mod tests {
         .with_elevated(true);
 
         let mut sweep = Sweep::default();
-        executor.sweep_dir(&live, &mut sweep);
+        executor.sweep_dir(&live, None, &mut sweep);
 
         assert_eq!(sweep.removed, 0);
         assert_eq!(sweep.skipped, 0);
@@ -1689,9 +2178,12 @@ mod tests {
         };
         assert_ne!(handle, INVALID_HANDLE_VALUE, "could not open the fixture");
 
-        let executor = CleanupExecutor::new(AppSettings::default())
-            .with_trash_root(trash)
-            .with_elevated(true);
+        let executor = CleanupExecutor::new(AppSettings {
+            soft_delete: true,
+            ..Default::default()
+        })
+        .with_trash_root(trash)
+        .with_elevated(true);
         let report = executor.execute(&[scan_item(live.clone())], |_| {});
 
         // Safety: balanced with the `CreateFileW` above.
@@ -1742,52 +2234,71 @@ mod tests {
         assert_eq!(fs::read_to_string(dest).unwrap(), "payload");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn cross_volume_bytes_sums_only_foreign_volumes() {
-        let mut a = scan_item(PathBuf::from("/data/a"));
-        a.size_bytes = 100;
-        let mut b = scan_item(PathBuf::from("/data/b"));
-        b.size_bytes = 200;
-        let mut c = scan_item(PathBuf::from("/mnt/ext/c"));
-        c.size_bytes = 400;
+    fn copy_does_not_follow_a_junction_out_of_the_item() {
+        let temp = tempfile::tempdir().unwrap();
+        let item = temp.path().join("item");
+        let cache = item.join("Cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("keep.bin"), "cache").unwrap();
 
-        let volume_of = |path: &Path| {
-            if path.starts_with("/mnt/ext") {
-                "/mnt/ext".to_string()
-            } else {
-                "/".to_string()
-            }
-        };
+        // A junction is reported as a normal directory by `DirEntry::file_type`,
+        // so the copy used to recurse into it and duplicate foreign content.
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("user-document.txt"), "private").unwrap();
+        let junction = cache.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .expect("mklink must be available on Windows");
+        assert!(status.success(), "could not create a junction: {status:?}");
 
-        let total = cross_volume_bytes(&[a, b, c], Path::new("/data/trash"), volume_of);
-        assert_eq!(total, 400);
-    }
-
-    #[test]
-    fn cross_volume_bytes_is_zero_when_everything_is_local() {
-        let a = scan_item(PathBuf::from("/data/a"));
-        let total = cross_volume_bytes(&[a], Path::new("/data/trash"), |_| "/".to_string());
-        assert_eq!(total, 0);
+        let copy = temp.path().join("copy");
+        copy_dir_all(&item, &copy).unwrap();
+        assert_eq!(
+            fs::read_to_string(copy.join("Cache").join("keep.bin")).unwrap(),
+            "cache"
+        );
+        assert!(
+            copy.join("Cache").join("link").is_dir(),
+            "the junction is recorded as an empty directory"
+        );
+        assert!(
+            !copy
+                .join("Cache")
+                .join("link")
+                .join("user-document.txt")
+                .exists(),
+            "the copy must not contain the junction target's contents"
+        );
+        assert!(outside.join("user-document.txt").exists());
     }
 
     fn history_with_trashed_at(path: &Path, timestamp: DateTime<Utc>) -> CleanupHistory {
         let mut history = CleanupHistory::new();
-        history.append(CleanupHistoryRecord {
-            timestamp,
-            freed_bytes: 1024,
-            success_count: 1,
-            failed_count: 0,
-            trashed: vec![TrashedEntry {
-                original: PathBuf::from("/original"),
-                trash_path: path.to_path_buf(),
-                size_bytes: 1024,
-                name: "item".into(),
-                kind: crate::cleanup::TrashedEntryKind::File,
-            }],
-            failed: Vec::new(),
-            protected_count: 0,
-            elevation_required: false,
-        });
+        history.append(
+            CleanupHistoryRecord {
+                timestamp,
+                freed_bytes: 1024,
+                success_count: 1,
+                failed_count: 0,
+                trashed: vec![TrashedEntry {
+                    original: PathBuf::from("/original"),
+                    trash_path: path.to_path_buf(),
+                    size_bytes: 1024,
+                    name: "item".into(),
+                    kind: crate::cleanup::TrashedEntryKind::File,
+                }],
+                failed: Vec::new(),
+                protected_count: 0,
+                elevation_required: false,
+            },
+            &TestLocator::new(Vec::new(), Vec::new()),
+        );
         history
     }
 
@@ -1864,7 +2375,39 @@ mod tests {
     }
 
     #[test]
-    fn trash_index_provenance_is_used_when_history_is_gone() {
+    fn legacy_trash_index_entries_still_age_out() {
+        // Versions before per-volume areas wrote the index NEXT TO the system
+        // area. Those users must keep a working age-based purge, so the system
+        // root still reads that file as a fallback.
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        let path = trash.join("20260827-old-target");
+        fs::write(&path, "x".repeat(1024)).unwrap();
+        let now = Utc::now();
+        let mut index = TrashIndex::default();
+        index.entries.insert(
+            path.clone(),
+            TrashIndexEntry {
+                timestamp: now - Duration::days(8),
+                original: PathBuf::from("/original"),
+                size_bytes: 1024,
+            },
+        );
+        assert_eq!(
+            legacy_trash_index_path(&trash),
+            temp.path().join("clv_trash_index.json"),
+            "legacy location is the sibling of the system area"
+        );
+        save_trash_index_at(&legacy_trash_index_path(&trash), &index).unwrap();
+
+        let freed = purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap();
+        assert!(freed > 0);
+        assert!(!path.exists(), "legacy-only provenance must still expire");
+    }
+
+    #[test]
+    fn current_trash_index_entries_still_age_out() {
         let temp = tempfile::tempdir().unwrap();
         let trash = temp.path().join("trash");
         fs::create_dir_all(&trash).unwrap();
@@ -1923,6 +2466,49 @@ mod tests {
     }
 
     #[test]
+    fn excluded_paths_are_refused_at_execution_time() {
+        // A stale report can outlive the exclusion: the executor must not
+        // trust that the scanner already filtered these out.
+        let temp = tempfile::tempdir().unwrap();
+        let excluded = temp.path().join("keep");
+        let src = excluded.join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("artifact"), "x".repeat(1024)).unwrap();
+
+        let settings = AppSettings {
+            soft_delete: false,
+            exclude_paths: vec![excluded.clone()],
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert_eq!(report.protected.len(), 1);
+        assert!(src.exists());
+    }
+
+    #[test]
+    fn directories_containing_excluded_paths_are_refused() {
+        // ~/.cache must not silently take the excluded ~/.cache/huggingface.
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let excluded = cache.join("huggingface");
+        fs::create_dir_all(&excluded).unwrap();
+        fs::write(excluded.join("model.bin"), "x".repeat(1024)).unwrap();
+
+        let settings = AppSettings {
+            soft_delete: false,
+            exclude_paths: vec![excluded.clone()],
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(cache.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert_eq!(report.protected.len(), 1);
+        assert!(excluded.join("model.bin").exists());
+    }
+
+    #[test]
     fn paths_outside_allowed_roots_are_refused() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("target");
@@ -1954,7 +2540,7 @@ mod tests {
             name: "item".into(),
             kind: TrashedEntryKind::File,
         };
-        assert!(restore_trashed(&entry).is_err());
+        assert!(restore_trashed(&entry, &TestLocator::new(Vec::new(), Vec::new())).is_err());
         assert!(!Path::new("/etc/clv-should-not-be-written").exists());
     }
 
@@ -2074,5 +2660,331 @@ mod tests {
 
         assert_eq!(report.success_count, 1);
         assert!(!src.exists());
+    }
+
+    // ── per-volume recovery areas ─────────────────────────────────────────
+
+    /// Deterministic locator: each prefix maps to one area. `root_for` mirrors
+    /// production by creating the area only when asked. `offline` simulates a
+    /// volume that is unplugged even though its mount-point directory exists.
+    struct TestLocator {
+        roots: Vec<TrashRoot>,
+        mapping: Vec<(PathBuf, TrashRoot)>,
+        offline: bool,
+    }
+
+    impl TestLocator {
+        fn new(mapping: Vec<(PathBuf, TrashRoot)>, roots: Vec<TrashRoot>) -> Self {
+            Self {
+                roots,
+                mapping,
+                offline: false,
+            }
+        }
+
+        fn offline(mapping: Vec<(PathBuf, TrashRoot)>, roots: Vec<TrashRoot>) -> Self {
+            Self {
+                roots,
+                mapping,
+                offline: true,
+            }
+        }
+
+        fn single(prefix: &Path, root: &Path, label: &str) -> Self {
+            let root = TrashRoot {
+                path: root.to_path_buf(),
+                label: label.into(),
+            };
+            Self::new(vec![(prefix.to_path_buf(), root.clone())], vec![root])
+        }
+    }
+
+    impl TrashLocator for TestLocator {
+        fn root_for(&self, path: &Path, create: bool) -> Result<TrashRoot, TrashUnavailable> {
+            let Some((_, root)) = self
+                .mapping
+                .iter()
+                .find(|(prefix, _)| path.starts_with(prefix))
+            else {
+                return Err(TrashUnavailable {
+                    label: "unknown".into(),
+                    reason: TrashUnavailableReason::UnknownVolume,
+                });
+            };
+            if create {
+                fs::create_dir_all(&root.path).map_err(|e| TrashUnavailable {
+                    label: root.label.clone(),
+                    reason: TrashUnavailableReason::CreateFailed(e.to_string()),
+                })?;
+            }
+            Ok(root.clone())
+        }
+
+        fn roots(&self) -> Vec<TrashRoot> {
+            self.roots.clone()
+        }
+
+        fn volume_available(&self, area: &Path) -> bool {
+            !self.offline && area.exists()
+        }
+    }
+
+    fn history_entry(path: &Path) -> CleanupHistoryRecord {
+        CleanupHistoryRecord {
+            timestamp: Utc::now(),
+            freed_bytes: 1024,
+            success_count: 1,
+            failed_count: 0,
+            trashed: vec![TrashedEntry {
+                original: PathBuf::from("/original"),
+                trash_path: path.to_path_buf(),
+                size_bytes: 1024,
+                name: "item".into(),
+                kind: TrashedEntryKind::File,
+            }],
+            failed: Vec::new(),
+            protected_count: 0,
+            elevation_required: false,
+        }
+    }
+
+    #[test]
+    fn prune_missing_trash_keeps_entries_on_an_unmounted_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("Ext");
+        let entry_path = volume.join(TRASH_DIR_NAME).join("20260101-item");
+        let mut history = CleanupHistory::new();
+        history.records.push(history_entry(&entry_path));
+        let locator = TestLocator::new(Vec::new(), Vec::new());
+
+        // The volume is unplugged: nothing exists, but the entry is not lost.
+        history.prune_missing_trash(&locator);
+        assert_eq!(
+            history.restorable_entries().len(),
+            1,
+            "an unmounted entry must stay visible"
+        );
+        let entry = &history.restorable_entries()[0];
+        assert!(!trashed_volume_present(entry, &locator));
+        assert!(!trashed_entry_available(entry));
+
+        // The volume comes back and the file is truly gone -> forget it.
+        fs::create_dir_all(volume.join(TRASH_DIR_NAME)).unwrap();
+        history.prune_missing_trash(&locator);
+        assert!(history.restorable_entries().is_empty());
+    }
+
+    #[test]
+    fn a_surviving_mount_point_does_not_prove_the_volume_is_mounted() {
+        let temp = tempfile::tempdir().unwrap();
+        // A mount-point directory (`D:\Mount\X`, `/mnt/ext`) remains after the
+        // volume is unplugged; only the platform can tell it is offline.
+        let mount_point = temp.path().join("mnt-ext");
+        fs::create_dir_all(&mount_point).unwrap();
+        let entry_path = mount_point.join(TRASH_DIR_NAME).join("20260101-item");
+        let area = mount_point.join(TRASH_DIR_NAME);
+        let mut history = CleanupHistory::new();
+        history.records.push(history_entry(&entry_path));
+
+        let locator = TestLocator::offline(
+            vec![(
+                mount_point.clone(),
+                TrashRoot {
+                    path: area,
+                    label: "Ext".into(),
+                },
+            )],
+            Vec::new(),
+        );
+        history.prune_missing_trash(&locator);
+
+        assert_eq!(
+            history.restorable_entries().len(),
+            1,
+            "the mount point exists, but the volume does not"
+        );
+        assert!(!trashed_volume_present(
+            &history.restorable_entries()[0],
+            &locator
+        ));
+    }
+
+    #[test]
+    fn prune_old_keeps_records_on_an_unmounted_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("Ext");
+        let entry_path = volume.join(TRASH_DIR_NAME).join("20200101-item");
+        let mut history = CleanupHistory::new();
+        let mut record = history_entry(&entry_path);
+        record.timestamp = Utc::now() - Duration::days(100);
+        history.records.push(record);
+
+        // Older than the 90-day cap, but its volume is unplugged: dropping the
+        // record would make the entry un-purgeable forever.
+        let locator = TestLocator::new(Vec::new(), Vec::new());
+        history.prune_old(&locator);
+        assert_eq!(history.records.len(), 1);
+
+        // Volume present, file gone -> the stale record is dropped.
+        fs::create_dir_all(volume.join(TRASH_DIR_NAME)).unwrap();
+        history.prune_old(&locator);
+        assert!(history.records.is_empty());
+    }
+
+    #[test]
+    fn validate_item_refuses_any_path_inside_a_recovery_area() {
+        let temp = tempfile::tempdir().unwrap();
+        let executor = CleanupExecutor::new(AppSettings::default());
+        for name in [".clv-trash", ".CLV-TRASH"] {
+            let item = scan_item(temp.path().join(name).join("20260101-item"));
+            let err = executor
+                .validate_item(&item)
+                .expect_err("a recovery-area path must be refused");
+            assert!(
+                err.contains("recovery area"),
+                "unexpected reason for {name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unusable_volume_refuses_the_item_and_keeps_the_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("cache");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("payload"), "x".repeat(1024)).unwrap();
+
+        // The area's parent is a FILE, so creating the area fails exactly like
+        // a read-only or permission-denied volume root.
+        let blocker = temp.path().join("blocked-volume");
+        fs::write(&blocker, "not a directory").unwrap();
+        let area = blocker.join(TRASH_DIR_NAME);
+        let locator = TestLocator::single(temp.path(), &area, "Z:");
+
+        let settings = AppSettings {
+            soft_delete: true,
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings)
+            .with_allowed_roots(vec![temp.path().to_path_buf()])
+            .with_trash_locator(std::sync::Arc::new(locator))
+            .execute(&[scan_item(src.clone())], |_| {});
+
+        assert_eq!(report.success_count, 0);
+        assert_eq!(
+            report.trash_unavailable,
+            vec![(src.clone(), "Z:".to_string())],
+            "the refused item names its volume"
+        );
+        assert!(
+            src.join("payload").exists(),
+            "the original must be untouched"
+        );
+        assert!(!area.exists(), "nothing may be created or copied");
+    }
+
+    #[test]
+    fn purge_all_trash_does_not_claim_success_for_unmounted_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("system-trash");
+        fs::create_dir_all(&system).unwrap();
+        let live = system.join("20260101-live");
+        fs::write(&live, "x".repeat(1024)).unwrap();
+        let probe = system.join(TRASH_WRITE_PROBE);
+        fs::write(&probe, "probe").unwrap();
+
+        // One mounted area (system) and one entry on an unplugged volume.
+        let missing_volume = temp.path().join("Ext");
+        let missing_entry = missing_volume.join(TRASH_DIR_NAME).join("20260101-gone");
+        let mut history = CleanupHistory::new();
+        history.records.push(history_entry(&missing_entry));
+
+        let locator = TestLocator::new(
+            Vec::new(),
+            vec![TrashRoot {
+                path: system.clone(),
+                label: "system".into(),
+            }],
+        );
+        let summary = purge_all_trash(&locator, &history).unwrap();
+
+        assert!(!live.exists());
+        assert!(
+            probe.exists(),
+            "the area's own bookkeeping must survive a purge"
+        );
+        assert_eq!(summary.removed, 1);
+        assert!(
+            summary
+                .unavailable
+                .iter()
+                .any(|label| label.contains("Ext")),
+            "unavailable: {:?}",
+            summary.unavailable
+        );
+        assert_eq!(
+            history.restorable_entries().len(),
+            1,
+            "the unmounted entry's record must survive"
+        );
+    }
+
+    #[test]
+    fn trash_usage_reports_each_recovery_area_and_missing_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = temp.path().join("system-trash");
+        let volume = temp.path().join("Ext");
+        let volume_area = volume.join(TRASH_DIR_NAME);
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(&volume_area).unwrap();
+        fs::write(system.join("a"), "x".repeat(1024)).unwrap();
+        fs::write(volume_area.join("b"), "x".repeat(2048)).unwrap();
+        // The area's own provenance file must not be counted as an item.
+        fs::write(primary_trash_index_path(&system), "{\"entries\":{}}").unwrap();
+        // A write probe left behind by a crashed process is bookkeeping too.
+        fs::write(system.join(TRASH_WRITE_PROBE), "probe").unwrap();
+
+        let missing_volume = temp.path().join("Unplugged");
+        let missing_entry = missing_volume.join(TRASH_DIR_NAME).join("20260101-gone");
+        let mut history = CleanupHistory::new();
+        history.records.push(history_entry(&missing_entry));
+
+        let locator = TestLocator::new(
+            Vec::new(),
+            vec![
+                TrashRoot {
+                    path: system.clone(),
+                    label: "system".into(),
+                },
+                TrashRoot {
+                    path: volume_area.clone(),
+                    label: "E:".into(),
+                },
+            ],
+        );
+
+        let usage = trash_usage(&locator, &history);
+        assert_eq!(usage.roots.len(), 3);
+        let system_row = usage.roots.iter().find(|row| row.path == system).unwrap();
+        assert!(system_row.available);
+        assert_eq!(system_row.count, 1, "the index file is not an item");
+        let volume_row = usage
+            .roots
+            .iter()
+            .find(|row| row.path == volume_area)
+            .unwrap();
+        assert!(volume_row.available);
+        assert_eq!(volume_row.count, 1);
+        // Aggregate includes the unmounted area's history figures, so the UI
+        // can say "1 item waiting on E:" instead of hiding it.
+        assert_eq!(usage.count, 3);
+        let missing_row = usage
+            .roots
+            .iter()
+            .find(|row| row.path.starts_with(&missing_volume))
+            .unwrap();
+        assert!(!missing_row.available);
+        assert_eq!(missing_row.count, 1);
+        assert!(usage.unavailable.iter().any(|l| l.contains("Unplugged")));
     }
 }

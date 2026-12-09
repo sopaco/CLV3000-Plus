@@ -1,6 +1,7 @@
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, TechStack};
+use std::path::{Path, PathBuf};
 
 /// Known cleanup targets relative to a project root or global cache.
 #[derive(Debug, Clone)]
@@ -17,6 +18,10 @@ pub struct CleanupRule {
     pub relative_prefix: Option<&'static str>,
     /// Parent directory name must match (e.g. `vendor` for Ruby `vendor/bundle`).
     pub requires_parent: Option<&'static str>,
+    /// Subdirectories (relative to this rule's root) that a whole-directory
+    /// delete must never remove. A rule whose root contains one of these is not
+    /// offered at all, because removing a directory cannot spare a subtree.
+    pub exclude_subpaths: &'static [&'static str],
 }
 
 impl CleanupRule {
@@ -37,6 +42,7 @@ impl CleanupRule {
             requires_marker: None,
             relative_prefix: None,
             requires_parent: None,
+            exclude_subpaths: &[],
         }
     }
 
@@ -57,6 +63,7 @@ impl CleanupRule {
             requires_marker: None,
             relative_prefix: None,
             requires_parent: None,
+            exclude_subpaths: &[],
         }
     }
 
@@ -79,6 +86,27 @@ impl CleanupRule {
             requires_parent: Some(name),
             ..self
         }
+    }
+
+    /// Declares subdirectories of this rule's root that must survive a
+    /// whole-directory delete (e.g. model caches under `~/.cache`).
+    pub const fn excluding(self, subpaths: &'static [&'static str]) -> Self {
+        Self {
+            exclude_subpaths: subpaths,
+            ..self
+        }
+    }
+
+    /// Existing excluded subdirectories for `root`, as absolute paths.
+    ///
+    /// Skip rules that do not use excludes cheaply: most rules return an empty
+    /// slice without touching the filesystem.
+    pub fn protected_subpaths(&self, root: &Path) -> Vec<PathBuf> {
+        self.exclude_subpaths
+            .iter()
+            .map(|sub| root.join(sub))
+            .filter(|path| path.exists())
+            .collect()
     }
 }
 

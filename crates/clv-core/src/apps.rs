@@ -13,6 +13,9 @@
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, ScanItem, TechStack};
+use crate::orphan_policy::{SlotPolicy, slot_spec, slot_targets};
+use crate::scanner::is_symlink_or_unreadable;
+use crate::settings::is_protected_system_path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -943,11 +946,12 @@ struct AppTarget {
 }
 
 /// An unmatched `~/Library` slot entry — the input list for orphan
-/// detection (M1.5).
+/// detection (M1.5). The slot policy decides which paths inside it may be
+/// offered; it comes from the same table the cleanup scanner reads.
 struct OrphanCandidate {
     name: String,
     path: PathBuf,
-    last_modified: Option<DateTime<Utc>>,
+    policy: SlotPolicy,
 }
 
 /// For every Library slot entry, attribute it to the best-matching app.
@@ -985,43 +989,95 @@ fn match_library_residue(
                 continue;
             }
             let path = entry.path();
-            let last_modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from);
             let Some((target, quality)) = best_match_for(&entry_name, &targets, slot) else {
+                // Only slots that can hold orphan residue may become candidates;
+                // evidence-only slots never become delete targets and a lone
+                // configuration file is not evidence that an app is gone.
+                let Some(spec) = slot_spec(slot.dir) else {
+                    continue;
+                };
+                if !spec.policy.yields_orphans() {
+                    continue;
+                }
                 unmatched.push(OrphanCandidate {
                     name: entry_name,
                     path,
-                    last_modified,
+                    policy: spec.policy,
                 });
                 continue;
             };
-            let (size_bytes, _truncated) = crate::scanner::dir_size(&path, cancel);
-            apps[target.index].related_items.push(RelatedItem {
+            push_residue_items(
+                &mut apps[target.index],
+                slot,
+                &path,
+                &entry_name,
                 quality,
-                item: ScanItem {
-                    id: format!("{}:{}", apps[target.index].id, path.display()),
-                    path,
-                    name: entry_name,
-                    size_bytes,
-                    stack: TechStack::Other,
-                    // Protected apps (Safari, …) get protected residue too.
-                    risk: if apps[target.index].risk == RiskLevel::Protected {
-                        RiskLevel::Protected
-                    } else {
-                        slot.risk
-                    },
-                    category: slot.category,
-                    description: category_description(slot.category),
-                    project_root: None,
-                    last_modified,
-                },
-            });
+                cancel,
+            );
         }
     }
     unmatched
+}
+
+/// Add the residual items an installed app may offer for one matched slot
+/// entry.
+///
+/// This is the same expansion the cleanup scanner and the orphan list use
+/// ([`slot_targets`]): a mixed slot contributes only its allowlisted cache/log
+/// children (described by `R220`), a cache-only slot is offered whole, a file
+/// slot contributes the file itself, and an evidence-only slot contributes
+/// nothing. A link or a system-protected path is skipped: the executor would
+/// refuse it anyway, and measuring through it would leave the app's directory.
+fn push_residue_items(
+    app: &mut AppEntry,
+    slot: &LibrarySlot,
+    entry_path: &Path,
+    entry_name: &str,
+    quality: MatchQuality,
+    cancel: &AtomicBool,
+) {
+    let Some(spec) = slot_spec(slot.dir) else {
+        return;
+    };
+    let wants_file = matches!(spec.policy, SlotPolicy::WholeFile);
+    for target in slot_targets(entry_path, spec.policy) {
+        let Ok(meta) = std::fs::symlink_metadata(&target.path) else {
+            continue;
+        };
+        if is_symlink_or_unreadable(&target.path) || is_protected_system_path(&target.path) {
+            continue;
+        }
+        // A file slot never offers a directory and vice versa.
+        if wants_file != meta.is_file() {
+            continue;
+        }
+        let (size_bytes, _truncated) = crate::scanner::dir_size(&target.path, cancel);
+        let (name, description) = match target.label {
+            Some(label) => (format!("{entry_name} ({label})"), RuleDescription::R220),
+            None => (entry_name.to_string(), category_description(slot.category)),
+        };
+        let last_modified = meta.modified().ok().map(DateTime::<Utc>::from);
+        app.related_items.push(RelatedItem {
+            quality,
+            item: ScanItem {
+                id: format!("{}:{}", app.id, target.path.display()),
+                path: target.path,
+                name,
+                size_bytes,
+                stack: TechStack::Other,
+                // Protected apps (Safari, …) get protected residue too.
+                risk: if app.risk == RiskLevel::Protected {
+                    RiskLevel::Protected
+                } else {
+                    slot.risk
+                },
+                category: slot.category,
+                description,
+                project_root: None,
+                last_modified,
+            },
+        });
+    }
 }
 
 /// Well-known Apple service/entry names that carry neither a `com.apple.`
@@ -1052,6 +1108,14 @@ fn is_apple_owned_entry(name: &str) -> bool {
 /// Orphaned-residue gates (PRD §9, M1.5 decision). Apple-prefixed entries
 /// are blacklisted during matching; a surviving candidate must additionally
 /// pass the size and staleness gates below.
+///
+/// The floor is deliberately 10x the cleanup scanner's 1 MB
+/// ([`crate::orphans::ORPHAN_MIN_BYTES`]): this view groups entries into a
+/// suspected app and needs to keep plist-level noise out, while the scanner
+/// lists standalone items where 1 MB is already meaningful. Staleness also
+/// differs — this view reads the offered path's own mtime, the scanner uses
+/// [`crate::scanner::latest_change_bounded`]. Both differences are intentional
+/// and locked by `orphan_size_floor_differs_from_the_scanner_on_purpose`.
 const ORPHAN_MIN_BYTES: u64 = 10 * 1024 * 1024;
 const ORPHAN_STALE_DAYS: i64 = 90;
 
@@ -1059,6 +1123,12 @@ const ORPHAN_STALE_DAYS: i64 = 90;
 /// `Orphan` entities, aggregated by their normalized stem — one entity per
 /// suspected uninstalled app. Orphans have no bundle (`app_path == None`),
 /// carry `Caution` risk and are therefore never pre-checked.
+///
+/// The offered paths come from [`slot_targets`], the same expansion the
+/// cleanup scanner uses: a mixed slot lists only allowlisted cache/log
+/// children (never its root), a cache-only slot is offered whole, and the
+/// whole-dir entries keep the original `R152` description while narrowed
+/// children use `R219`.
 fn build_orphan_entries(candidates: &[OrphanCandidate], cancel: &AtomicBool) -> Vec<AppEntry> {
     if candidates.is_empty() {
         return Vec::new();
@@ -1071,35 +1141,60 @@ fn build_orphan_entries(candidates: &[OrphanCandidate], cancel: &AtomicBool) -> 
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Gate 2: minimum size — keeps plist-level noise out of the list.
-        let (size_bytes, _truncated) = crate::scanner::dir_size(&candidate.path, cancel);
-        if size_bytes < ORPHAN_MIN_BYTES {
-            continue;
-        }
-        // Gate 3: untouched for ≥90 days — apps on external drives may come
-        // back; the grace period absorbs that false-positive source.
-        let Some(modified) = candidate.last_modified else {
-            continue;
-        };
-        if modified > cutoff {
-            continue;
-        }
         let stem = orphan_stem(&candidate.name);
-        let item = ScanItem {
-            id: format!("orphan:{}", candidate.path.display()),
-            path: candidate.path.clone(),
-            name: candidate.name.clone(),
-            size_bytes,
-            stack: TechStack::Other,
-            risk: RiskLevel::Caution,
-            category: CleanupCategory::OrphanResidue,
-            description: RuleDescription::R152,
-            project_root: None,
-            last_modified: candidate.last_modified,
-        };
-        match groups.iter_mut().find(|(key, _, _)| *key == stem) {
-            Some((_, _, items)) => items.push(item),
-            None => groups.push((stem, orphan_display_name(&candidate.name), vec![item])),
+        for target in slot_targets(&candidate.path, candidate.policy) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // Fail closed on anything that is not a plain directory: a link
+            // would make both the size and the delete target leave the app's
+            // own directory, and the executor refuses links anyway.
+            if !target.path.is_dir()
+                || is_symlink_or_unreadable(&target.path)
+                || is_protected_system_path(&target.path)
+            {
+                continue;
+            }
+            // Gate 2: minimum size — keeps plist-level noise out of the list.
+            let (size_bytes, _truncated) = crate::scanner::dir_size(&target.path, cancel);
+            if size_bytes < ORPHAN_MIN_BYTES {
+                continue;
+            }
+            // Gate 3: untouched for ≥90 days — apps on external drives may
+            // come back; the grace period absorbs that false-positive source.
+            let Some(modified) = target_mtime(&target.path) else {
+                continue;
+            };
+            if modified > cutoff {
+                continue;
+            }
+            let (name, description) = match target.label {
+                Some(label) => (
+                    format!("{} ({label})", candidate.name),
+                    RuleDescription::R219,
+                ),
+                None => (candidate.name.clone(), RuleDescription::R152),
+            };
+            let item = ScanItem {
+                id: format!("orphan:{}", target.path.display()),
+                path: target.path,
+                name,
+                size_bytes,
+                stack: TechStack::Other,
+                risk: RiskLevel::Caution,
+                category: CleanupCategory::OrphanResidue,
+                description,
+                project_root: None,
+                last_modified: Some(modified),
+            };
+            match groups.iter_mut().find(|(key, _, _)| *key == stem) {
+                Some((_, _, items)) => items.push(item),
+                None => groups.push((
+                    stem.clone(),
+                    orphan_display_name(&candidate.name),
+                    vec![item],
+                )),
+            }
         }
     }
 
@@ -1143,6 +1238,16 @@ fn orphan_stem(name: &str) -> String {
 /// Display form of a candidate: the extension-stripped stem.
 fn orphan_display_name(name: &str) -> String {
     entry_match_names(name)[1].to_string()
+}
+
+/// The emitted path's own modification time. `None` means "unknown": the entry
+/// is left out rather than assumed to be old.
+fn target_mtime(path: &Path) -> Option<DateTime<Utc>> {
+    std::fs::symlink_metadata(path)
+        .ok()?
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
 }
 
 fn best_match_for<'a>(
@@ -1850,16 +1955,16 @@ mod tests {
         write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
         let caches = library.join("Caches");
         std::fs::create_dir_all(&caches).unwrap();
-        let prefs = library.join("Preferences");
-        std::fs::create_dir_all(&prefs).unwrap();
+        let support = library.join("Application Support");
+        std::fs::create_dir_all(&support).unwrap();
 
-        // Same suspected app, two slots: `com.example.gone` (dir) and
-        // `com.example.gone.plist` (file) share the stripped stem.
+        // Same suspected app, two policy slots: the cache-only slot is offered
+        // whole, the mixed Application Support entry only via its cache child.
         let cache_dir = write_heavy_entry(&caches, "com.example.gone", TEN_MB + 1024);
         set_old_mtime(&cache_dir, 120);
-        let plist = prefs.join("com.example.gone.plist");
-        std::fs::write(&plist, vec![0u8; TEN_MB + 1024]).unwrap();
-        set_old_mtime(&plist, 120);
+        let support_dir = support.join("com.example.gone");
+        let support_cache = write_heavy_entry(&support_dir, "Cache", TEN_MB + 1024);
+        set_old_mtime(&support_cache, 120);
         // A different orphan must stay separate.
         let other = write_heavy_entry(&caches, "com.other.tool", TEN_MB + 1024);
         set_old_mtime(&other, 120);
@@ -1879,16 +1984,400 @@ mod tests {
             .iter()
             .find(|a| a.name == "com.example.gone")
             .expect("aggregated orphan");
-        assert_eq!(gone.related_items.len(), 2, "cache dir + plist");
+        assert_eq!(
+            gone.related_items.len(),
+            2,
+            "whole cache slot + narrowed cache child"
+        );
         assert_eq!(
             gone.id, "orphan:comexamplegone",
             "id derives from the normalized stem"
+        );
+        assert!(
+            gone.related_items
+                .iter()
+                .any(|r| r.item.path == cache_dir && r.item.description == RuleDescription::R152)
+        );
+        assert!(
+            gone.related_items.iter().any(
+                |r| r.item.path == support_cache && r.item.description == RuleDescription::R219
+            )
+        );
+        assert!(
+            !gone
+                .related_items
+                .iter()
+                .any(|r| r.item.path == support_dir),
+            "a mixed slot entry must never be offered whole"
         );
         let other_orphan = orphans
             .iter()
             .find(|a| a.name == "com.other.tool")
             .expect("separate orphan");
         assert_eq!(other_orphan.related_items.len(), 1);
+    }
+
+    #[test]
+    fn orphan_entries_never_offer_mixed_slot_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        // Container: only the sandbox cache path qualifies, never the root.
+        let container = library
+            .join("Containers")
+            .join("com.gone.container")
+            .join("Data")
+            .join("Library");
+        let container_caches = write_heavy_entry(&container, "Caches", TEN_MB + 1024);
+        set_old_mtime(&container_caches, 120);
+        let container_documents = write_heavy_entry(
+            &library
+                .join("Containers")
+                .join("com.gone.container")
+                .join("Data"),
+            "Documents",
+            TEN_MB + 1024,
+        );
+        set_old_mtime(&container_documents, 120);
+
+        // Group container: Library/Caches only.
+        let group = library
+            .join("Group Containers")
+            .join("group.com.gone.shared");
+        let group_caches = write_heavy_entry(&group.join("Library"), "Caches", TEN_MB + 1024);
+        set_old_mtime(&group_caches, 120);
+
+        // Application Support: allowlisted child only; user data stays.
+        let support_dir = library.join("Application Support").join("com.gone.appdata");
+        let support_cache = write_heavy_entry(&support_dir, "GPUCache", TEN_MB + 1024);
+        set_old_mtime(&support_cache, 120);
+        let saves = write_heavy_entry(&support_dir, "saves", TEN_MB + 1024);
+        set_old_mtime(&saves, 120);
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let items: Vec<&ScanItem> = report
+            .apps
+            .iter()
+            .filter(|a| a.source == AppSource::Orphan)
+            .flat_map(|a| a.related_items.iter().map(|r| &r.item))
+            .collect();
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+
+        assert!(paths.contains(&container_caches), "got: {paths:?}");
+        assert!(paths.contains(&group_caches), "got: {paths:?}");
+        assert!(paths.contains(&support_cache), "got: {paths:?}");
+        for refused in [
+            &library.join("Containers").join("com.gone.container"),
+            &group,
+            &support_dir,
+            &saves,
+            &container_documents,
+        ] {
+            assert!(
+                !paths.contains(refused),
+                "{} must never be offered: {paths:?}",
+                refused.display()
+            );
+        }
+        assert!(items.iter().all(|i| i.risk == RiskLevel::Caution));
+    }
+
+    #[test]
+    fn evidence_only_slots_never_become_orphans() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        // WebKit / Application Scripts / Cookies prove the app existed on the
+        // cleanup side, but their content may be user data.
+        for slot in ["WebKit", "Application Scripts", "Cookies"] {
+            let dir = library.join(slot);
+            let entry = write_heavy_entry(&dir, "com.gone.web", TEN_MB + 1024);
+            set_old_mtime(&entry, 200);
+        }
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert!(
+            report.apps.iter().all(|a| a.source != AppSource::Orphan),
+            "evidence-only slots produced an orphan: {:?}",
+            report
+                .apps
+                .iter()
+                .filter(|a| a.source == AppSource::Orphan)
+                .map(|a| a.name.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn file_slots_never_become_orphans() {
+        // A lone plist is not evidence that an app is gone: the cleanup scanner
+        // never listed it, and neither may this view.
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        for slot in ["Preferences", "LaunchAgents"] {
+            let dir = library.join(slot);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("com.gone.entry.plist");
+            std::fs::write(&file, vec![0u8; TEN_MB + 1024]).unwrap();
+            set_old_mtime(&file, 200);
+        }
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert!(
+            report.apps.iter().all(|a| a.source != AppSource::Orphan),
+            "file slots produced an orphan"
+        );
+    }
+
+    #[test]
+    fn installed_apps_get_whole_file_preferences_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+        let prefs = library.join("Preferences");
+        std::fs::create_dir_all(&prefs).unwrap();
+        let plist = prefs.join("com.example.demo.plist");
+        std::fs::write(&plist, b"<plist/>").unwrap();
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let demo = report
+            .apps
+            .iter()
+            .find(|a| a.bundle_id.as_deref() == Some("com.example.demo"))
+            .expect("installed app");
+        let paths: Vec<PathBuf> = demo
+            .related_items
+            .iter()
+            .map(|r| r.item.path.clone())
+            .collect();
+        assert_eq!(paths, [plist], "the file itself, not its slot");
+        assert_eq!(
+            demo.related_items[0].item.category,
+            CleanupCategory::AppPreference
+        );
+        assert!(report.apps.iter().all(|a| a.source != AppSource::Orphan));
+    }
+
+    #[test]
+    fn installed_container_residue_is_narrowed_to_caches_and_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        let container = library.join("Containers").join("com.example.demo");
+        let data = container.join("Data");
+        let caches = write_heavy_entry(&data.join("Library"), "Caches", 4096);
+        let logs = write_heavy_entry(&data.join("Library"), "Logs", 4096);
+        let tmp = write_heavy_entry(&data, "tmp", 4096);
+        let documents = write_heavy_entry(&data, "Documents", 4096);
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let demo = report
+            .apps
+            .iter()
+            .find(|a| a.bundle_id.as_deref() == Some("com.example.demo"))
+            .expect("installed app");
+        let mut paths: Vec<PathBuf> = demo
+            .related_items
+            .iter()
+            .map(|r| r.item.path.clone())
+            .collect();
+        paths.sort();
+        let mut expected = vec![caches, logs, tmp];
+        expected.sort();
+        assert_eq!(
+            paths, expected,
+            "only the cache/log paths inside the container"
+        );
+        assert!(
+            !paths.contains(&container),
+            "the container root is never offered"
+        );
+        assert!(!paths.contains(&documents), "user documents stay");
+        assert!(
+            demo.related_items
+                .iter()
+                .all(|r| r.item.description == RuleDescription::R220)
+        );
+        assert_eq!(
+            demo.related_items[0].item.category,
+            CleanupCategory::AppContainer
+        );
+    }
+
+    #[test]
+    fn installed_application_support_residue_is_narrowed_to_allowlisted_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        let support = library.join("Application Support").join("com.example.demo");
+        let cache = write_heavy_entry(&support, "Cache", 4096);
+        let gpu = write_heavy_entry(&support, "GPUCache", 4096);
+        let saves = write_heavy_entry(&support, "saves", 4096);
+        let database = support.join("library.sqlite");
+        std::fs::write(&database, b"db").unwrap();
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let demo = report
+            .apps
+            .iter()
+            .find(|a| a.bundle_id.as_deref() == Some("com.example.demo"))
+            .expect("installed app");
+        let mut paths: Vec<PathBuf> = demo
+            .related_items
+            .iter()
+            .map(|r| r.item.path.clone())
+            .collect();
+        paths.sort();
+        let mut expected = vec![cache, gpu];
+        expected.sort();
+        assert_eq!(paths, expected, "only allowlisted children");
+        assert!(
+            !paths.contains(&support),
+            "the app support root is never offered"
+        );
+        assert!(!paths.contains(&saves), "unrecognised children stay");
+        assert!(!paths.contains(&database), "a database is not a cache");
+    }
+
+    #[test]
+    fn installed_apps_get_no_items_for_evidence_only_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("Applications");
+        let library = temp.path().join("Library");
+        write_bundle(&apps_dir, Some("com.example.demo"), Some("Demo App"));
+
+        // Site storage, user scripts and session state (including the HTTP
+        // cookie jar) prove the app was used but must not be deletable.
+        for slot in ["WebKit", "Application Scripts", "Cookies", "HTTPStorages"] {
+            let dir = library.join(slot);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_heavy_entry(&dir, "com.example.demo", 4096);
+        }
+
+        let report = scan_apps(
+            &scan_opts(&[apps_dir], &library),
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        let demo = report
+            .apps
+            .iter()
+            .find(|a| a.bundle_id.as_deref() == Some("com.example.demo"))
+            .expect("installed app");
+        assert!(
+            demo.related_items.is_empty(),
+            "evidence-only slots produced items: {:?}",
+            demo.related_items
+                .iter()
+                .map(|r| r.item.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn orphan_size_floor_differs_from_the_scanner_on_purpose() {
+        // This view groups entries into suspected apps and needs a higher floor
+        // to keep plist-level noise out; the scanner lists standalone items, so
+        // 1 MB is already meaningful. Both values are user-visible behaviour:
+        // changing one without the other re-opens the "one view lists it, the
+        // other does not" gap. Keep the difference, and keep it written down.
+        assert_eq!(ORPHAN_MIN_BYTES, 10 * 1024 * 1024);
+        assert_eq!(crate::orphans::ORPHAN_MIN_BYTES, 1024 * 1024);
+        assert_eq!(ORPHAN_MIN_BYTES, crate::orphans::ORPHAN_MIN_BYTES * 10);
+    }
+
+    #[test]
+    fn orphan_slot_tables_cannot_drift() {
+        use crate::orphan_policy::{ORPHAN_SLOT_POLICIES, SlotPolicy, slot_spec};
+
+        // Both tables describe the same slots. A slot this view scans but the
+        // shared table does not would be attributed data in one view and
+        // invisible in the other; a slot only the shared table knows could be
+        // residue in the scanner and never in this view.
+        let mut view: Vec<&str> = LIBRARY_SLOTS.iter().map(|slot| slot.dir).collect();
+        view.sort_unstable();
+        let mut shared: Vec<&str> = ORPHAN_SLOT_POLICIES.iter().map(|spec| spec.dir).collect();
+        shared.sort_unstable();
+        assert_eq!(
+            view, shared,
+            "LIBRARY_SLOTS and ORPHAN_SLOT_POLICIES diverge"
+        );
+        assert!(
+            LIBRARY_SLOTS
+                .iter()
+                .all(|slot| slot_spec(slot.dir).is_some()),
+            "a slot scanned here has no shared policy"
+        );
+
+        // Configuration files are whole-file entries for an installed app, but
+        // they never prove an app is gone.
+        let mut file_slots: Vec<&str> = ORPHAN_SLOT_POLICIES
+            .iter()
+            .filter(|spec| spec.policy == SlotPolicy::WholeFile)
+            .map(|spec| spec.dir)
+            .collect();
+        file_slots.sort_unstable();
+        assert_eq!(file_slots, ["LaunchAgents", "Preferences"]);
+        for spec in ORPHAN_SLOT_POLICIES {
+            if matches!(spec.policy, SlotPolicy::WholeFile) {
+                assert!(
+                    !spec.policy.yields_orphans(),
+                    "{} is a file slot and must not yield orphans",
+                    spec.dir
+                );
+            }
+        }
+
+        // Both producers expand through `slot_targets`; evidence-only slots
+        // must yield no target at all.
+        for spec in ORPHAN_SLOT_POLICIES {
+            if matches!(spec.policy, SlotPolicy::EvidenceOnly) {
+                let temp = tempfile::tempdir().unwrap();
+                let entry = temp.path().join("entry");
+                std::fs::create_dir_all(&entry).unwrap();
+                assert!(
+                    crate::orphan_policy::slot_targets(&entry, spec.policy).is_empty(),
+                    "{} must not yield delete targets",
+                    spec.dir
+                );
+            }
+        }
     }
 
     #[test]

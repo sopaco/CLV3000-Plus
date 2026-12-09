@@ -17,7 +17,7 @@ pub use rule::CleanupRule;
 
 /// Bump whenever a field changes meaning. `load_settings` runs an explicit
 /// migration instead of silently discarding the whole file on a parse error.
-pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 /// A user-defined cleanup rule: a directory name or a restricted glob
 /// (`*` / `?`), matched case-insensitively inside configured scan roots.
@@ -94,6 +94,10 @@ pub fn custom_glob_matches(pattern: &str, name: &str) -> bool {
 pub struct AppSettings {
     pub scan_paths: Vec<PathBuf>,
     pub expert_mode: bool,
+    /// Cleanup moves entries into the recycle area unless the user explicitly
+    /// opts into permanent deletion. Missing from older files means "never
+    /// chosen", which resolves to the recoverable default.
+    #[serde(default = "default_soft_delete")]
     pub soft_delete: bool,
     pub soft_delete_days: u32,
     pub include_agent_heuristics: bool,
@@ -161,14 +165,20 @@ fn default_max_scan_depth() -> usize {
     8
 }
 
+/// Cleanup is reversible by default: entries go to the recycle area and leave
+/// it after [`AppSettings::soft_delete_days`]. Permanent deletion is opt-in.
+fn default_soft_delete() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             scan_paths: default_scan_paths(),
             expert_mode: false,
-            // Permanent deletion is the default: the tool's primary job is
-            // reclaiming space now. Soft delete stays opt-in via settings.
-            soft_delete: false,
+            // Reclaiming space must not be the only way this tool works:
+            // cleanup is reversible unless the user turns that off.
+            soft_delete: default_soft_delete(),
             soft_delete_days: 7,
             include_agent_heuristics: true,
             include_system_cleanup: true,
@@ -257,7 +267,17 @@ fn migrate_settings(settings: &mut AppSettings) -> bool {
     if settings.schema_version >= SETTINGS_SCHEMA_VERSION {
         return false;
     }
+    let from = settings.schema_version;
     settings.schema_version = SETTINGS_SCHEMA_VERSION;
+    // v2 wrote `soft_delete: false` on every save because that was the default,
+    // so a stored `false` cannot be told apart from "never chosen". v3 makes
+    // recoverable deletion the default and flips pre-v3 files once: a user who
+    // really wants permanent deletion can turn it back on in settings, while
+    // everyone else stops losing data irreversibly. Files already at v3 keep
+    // whatever they store, so an explicit choice is never revisited.
+    if from < 3 {
+        settings.soft_delete = default_soft_delete();
+    }
     // v1 allowed a zero-day retention, which made the startup purge delete
     // everything in the recycle area.
     settings.soft_delete_days = settings.soft_delete_days.clamp(1, 365);
@@ -313,6 +333,77 @@ pub fn parse_scan_paths(text: &str) -> Vec<PathBuf> {
         .map(expand_scan_path)
         .filter(|path| !path.as_os_str().is_empty())
         .collect()
+}
+
+/// Stored exclusions that are not absolute: they were saved before relative
+/// entries were rejected, and `is_under` can never match them against absolute
+/// scan items. Returned as display text so the UI can name them.
+pub fn non_absolute_excludes(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| !path.is_absolute())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+/// Policy-protected subdirectories that deleting `item` would remove.
+///
+/// The scanner no longer offers a rule whose root contains an expensive child,
+/// but a cached report (`last_scan.json`) outlives that change. This mirrors the
+/// user-exclude re-check in `CleanupExecutor::validate_item`: the rule table is
+/// a safety promise too.
+pub fn policy_protected_subpaths(item: &crate::models::ScanItem) -> Vec<PathBuf> {
+    let mut roots: Vec<(&CleanupRule, PathBuf)> = Vec::new();
+    for rule in global_cache_rules() {
+        if let Some(root) = resolve_global_path(rule.relative) {
+            roots.push((rule, root));
+        }
+    }
+    // Only global rules can be matched this way. A project item's path is not
+    // necessarily `project.join(rule.relative)`: prefix (`cmake-build-*`) and
+    // marker rules match a directory name anywhere inside the project, so the
+    // join below would compare the wrong path and silently find no protection.
+    // `project_rules_declare_no_exclude_subpaths` locks the invariant; extend
+    // this lookup before giving a project rule `.excluding(..)`.
+    if let Some(project) = &item.project_root {
+        for rule in project_rules() {
+            roots.push((rule, project.join(rule.relative)));
+        }
+    }
+    protected_subpaths_from(&roots, &item.path)
+}
+
+fn protected_subpaths_from(roots: &[(&CleanupRule, PathBuf)], item_path: &Path) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter(|(rule, root)| !rule.exclude_subpaths.is_empty() && root == item_path)
+        .flat_map(|(rule, root)| rule.protected_subpaths(root))
+        .collect()
+}
+
+/// Splits the exclusion-list text into paths that can actually protect
+/// something and the entries that were rejected.
+///
+/// `is_under` compares path components, so a relative exclusion can never match
+/// an absolute scan item: it would sit in settings looking like protection and
+/// do nothing. Reject those instead of storing them, and hand the raw text back
+/// so the UI can name what was dropped.
+pub fn parse_exclude_paths(text: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let mut keep = Vec::new();
+    let mut rejected = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = expand_scan_path(trimmed);
+        if path.is_absolute() {
+            keep.push(path);
+        } else {
+            rejected.push(trimmed.to_string());
+        }
+    }
+    (keep, rejected)
 }
 
 pub fn save_settings(settings: &AppSettings) -> anyhow::Result<()> {
@@ -388,6 +479,9 @@ pub fn scan_reminder_days(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category::CleanupCategory;
+    use crate::messages::RuleDescription;
+    use crate::models::{RiskLevel, TechStack};
     use chrono::{Duration, TimeZone, Utc};
 
     fn at(days_ago: i64) -> chrono::DateTime<Utc> {
@@ -436,16 +530,32 @@ mod tests {
     }
 
     #[test]
-    fn new_users_default_to_permanent_deletion() {
-        // The tool's primary job is reclaiming space immediately; soft delete
-        // is opt-in. Existing settings.json values are never overwritten by
-        // this default (serde only fills in missing fields).
-        assert!(!AppSettings::default().soft_delete);
-        let stored: AppSettings = serde_json::from_str(
-            r#"{"scan_paths":[],"soft_delete":true,"soft_delete_days":7,"expert_mode":false,"include_agent_heuristics":true,"auto_scan_weekly":false,"onboarding_done":false}"#,
-        )
-        .unwrap();
-        assert!(stored.soft_delete, "migration must not flip a saved choice");
+    fn new_users_default_to_recoverable_deletion() {
+        // Cleanup goes to the recycle area by default; permanent deletion is
+        // an explicit choice and survives migration once made on v3.
+        assert!(AppSettings::default().soft_delete);
+
+        let mut legacy_false = AppSettings {
+            schema_version: 2,
+            soft_delete: false,
+            ..Default::default()
+        };
+        assert!(migrate_settings(&mut legacy_false));
+        assert!(
+            legacy_false.soft_delete,
+            "pre-v3 false was the old default, not a choice"
+        );
+
+        let mut explicit_false = AppSettings {
+            schema_version: 3,
+            soft_delete: false,
+            ..Default::default()
+        };
+        assert!(!migrate_settings(&mut explicit_false));
+        assert!(
+            !explicit_false.soft_delete,
+            "a v3 explicit choice must be respected forever"
+        );
     }
 
     #[test]
@@ -482,6 +592,148 @@ mod tests {
         assert!(migrate_settings(&mut legacy));
         assert_eq!(legacy.large_file_threshold_mb, 100);
         assert_eq!(legacy.large_file_max_count, 80);
+    }
+
+    #[test]
+    fn settings_without_soft_delete_fall_back_to_recoverable() {
+        // Hand-edited or very old files may omit the key entirely.
+        let json = r#"{
+            "scan_paths": [],
+            "expert_mode": false,
+            "soft_delete_days": 7,
+            "include_agent_heuristics": true,
+            "auto_scan_weekly": false,
+            "onboarding_done": false
+        }"#;
+        let settings: AppSettings = serde_json::from_str(json).unwrap();
+        assert!(settings.soft_delete);
+    }
+
+    #[test]
+    fn docker_data_directories_are_diagnostic_only() {
+        // The Docker data root holds images and named volumes; deleting it
+        // destroys user volumes, so it must never be offered for cleanup.
+        // The rule table is per-OS: R082 on Windows, R135 elsewhere.
+        #[cfg(target_os = "windows")]
+        let ids = [RuleDescription::R082];
+        #[cfg(not(target_os = "windows"))]
+        let ids = [RuleDescription::R135];
+        for id in ids {
+            let rule = global_cache_rules()
+                .iter()
+                .find(|rule| rule.description == id)
+                .unwrap_or_else(|| panic!("{} is missing from the global rules", id.id()));
+            assert_eq!(rule.category, CleanupCategory::SystemAdvisor);
+            assert_eq!(rule.risk, RiskLevel::Protected);
+        }
+    }
+
+    #[test]
+    fn exclude_paths_reject_relative_entries() {
+        // A relative exclusion compares against absolute scan items and can
+        // never match, so it must never be stored as if it protected anything.
+        let (keep, rejected) = parse_exclude_paths("  \n./cache\ncache\n~/models\n");
+        assert_eq!(
+            keep,
+            vec![crate::paths::user_home_dir().unwrap().join("models")]
+        );
+        assert_eq!(rejected, vec!["./cache".to_string(), "cache".to_string()]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn exclude_paths_accept_windows_absolute_entries() {
+        let (keep, rejected) = parse_exclude_paths("C:\\Users\\me\\cache\nmodels\n");
+        assert_eq!(keep, vec![PathBuf::from("C:\\Users\\me\\cache")]);
+        assert_eq!(rejected, vec!["models".to_string()]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn exclude_paths_accept_unix_absolute_entries() {
+        let (keep, rejected) = parse_exclude_paths("/home/me/cache\nmodels\n");
+        assert_eq!(keep, vec![PathBuf::from("/home/me/cache")]);
+        assert_eq!(rejected, vec!["models".to_string()]);
+    }
+
+    #[test]
+    fn non_absolute_stored_excludes_are_reported() {
+        let stored = vec![
+            PathBuf::from("cache"),
+            PathBuf::from("/home/me/models"),
+            PathBuf::from(".\\tmp"),
+        ];
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            non_absolute_excludes(&stored),
+            vec![
+                "cache".to_string(),
+                "/home/me/models".to_string(),
+                ".\\tmp".to_string()
+            ]
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            non_absolute_excludes(&stored),
+            vec![
+                "cache".to_string(),
+                "/home/me/models".to_string(),
+                ".\\tmp".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn policy_protected_subpaths_follow_the_rule_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".cache");
+        std::fs::create_dir_all(root.join("huggingface")).unwrap();
+        let rule = CleanupRule::project(
+            ".cache",
+            TechStack::Other,
+            RiskLevel::Caution,
+            CleanupCategory::GlobalCache,
+            RuleDescription::R071,
+        )
+        .excluding(&["huggingface", "torch"]);
+        let roots = [(&rule, root.clone())];
+
+        // Only an existing excluded child is reported, and only for the rule root.
+        assert_eq!(
+            protected_subpaths_from(&roots, &root),
+            vec![root.join("huggingface")]
+        );
+        assert!(protected_subpaths_from(&roots, &root.join("huggingface")).is_empty());
+    }
+
+    #[test]
+    fn broad_cache_rules_declare_expensive_excludes() {
+        // R071 on Windows, R174 elsewhere: both target `.cache` and must name
+        // the same protected children.
+        let broad = global_cache_rules()
+            .iter()
+            .find(|rule| rule.relative == ".cache")
+            .expect("the broad .cache rule must exist on every platform");
+        assert_eq!(
+            broad.exclude_subpaths,
+            &["huggingface", "torch", "ms-playwright"],
+            "a broad cache rule must protect expensive children"
+        );
+    }
+
+    #[test]
+    fn project_rules_declare_no_exclude_subpaths() {
+        // The execution-time gate maps a project rule to `project.join(relative)`,
+        // which is wrong for prefix/marker rules (see `policy_protected_subpaths`).
+        // Keeping project rules exclude-free means the gate cannot silently pass.
+        for rule in project_rules() {
+            assert!(
+                rule.exclude_subpaths.is_empty(),
+                "project rule {:?} declares excludes, but policy_protected_subpaths \
+                 cannot resolve its item path; extend that lookup first",
+                rule.description
+            );
+        }
     }
 
     #[test]

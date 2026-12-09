@@ -281,6 +281,13 @@ impl Scanner {
             if ctx.excluded(&path) {
                 continue;
             }
+            // `$TEMP` and `%LOCALAPPDATA%\Temp` usually resolve to the same
+            // directory. The first rule to reach a path owns it, so the second
+            // cannot rediscover the same children (and the whole-root item is
+            // never emitted twice).
+            if seen_paths.contains(&path) {
+                continue;
+            }
             // The system-temp root is a container, not a single cleanup target.
             // Replace the whole-tree item with per-child hotspots so a large
             // test-artifact folder is visible and individually actionable.
@@ -290,33 +297,31 @@ impl Scanner {
             {
                 let hotspots =
                     crate::temp_hotspots::discover_temp_hotspots(&path, cancel, Utc::now());
-                if !hotspots.is_empty() {
-                    // Reserve the root so a later duplicate rule (R097/R098
-                    // resolve to the same path) cannot re-add the whole tree.
-                    seen_paths.insert(path.clone());
-                    for hotspot in hotspots {
-                        if ctx.past_deadline() {
-                            break;
-                        }
-                        // R097 ($TEMP) and R098 (%LOCALAPPDATA%\Temp) resolve
-                        // to the same root on Windows; dedupe children too.
-                        if !seen_paths.insert(hotspot.path.clone()) {
-                            continue;
-                        }
-                        bytes_found += hotspot.size_bytes;
-                        items.push(hotspot);
+                // Reserve the root even when nothing qualifies: the whole-tree
+                // item is never the right granularity here. Falling back to it
+                // would also expose recently written, possibly in-use children
+                // that the per-child view deliberately keeps separate.
+                seen_paths.insert(path.clone());
+                for hotspot in hotspots {
+                    if ctx.past_deadline() {
+                        break;
                     }
-                    on_progress.emit(
-                        ctx.progress(
-                            scan_phase_system_caches(lang),
-                            Some(path.clone()),
-                            items.len(),
-                            bytes_found,
-                        ),
-                        false,
-                    );
-                    continue;
+                    if !seen_paths.insert(hotspot.path.clone()) {
+                        continue;
+                    }
+                    bytes_found += hotspot.size_bytes;
+                    items.push(hotspot);
                 }
+                on_progress.emit(
+                    ctx.progress(
+                        scan_phase_system_caches(lang),
+                        Some(path.clone()),
+                        items.len(),
+                        bytes_found,
+                    ),
+                    false,
+                );
+                continue;
             }
             self.try_add_rule_path(
                 &path,
@@ -846,6 +851,12 @@ impl Scanner {
         if ctx.rule_disabled(rule.description) || !path.exists() {
             return;
         }
+        // A whole-directory delete cannot spare a subtree, so a rule whose
+        // root contains an expensive-to-rebuild child must not be offered at
+        // all. The dedicated child rules (or system-cache discovery) take over.
+        if !rule.protected_subpaths(path).is_empty() {
+            return;
+        }
         // Avoid canonicalize() — on macOS it can block on iCloud / network paths.
         let key = path.to_path_buf();
         if seen.contains(&key) || is_protected_system_path(path) || ctx.excluded(path) {
@@ -1077,7 +1088,12 @@ fn reuse_previous_size(
 }
 
 fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
-    excludes.iter().any(|exclude| path.starts_with(exclude))
+    // Shared with the executor's pre-delete recheck so an exclusion means the
+    // same thing at scan time and at delete time (Windows compares
+    // case-insensitively).
+    excludes
+        .iter()
+        .any(|exclude| crate::paths::is_under(path, exclude))
 }
 
 fn disabled_rule_set(ids: &[String]) -> HashSet<RuleDescription> {
@@ -1624,6 +1640,26 @@ mod tests {
         settings.disabled_rule_ids.push("R002".into());
         let disabled = Scanner::new(settings).scan(|_| {});
         assert!(!disabled.items.iter().any(|i| i.path == node_modules));
+    }
+
+    #[test]
+    fn recovery_area_is_skipped_by_the_scanner() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let trash_target = project.join(".clv-trash").join("old-target");
+        std::fs::create_dir_all(&trash_target).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        big_file(&trash_target.join("artifact"));
+
+        let report = Scanner::new(test_settings(&project)).scan(|_| {});
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| crate::paths::path_has_trash_component(&i.path)),
+            "items: {:?}",
+            report.items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
     }
 
     #[test]

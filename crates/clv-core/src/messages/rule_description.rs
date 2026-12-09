@@ -225,6 +225,8 @@ pub enum RuleDescription {
     R216,
     R217,
     R218,
+    R219,
+    R220,
 }
 
 impl RuleDescription {
@@ -447,6 +449,8 @@ impl RuleDescription {
         Self::R216,
         Self::R217,
         Self::R218,
+        Self::R219,
+        Self::R220,
     ];
 
     pub fn text(self, lang: Language) -> &'static str {
@@ -522,7 +526,7 @@ impl RuleDescription {
             R068 => tr(lang, "Yarn 全局缓存", "Yarn global cache", "Yarn グローバルキャッシュ"),
             R069 => tr(lang, "Bun 包管理器全局缓存", "Bun package manager global cache", "Bun パッケージマネージャーのグローバルキャッシュ"),
             R070 => tr(lang, "Bun 用户目录安装缓存", "Bun user install cache", "Bun ユーザーインストールキャッシュ"),
-            R071 => tr(lang, "用户目录通用工具缓存（部分 CLI/前端工具）", "Shared tool cache under home (some CLI/frontend tools)", "ホーム配下の共通ツールキャッシュ（一部 CLI/フロントエンドツール）"),
+            R071 => tr(lang, "用户目录通用工具缓存（部分 CLI/前端工具）；若其中存在 huggingface / torch / ms-playwright 等重建昂贵的子目录，本规则整体不提供，以免误删", "Shared tool cache under home (some CLI/frontend tools); if it contains expensive-to-rebuild subdirectories such as huggingface / torch / ms-playwright, this rule is not offered at all to avoid deleting them", "ホーム配下の共通ツールキャッシュ（一部 CLI/フロントエンドツール）。huggingface / torch / ms-playwright など再構築にコストのかかるサブディレクトリを含む場合、本ルールは一切提供されません"),
             R072 => tr(lang, "Gradle 全局缓存", "Gradle global cache", "Gradle グローバルキャッシュ"),
             R073 => tr(lang, "Gradle Wrapper 发行版下载缓存", "Gradle Wrapper distribution download cache", "Gradle Wrapper 配布版ダウンロードキャッシュ"),
             R074 => tr(lang, "Maven 本地仓库（删除后需重新下载依赖）", "Maven local repository (dependencies must be re-downloaded)", "Maven ローカルリポジトリ（削除後は依存の再ダウンロードが必要）"),
@@ -533,7 +537,7 @@ impl RuleDescription {
             R079 => tr(lang, "MSBuild 编译缓存", "MSBuild compile cache", "MSBuild コンパイルキャッシュ"),
             R080 => tr(lang, "Go 编译缓存（GOCACHE 默认位置）", "Go compile cache (default GOCACHE location)", "Go コンパイルキャッシュ（GOCACHE 既定の場所）"),
             R081 => tr(lang, "Go module 下载缓存（删除后需重新 go mod download）", "Go module download cache (rerun go mod download after deletion)", "Go module ダウンロードキャッシュ（削除後は go mod download が必要）"),
-            R082 => tr(lang, "Docker Desktop 本地数据与缓存", "Docker Desktop local data and cache", "Docker Desktop ローカルデータとキャッシュ"),
+            R082 => tr(lang, "Docker Desktop 数据目录，含镜像与命名卷（用户数据）；仅作诊断，不提供删除，请改用 docker system prune 等官方命令", "Docker Desktop data directory containing images and named volumes (user data); diagnostic only, never deleted here - use docker system prune or the official tools", "Docker Desktop のデータディレクトリ。イメージと名前付きボリューム（ユーザーデータ）を含みます。診断のみで削除は行いません。docker system prune などの公式コマンドを使用してください"),
             R083 => tr(lang, "VS Code Electron 缓存", "VS Code Electron cache", "VS Code Electron キャッシュ"),
             R084 => tr(lang, "VS Code 版本缓存", "VS Code version cache", "VS Code バージョンキャッシュ"),
             R085 => tr(lang, "VS Code 扩展 VSIX 下载缓存", "VS Code extension VSIX download cache", "VS Code 拡張 VSIX ダウンロードキャッシュ"),
@@ -586,7 +590,7 @@ impl RuleDescription {
             R132 => tr(lang, "OpenCode 项目会话与消息数据，删除后无法恢复对话历史", "OpenCode project sessions and messages; conversation history cannot be recovered", "OpenCode プロジェクトセッションとメッセージ。削除後は会話履歴を復元できません"),
             R133 => tr(lang, "OpenCode 会话存储（JSON/SQLite），删除后无法恢复对话历史", "OpenCode session storage (JSON/SQLite); conversation history cannot be recovered", "OpenCode セッションストレージ（JSON/SQLite）。削除後は会話履歴を復元できません"),
             R134 => tr(lang, "Homebrew 下载缓存（macOS），可通过 brew cache clean 清理", "Homebrew download cache (macOS); clean with brew cache clean", "Homebrew ダウンロードキャッシュ（macOS）。brew cache clean でクリーンできます"),
-            R135 => tr(lang, "Docker 本地数据与容器存储（macOS/Linux），删除后需重新拉取镜像", "Docker local data and container storage (macOS/Linux); re-pull images after deletion", "Docker ローカルデータとコンテナストレージ（macOS/Linux）。削除後はイメージの再プルが必要です"),
+            R135 => tr(lang, "Docker 本地数据与容器存储，含命名卷等用户数据；仅作诊断，不提供删除，请改用 docker system prune 等官方命令", "Docker local data and container storage including named volumes (user data); diagnostic only, never deleted here - use docker system prune or the official tools", "Docker のローカルデータとコンテナストレージ。名前付きボリュームなどのユーザーデータを含みます。診断のみで削除は行いません。docker system prune などの公式コマンドを使用してください"),
             R136 => tr(lang, "用户应用日志目录（macOS），可安全清理", "User application logs directory (macOS); safe to clean", "ユーザーアプリケーションログディレクトリ（macOS）。安全に削除できます"),
             R137 => tr(lang, "Safari 浏览器缓存（macOS），可安全清理", "Safari browser cache (macOS); safe to clean", "Safari ブラウザキャッシュ（macOS）。安全に削除できます"),
             R138 => tr(lang, "Chrome 浏览器缓存，可安全清理", "Chrome browser cache; safe to clean", "Chrome ブラウザキャッシュ。安全に削除できます"),
@@ -625,7 +629,7 @@ impl RuleDescription {
             R171 => tr(lang, "npm 调试日志目录（.npm/_logs）", "npm debug log directory (.npm/_logs)", "npm のデバッグログディレクトリ（.npm/_logs）"),
             R172 => tr(lang, "macOS 上 npm 下载缓存（Library/Caches/npm）", "npm download cache on macOS (Library/Caches/npm)", "macOS 上の npm ダウンロードキャッシュ（Library/Caches/npm）"),
             R173 => tr(lang, "macOS 上 pnpm 全局存储（Library/pnpm/store）", "pnpm global store on macOS (Library/pnpm/store)", "macOS 上の pnpm グローバルストア（Library/pnpm/store）"),
-            R174 => tr(lang, "macOS 上用户级通用缓存目录（~/.cache），范围较大需确认", "User-level general cache directory on macOS (~/.cache); broad scope, review before deleting", "macOS 上のユーザー共通キャッシュディレクトリ（~/.cache）。範囲が広いため削除前に確認"),
+            R174 => tr(lang, "macOS 上用户级通用缓存目录（~/.cache），范围较大需确认；若其中存在 huggingface / torch 等重建昂贵的子目录，本规则整体不提供，以免误删", "User-level general cache directory on macOS (~/.cache); broad scope, review before deleting. If it contains expensive-to-rebuild subdirectories such as huggingface / torch, this rule is not offered at all to avoid deleting them", "macOS 上のユーザー共通キャッシュディレクトリ（~/.cache）。範囲が広いため削除前に確認。huggingface / torch など再構築にコストのかかるサブディレクトリを含む場合、本ルールは一切提供されません"),
             R175 => tr(lang, "GitHub Copilot CLI 会话记录", "GitHub Copilot CLI session records", "GitHub Copilot CLI のセッション記録"),
             R176 => tr(lang, "GitHub Copilot CLI 日志缓存", "GitHub Copilot CLI log cache", "GitHub Copilot CLI のログキャッシュ"),
             R177 => tr(lang, "Claude Code 待办与会话任务记录（todos）", "Claude Code todo and session task records (todos)", "Claude Code の TODO・セッションタスク記録（todos）"),
@@ -670,6 +674,8 @@ impl RuleDescription {
             R216 => tr(lang, "卷上的大型文件，请确认用途后再处理，部分为系统文件需要专用工具", "Large file on the volume; review its purpose before acting, some are system files needing dedicated tools", "ボリューム上の大きなファイル。用途を確認してから対処してください。システムファイルは専用ツールが必要です"),
             R217 => tr(lang, "应用自动更新器缓存，更新完成后可安全删除", "Application auto-updater cache; safe to remove after the update completes", "アプリの自動アップデーター キャッシュ。更新完了後は安全に削除できます"),
             R218 => tr(lang, "归档/解压测试的临时产物目录，确认属于测试残留后可删除", "Temporary artifact directory from archive/extraction tests; remove once confirmed as test residue", "アーカイブ／展開テストの一時成果物ディレクトリ。テスト残骸と確認できたら削除できます"),
+            R219 => tr(lang, "无主应用残留（仅缓存与日志子目录）：该应用已无安装记录；为避免误删用户数据，只列出其中的缓存与日志目录，不含文档、数据库与凭据", "Orphaned app residue (cache and log subdirectories only): no install record remains for this app; to avoid deleting user data, only its cache and log directories are listed, excluding documents, databases and credentials", "孤立したアプリ残留（キャッシュとログのサブディレクトリのみ）：このアプリのインストール記録は残っていません。ユーザーデータの誤削除を避けるため、キャッシュとログのディレクトリのみを一覧し、ドキュメント・データベース・認証情報は除外します"),
+            R220 => tr(lang, "应用缓存与日志子目录：为避免误删用户数据，只列出该应用的缓存/日志目录，不含文档、数据库与凭据", "Application cache and log subdirectory: to avoid deleting user data, only this app's cache and log directories are listed, excluding documents, databases and credentials", "アプリのキャッシュとログのサブディレクトリ：ユーザーデータの誤削除を避けるため、このアプリのキャッシュ／ログディレクトリのみを一覧し、ドキュメント・データベース・認証情報は除外します"),
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::app::state::{AppPage, AppStore};
 use crate::i18n::I18n;
 use crate::prelude::*;
 use crate::theme::{colors, corner};
-use clv_core::{CleanupHistory, format_bytes};
+use clv_core::{CleanupHistory, TrashRootUsage, format_bytes, trashed_volume_present};
 use clv_platform::{DiskVolume, list_disk_volumes};
 use gpui_kit::Hsla;
 use gpui_kit::component::dialog::DialogButtonProps;
@@ -348,6 +348,7 @@ impl Render for DashboardView {
                             count: store.pending_trash_count,
                             purging: store.purging_trash,
                             location: store.trash_location(),
+                            roots: store.pending_trash_roots.clone(),
                         },
                         {
                             let dashboard = dashboard.clone();
@@ -492,6 +493,9 @@ struct PendingTrash {
     count: usize,
     purging: bool,
     location: Option<std::path::PathBuf>,
+    /// One row per recovery area, system area first. More than one row means
+    /// the user cleaned items on another volume.
+    roots: Vec<TrashRootUsage>,
 }
 
 fn history_card(
@@ -617,64 +621,117 @@ fn history_card(
             });
         });
 
-        card =
-            card.child(
-                div()
-                    .p_3()
-                    .rounded(corner())
-                    .border_1()
-                    .border_color(colors::warn_orange().opacity(0.25))
-                    .bg(colors::warn_orange().opacity(0.08))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::text_primary())
-                                            .child(i18n.pending_release_title()),
-                                    )
-                                    .child(
+        card = card.child(
+            div()
+                .p_3()
+                .rounded(corner())
+                .border_1()
+                .border_color(colors::warn_orange().opacity(0.25))
+                .bg(colors::warn_orange().opacity(0.08))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.pending_release_title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.pending_release_desc(&size, pending.count)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.recycle_area_explainer()),
+                                )
+                                .when_some(pending.location.clone(), |this, path| {
+                                    this.child(
                                         div()
                                             .text_xs()
-                                            .text_color(colors::text_secondary())
-                                            .child(i18n.pending_release_desc(&size, pending.count)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors::text_secondary())
-                                            .child(i18n.recycle_area_explainer()),
-                                    )
-                                    .when_some(pending.location.clone(), |this, path| {
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors::text_muted())
-                                                .truncate()
-                                                .child(i18n.pending_release_path(
+                                            .text_color(colors::text_muted())
+                                            .truncate()
+                                            .child(
+                                                i18n.pending_release_path(
                                                     &path.display().to_string(),
-                                                )),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .child(open_button)
-                                    .child(purge_button),
-                            ),
-                    ),
-            );
+                                                ),
+                                            ),
+                                    )
+                                })
+                                // More than one row means items sit on more than
+                                // one volume. Each row can be opened directly; a
+                                // row whose volume is unplugged says so instead of
+                                // linking to a path that does not exist.
+                                .when(pending.roots.len() > 1, |this| {
+                                    this.child(v_flex().gap_1().children(pending.roots.iter().map(
+                                        |root| {
+                                            let path = root.path.clone();
+                                            let open = root.available.then(|| {
+                                                ui::ghost_pill(
+                                                    SharedString::from(format!(
+                                                        "open-trash-{}",
+                                                        root.label
+                                                    )),
+                                                    i18n.open_trash_folder(),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .on_click(move |_, _, _| {
+                                                    let _ = open::that(&path);
+                                                })
+                                            });
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(colors::text_muted())
+                                                        .truncate()
+                                                        .child(i18n.trash_volume_row(
+                                                            &root.label,
+                                                            &format_bytes(root.bytes),
+                                                            root.count,
+                                                        )),
+                                                )
+                                                .when(!root.available, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(colors::warn_orange())
+                                                            .child(i18n.volume_unmounted_badge()),
+                                                    )
+                                                })
+                                                .children(open)
+                                        },
+                                    )))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .child(open_button)
+                                .child(purge_button),
+                        ),
+                ),
+        );
     }
 
     let restorable = history.restorable_entries();
@@ -706,10 +763,34 @@ fn history_card(
                 ),
         );
         if recently_deleted_expanded {
+            let locator = clv_platform::trash_volumes();
             for (index, entry) in restorable.into_iter().take(8).enumerate() {
                 let name = entry.name.clone();
                 let store_btn = store.clone();
                 let id = SharedString::from(format!("restore-{index}"));
+                // An entry on an unplugged volume is not lost; show why the
+                // button is unavailable instead of offering a restore that
+                // would fail, and tell which volume to reconnect.
+                let available = trashed_volume_present(&entry, locator.as_ref());
+                let action = if available {
+                    ui::ghost_pill(id, i18n.restore(), false, cx)
+                        .on_click({
+                            let store = store_btn;
+                            move |_, _, cx| {
+                                store.update(cx, |s, cx| {
+                                    s.restore_trashed_entry(entry.clone(), cx);
+                                });
+                            }
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(colors::text_muted())
+                        .child(i18n.volume_unmounted_badge())
+                        .into_any_element()
+                };
                 card = card.child(
                     h_flex()
                         .justify_between()
@@ -724,14 +805,7 @@ fn history_card(
                                 .truncate()
                                 .child(name.clone()),
                         )
-                        .child(ui::ghost_pill(id, i18n.restore(), false, cx).on_click({
-                            let store = store_btn;
-                            move |_, _, cx| {
-                                store.update(cx, |s, cx| {
-                                    s.restore_trashed_entry(entry.clone(), cx);
-                                });
-                            }
-                        })),
+                        .child(action),
                 );
             }
         }

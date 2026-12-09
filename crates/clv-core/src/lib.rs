@@ -8,6 +8,7 @@ pub mod large_files;
 pub mod locale;
 pub mod messages;
 pub mod models;
+mod orphan_policy;
 pub mod orphans;
 pub mod orphans_windows;
 pub mod paths;
@@ -26,8 +27,11 @@ pub use apps::{
 pub use category::CleanupCategory;
 pub use cleanup::{
     CleanupExecutor, CleanupHistory, CleanupHistoryRecord, CleanupProgress, CleanupReport,
-    FailedCleanupItem, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots, cross_volume_bytes,
-    persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed, trash_usage,
+    FailedCleanupItem, PurgeSummary, TrashLocator, TrashRoot, TrashRootUsage, TrashUnavailable,
+    TrashUnavailableReason, TrashUsage, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots,
+    known_trash_roots, persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed,
+    trash_root_of, trash_usage, trashed_entry_available, trashed_entry_volume_label,
+    trashed_volume_present,
 };
 pub use installer_cache::{
     InstallerCacheCensus, InstallerCacheFile, InstallerCacheReport, InstallerCacheSkipReason,
@@ -48,8 +52,9 @@ pub use scanner::Scanner;
 pub use settings::{
     AppSettings, CustomRule, SETTINGS_SCHEMA_VERSION, UiSession, diagnostics_dir,
     format_scan_paths, load_last_app_scan, load_last_scan, load_settings, load_ui_session,
-    parse_custom_rules, parse_scan_paths, save_last_app_scan, save_last_scan, save_settings,
-    save_ui_session, scan_reminder_days, trash_dir,
+    non_absolute_excludes, parse_custom_rules, parse_exclude_paths, parse_scan_paths,
+    save_last_app_scan, save_last_scan, save_settings, save_ui_session, scan_reminder_days,
+    trash_dir,
 };
 
 #[cfg(test)]
@@ -236,6 +241,7 @@ mod tests {
             requires_marker: None,
             relative_prefix: Some("cmake-build-"),
             requires_parent: None,
+            exclude_subpaths: &[],
         };
         assert!(rule_matches_dir_name("cmake-build-debug", &cmake));
         assert!(!rule_matches_dir_name("build", &cmake));
@@ -250,6 +256,7 @@ mod tests {
             requires_marker: None,
             relative_prefix: Some("*.egg-info"),
             requires_parent: None,
+            exclude_subpaths: &[],
         };
         assert!(rule_matches_dir_name("my_pkg.egg-info", &egg));
 
@@ -263,6 +270,7 @@ mod tests {
             requires_marker: Some("package.json"),
             relative_prefix: None,
             requires_parent: None,
+            exclude_subpaths: &[],
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("web-app");
@@ -536,13 +544,26 @@ mod advisory_smoke {
             .collect();
         println!("temp hotspots: {}", hotspots.len());
         for i in &hotspots {
-            println!("  {} MB  {} ({:?})", i.size_bytes / 1024 / 1024, i.path.display(), i.description);
+            println!(
+                "  {} MB  {} ({:?})",
+                i.size_bytes / 1024 / 1024,
+                i.path.display(),
+                i.description
+            );
         }
         println!("volume advisories: {}", advisories.len());
         for i in &advisories {
-            println!("  {} MB  {} ({:?})", i.size_bytes / 1024 / 1024, i.path.display(), i.description);
+            println!(
+                "  {} MB  {} ({:?})",
+                i.size_bytes / 1024 / 1024,
+                i.path.display(),
+                i.description
+            );
         }
-        assert!(!hotspots.is_empty(), "expected at least one temp hotspot on a real machine");
+        assert!(
+            !hotspots.is_empty(),
+            "expected at least one temp hotspot on a real machine"
+        );
         assert!(advisories.iter().all(|i| i.risk == RiskLevel::Protected));
     }
 }

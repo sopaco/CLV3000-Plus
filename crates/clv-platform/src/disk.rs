@@ -138,11 +138,6 @@ impl MountTable {
             .map(|(mount, _)| mount.display().to_string())
             .unwrap_or_default()
     }
-
-    /// Free bytes on the volume hosting `path`.
-    pub fn free_bytes(&self, path: &Path) -> Option<u64> {
-        self.best(path).map(|(_, free)| *free)
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -379,7 +374,6 @@ mod tests {
         ]);
         assert_eq!(table.key(Path::new(r"C:\Users\dev")), r"C:\");
         assert_eq!(table.key(Path::new(r"d:\Projects\app")), r"D:\");
-        assert_eq!(table.free_bytes(Path::new(r"d:\Projects\app")), Some(200));
     }
 
     #[test]
@@ -394,7 +388,5 @@ mod tests {
             table.key(Path::new("/Volumes/Ext/Projects/app")),
             "/Volumes/Ext"
         );
-        assert_eq!(table.free_bytes(Path::new("/Volumes/Ext/x")), Some(200));
-        assert_eq!(table.free_bytes(Path::new("/opt/x")), Some(1_000));
     }
 }

@@ -26,7 +26,7 @@ const MAX_LARGE_FILE_ITEMS: usize = 10;
 fn skip_dir(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "windows" | "program files" | "program files (x86)" | "$recycle.bin"
+        "windows" | "program files" | "program files (x86)" | "$recycle.bin" | ".clv-trash"
     )
 }
 
@@ -177,5 +177,23 @@ mod tests {
         std::fs::write(temp.path().join("huge.bin"), vec![0u8; 101 * 1024 * 1024]).unwrap();
         let cancel = AtomicBool::new(true);
         assert!(discover_volume_advisories(temp.path(), &cancel).is_empty());
+    }
+
+    #[test]
+    fn recovery_area_is_never_advised() {
+        let temp = tempfile::tempdir().unwrap();
+        let area = temp.path().join(".clv-trash");
+        std::fs::create_dir_all(&area).unwrap();
+        let payload = area.join("backup.bin");
+        std::fs::File::create(&payload)
+            .unwrap()
+            .set_len(101 * 1024 * 1024)
+            .unwrap();
+
+        let items = discover_volume_advisories(temp.path(), &AtomicBool::new(false));
+        assert!(
+            !items.iter().any(|i| i.path == payload),
+            "a recovery-area payload must never appear as a suggestion"
+        );
     }
 }

@@ -90,9 +90,39 @@ fn dir_name_in(path: &Path, names: &[&str]) -> bool {
         .is_some_and(|name| names.contains(&name))
 }
 
+/// Name of the per-volume recovery area directory.
+///
+/// Kept as a constant so the recovery-area code, the scanners and the delete
+/// guard cannot drift on spelling.
+pub const TRASH_DIR_NAME: &str = ".clv-trash";
+
+/// Whether `name` is the recovery-area directory name. Case-insensitive:
+/// Windows paths are, and a case variant must not slip past a delete guard.
+pub fn is_trash_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TRASH_DIR_NAME)
+}
+
+/// Whether any component of `path` is a recovery-area directory.
+///
+/// This is the name-based half of the "never delete inside a recovery area"
+/// guard. It does not depend on volume enumeration, so an unmounted or
+/// unenumerable volume cannot make the check silently pass.
+pub fn path_has_trash_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(is_trash_dir_name)
+    })
+}
+
 /// VCS / index directories skipped while walking project trees during scan.
 pub fn is_scan_skip_dir(path: &Path) -> bool {
     dir_name_in(path, &[".git", ".svn", ".hg", ".terrain"])
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_trash_dir_name)
 }
 
 /// Broader skip list for large-file discovery (also ignore dependency/build trees).
@@ -100,7 +130,10 @@ pub fn is_large_file_skip_dir(path: &Path) -> bool {
     dir_name_in(
         path,
         &[".git", ".svn", ".hg", ".terrain", "node_modules", "target"],
-    )
+    ) || path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_trash_dir_name)
 }
 
 pub fn env_temp_dir() -> Option<PathBuf> {
@@ -180,6 +213,39 @@ pub fn windows_installer_root() -> Option<PathBuf> {
             .map(|root| root.join("Installer"))
     })
     .clone()
+}
+
+/// True when `path` is `ancestor` itself or lives below it.
+///
+/// Components are compared one by one, so an exclusion of `/home/x/cache`
+/// never matches the sibling `/home/x/cache2`. Windows paths compare
+/// case-insensitively because that is how the filesystem resolves them;
+/// elsewhere the comparison stays exact so an exclusion cannot hide a
+/// case-different sibling. Shared by the scanner (walk pruning) and the
+/// executor (last-line-of-defence recheck) so the two can never disagree.
+pub fn is_under(path: &Path, ancestor: &Path) -> bool {
+    let mut path_parts = path.components();
+    let mut saw_ancestor_part = false;
+    for ancestor_part in ancestor.components() {
+        saw_ancestor_part = true;
+        let Some(path_part) = path_parts.next() else {
+            return false;
+        };
+        let same = if cfg!(windows) {
+            ancestor_part
+                .as_os_str()
+                .eq_ignore_ascii_case(path_part.as_os_str())
+        } else {
+            ancestor_part.as_os_str() == path_part.as_os_str()
+        };
+        if !same {
+            return false;
+        }
+    }
+    // An empty ancestor has no components and would otherwise match
+    // everything: a stray empty entry in the exclusion list must not refuse
+    // the whole cleanup.
+    saw_ancestor_part
 }
 
 /// True for a root-level `.msi` / `.msp` directly inside `installer_root`.
@@ -401,6 +467,69 @@ mod tests {
                     .any(|p| p.ends_with("Developer") || p.ends_with("developer"))
             );
         }
+    }
+
+    #[test]
+    fn is_under_matches_full_components_only() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\Users\\x\\cache")
+        } else {
+            Path::new("/home/x/cache")
+        };
+        let nested = root.join("inner").join("file.bin");
+        assert!(is_under(root, root));
+        assert!(is_under(&nested, root));
+
+        let sibling = if cfg!(windows) {
+            Path::new("C:\\Users\\x\\cache2\\file.bin")
+        } else {
+            Path::new("/home/x/cache2/file.bin")
+        };
+        assert!(!is_under(sibling, root));
+        assert!(!is_under(Path::new(""), root));
+    }
+
+    #[test]
+    fn empty_ancestor_never_matches() {
+        // A stray empty exclusion entry must not refuse every cleanup.
+        assert!(!is_under(Path::new("/a/b/c"), Path::new("")));
+        assert!(!is_under(Path::new("C:\\a\\b"), Path::new("")));
+    }
+
+    #[test]
+    fn trash_area_is_skipped_by_every_walk() {
+        let area = Path::new("/vol/.clv-trash");
+        assert!(is_scan_skip_dir(area), "scan must not descend into it");
+        assert!(
+            is_large_file_skip_dir(area),
+            "large-file discovery must not offer items from it"
+        );
+        // Case variants must be refused too: Windows paths are
+        // case-insensitive, and a name-based guard must not be bypassable.
+        assert!(is_trash_dir_name(".CLV-Trash"));
+        assert!(path_has_trash_component(Path::new(
+            "/vol/.CLV-TRASH/20260101-item"
+        )));
+        assert!(path_has_trash_component(Path::new(
+            "C:\\vol\\.clv-trash\\20260101-item"
+        )));
+        assert!(!path_has_trash_component(Path::new("/vol/.clv-trashish/x")));
+        assert!(!path_has_trash_component(Path::new("/vol/normal/x")));
+    }
+
+    #[test]
+    fn is_under_ignores_case_on_windows_only() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\Users\\X\\Cache")
+        } else {
+            Path::new("/home/X/Cache")
+        };
+        let lower = if cfg!(windows) {
+            Path::new("c:\\users\\x\\cache\\a.tmp")
+        } else {
+            Path::new("/home/x/cache/a.tmp")
+        };
+        assert_eq!(is_under(lower, root), cfg!(windows));
     }
 
     #[test]

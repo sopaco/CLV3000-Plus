@@ -45,9 +45,14 @@ pub fn spawn_cleanup(
         // exported and deleted HKCU keys while reporting "nothing was changed".
         let dry_run = settings.dry_run;
         let allowed_roots = clv_core::cleanup::cleanup_allowed_roots(&settings);
+        let locator = clv_platform::trash_volumes();
         let executor = CleanupExecutor::new(settings)
             .with_allowed_roots(allowed_roots)
             .with_elevated(clv_platform::is_elevated())
+            // Each item is soft-deleted into the recovery area of its own
+            // volume; an unusable volume refuses the item instead of copying it
+            // onto the system drive.
+            .with_trash_locator(locator.clone())
             // Installer packages are proven from records that can change
             // between scan and click, so every one is re-asked immediately
             // before it is removed. Non-Windows builds refuse the category.
@@ -91,7 +96,7 @@ pub fn spawn_cleanup(
         // Write undo information here, on the worker thread, immediately after
         // the filesystem operations. The UI callback may never run if the
         // window closes or the process exits.
-        if let Err(e) = clv_core::cleanup::persist_cleanup_history(&result) {
+        if let Err(e) = clv_core::cleanup::persist_cleanup_history(&result, locator.as_ref()) {
             tracing::warn!("cleanup history could not be persisted: {e}");
         }
 
