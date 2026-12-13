@@ -42,19 +42,19 @@
 
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/01-dashboard.png</image>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1/assets/screenshots/01-dashboard.png</image>
       <caption>Dashboard with the health score and reclaimable space</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/02-cleanup.png</image>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1/assets/screenshots/02-cleanup.png</image>
       <caption>Cleanup list showing risk levels, sizes and filters</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/03-largefiles.png</image>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1/assets/screenshots/03-largefiles.png</image>
       <caption>Large files above 100 MB with their full paths</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/04-settings.png</image>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1/assets/screenshots/04-settings.png</image>
       <caption>Settings for language, expert mode and soft delete</caption>
     </screenshot>
   </screenshots>
