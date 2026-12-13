@@ -127,6 +127,16 @@ pub fn is_large_file_skip_dir(path: &Path) -> bool {
     )
 }
 
+/// True when running inside a Flatpak sandbox.
+///
+/// Flatpak gives every app a private `/tmp` and redirects the XDG base
+/// directories into `~/.var/app/$FLATPAK_ID`, so host-wide locations are not
+/// the ones the user expects to clean. Callers use this to prefer the paths
+/// Flatpak exposes for the host instead.
+pub fn in_flatpak_sandbox() -> bool {
+    env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
+}
+
 pub fn env_temp_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -138,6 +148,11 @@ pub fn env_temp_dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // Inside Flatpak `/tmp` is the sandbox's private tmpfs: listing it
+        // would offer to "clean" a throwaway directory instead of the host's.
+        if in_flatpak_sandbox() {
+            return None;
+        }
         // XDG / POSIX order: TMPDIR is the user override, then the legacy
         // TEMP/TMP variables, then the always-present `/tmp`.
         env::var("TMPDIR")

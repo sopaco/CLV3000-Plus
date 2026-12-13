@@ -23,6 +23,13 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 gpui-kit.workspace = true
+
+# Tray/menu-bar support is only implemented on macOS and Windows. On Linux the
+# tray is never installed (see `tray.rs`), and `tray-icon`/`muda` would pull in
+# GTK3 through `libappindicator` for nothing. Gating them (and `image`, which
+# is only used to load the tray bitmap) keeps the Linux build — and therefore
+# the Flatpak — free of a heavyweight, unused toolkit.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon.workspace = true
 muda.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CLV3000 Plus
+Comment=Find and clean build caches, agent residue and large files
+Exec=clv3000-plus
+Icon=io.github.sopaco.CLV3000-Plus
+StartupWMClass=io.github.sopaco.CLV3000-Plus
+Terminal=false
+Categories=System;Filesystem;
+Keywords=cleanup;disk;storage;cache;
+StartupNotify=true

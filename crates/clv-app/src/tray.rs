@@ -1,11 +1,22 @@
 //! System tray / menu bar integration.
+//!
+//! The tray itself is only wired up on macOS and Windows. Linux has no tray
+//! backend yet (GPUI owns the event loop, while `tray-icon`/`muda` need a GTK
+//! main loop), so the platform-specific half of this module is compiled out
+//! there. The shared types and slot helpers stay available so callers do not
+//! need their own `cfg` branches.
 
-use crate::i18n::I18n;
 use clv_core::Language;
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[cfg(not(target_os = "linux"))]
+use crate::i18n::I18n;
+#[cfg(not(target_os = "linux"))]
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(not(target_os = "linux"))]
+use std::cell::RefCell;
+#[cfg(not(target_os = "linux"))]
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +30,7 @@ pub type TrayPending = Arc<Mutex<Option<TrayAction>>>;
 
 static SCAN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_os = "linux"))]
 thread_local! {
     static TRAY: RefCell<Option<&'static Mutex<TrayIcon>>> = const { RefCell::new(None) };
 }
@@ -33,6 +45,7 @@ pub fn request_scan() {
 
 pub struct TrayController;
 
+#[cfg(not(target_os = "linux"))]
 impl TrayController {
     pub fn install(initial_tooltip: &str, pending: TrayPending, lang: Language) -> bool {
         let Some(menu) = build_menu(lang) else {
@@ -114,6 +127,20 @@ impl TrayController {
     }
 }
 
+/// Linux has no tray backend: every call is a no-op, so the rest of the app
+/// keeps compiling without its own platform branches.
+#[cfg(target_os = "linux")]
+impl TrayController {
+    pub fn install(_initial_tooltip: &str, _pending: TrayPending, _lang: Language) -> bool {
+        false
+    }
+
+    pub fn set_global_tooltip(_text: &str) {}
+
+    pub fn set_global_menu(_lang: Language) {}
+}
+
+#[cfg(not(target_os = "linux"))]
 fn build_menu(lang: Language) -> Option<Menu> {
     let i18n = I18n { lang };
     let menu = Menu::new();
@@ -142,6 +169,7 @@ fn build_menu(lang: Language) -> Option<Menu> {
     Some(menu)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn menu_action_for_id(id: &str) -> Option<TrayAction> {
     match id {
         "clv-tray-open" => Some(TrayAction::Open),
@@ -151,6 +179,7 @@ fn menu_action_for_id(id: &str) -> Option<TrayAction> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn tray_icon() -> Option<Icon> {
     const PNG: &[u8] = include_bytes!("../assets/icons/tray.png");
     let img = image::load_from_memory(PNG).ok()?.into_rgba8();

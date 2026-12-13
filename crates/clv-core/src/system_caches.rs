@@ -385,12 +385,21 @@ fn cache_root(home: &Path) -> Option<PathBuf> {
 
 /// XDG cache root. `XDG_CACHE_HOME` is an absolute override; the spec's
 /// default is `~/.cache`.
+///
+/// Inside a Flatpak sandbox `XDG_CACHE_HOME` points at the app's *private*
+/// cache directory, so the user's real caches — the whole point of this app —
+/// are only reachable through `HOST_XDG_CACHE_HOME`, which Flatpak exports
+/// when the sandbox is granted access to them.
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn cache_root(home: &Path) -> Option<PathBuf> {
-    Some(
-        std::env::var_os("XDG_CACHE_HOME")
+    let absolute = |name: &str| {
+        std::env::var_os(name)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
+    };
+    Some(
+        absolute("HOST_XDG_CACHE_HOME")
+            .or_else(|| absolute("XDG_CACHE_HOME"))
             .unwrap_or_else(|| home.join(".cache")),
     )
 }

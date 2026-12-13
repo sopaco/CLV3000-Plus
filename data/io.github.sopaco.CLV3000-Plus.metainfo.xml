@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Sopaco -->
+<component type="desktop-application">
+  <id>io.github.sopaco.CLV3000-Plus</id>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>CLV3000 Plus</name>
+  <summary>Clean up leftover caches</summary>
+
+  <developer id="io.github.sopaco">
+    <name>Sopaco</name>
+  </developer>
+
+  <description>
+    <p>
+      CLV3000 Plus finds the space that coding agents and build tools quietly
+      leave behind. It scans for abandoned projects, caches and dependency
+      directories, then explains what each item is, why it was detected and how
+      long it has been idle, so you can decide what to keep.
+    </p>
+    <p>
+      Cleanup is reversible: items are moved into an app-managed recovery area
+      instead of being deleted, and can be restored from the cleanup history.
+      A risk level is attached to every item, and the app only preselects the
+      ones it considers safe.
+    </p>
+    <ul>
+      <li>Find abandoned agent projects and build caches</li>
+      <li>Recognise caches across Rust, Node, Python, Java and more</li>
+      <li>Preview reclaimable space before cleaning</li>
+      <li>Simple and expert modes with clear explanations</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.sopaco.CLV3000-Plus.desktop</launchable>
+
+  <url type="homepage">https://github.com/sopaco/CLV3000-Plus</url>
+  <url type="bugtracker">https://github.com/sopaco/CLV3000-Plus/issues</url>
+  <url type="vcs-browser">https://github.com/sopaco/CLV3000-Plus</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/01-dashboard.png</image>
+      <caption>Dashboard with the health score and reclaimable space</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/02-cleanup.png</image>
+      <caption>Cleanup list showing risk levels, sizes and filters</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/03-largefiles.png</image>
+      <caption>Large files above 100 MB with their full paths</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/sopaco/CLV3000-Plus/linux_flathub_1.3.1-rc.0/assets/screenshots/04-settings.png</image>
+      <caption>Settings for language, expert mode and soft delete</caption>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#0C7CFD</color>
+    <color type="primary" scheme_preference="dark">#0A2F6B</color>
+  </branding>
+
+  <categories>
+    <category>System</category>
+    <category>Filesystem</category>
+  </categories>
+
+  <keywords>
+    <keyword>cleanup</keyword>
+    <keyword>disk</keyword>
+    <keyword>storage</keyword>
+    <keyword>cache</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.3.1" date="2026-12-04">
+      <description>
+        <p>Adds Linux support with a full set of XDG cache rules.</p>
+      </description>
+    </release>
+    <release version="1.2.5" date="2026-11-07">
+      <description>
+        <p>Improves scan accuracy and the cleanup history view.</p>
+      </description>
+    </release>
+  </releases>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>

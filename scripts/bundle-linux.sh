@@ -7,22 +7,31 @@
 #
 # Both use the same layout:
 #   usr/bin/clv3000-plus
-#   usr/share/applications/clv3000-plus.desktop
-#   usr/share/icons/hicolor/512x512/apps/clv3000-plus.png
+#   usr/share/applications/io.github.sopaco.CLV3000-Plus.desktop
+#   usr/share/icons/hicolor/512x512/apps/io.github.sopaco.CLV3000-Plus.png
+#   usr/share/metainfo/io.github.sopaco.CLV3000-Plus.metainfo.xml
+#
+# The desktop file, AppStream metadata and icon are the same files the Flatpak
+# manifest installs (see `data/`), so the native packages and the sandboxed
+# build describe the app identically.
 #
 # Users can extract the tarball anywhere and run the binary directly, or
 # install the .deb with `sudo apt install ./clv3000-plus_<version>_<arch>.deb`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="CLV3000 Plus"
+APP_ID="io.github.sopaco.CLV3000-Plus"
 BIN_NAME="clv3000-plus"
 MAINTAINER="Sopaco <sopaco@users.noreply.github.com>"
 HOMEPAGE="https://github.com/sopaco/CLV3000-Plus"
 # Honor CARGO_TARGET_DIR so the script works in CI and with shared caches.
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BINARY="$TARGET_DIR/release/$BIN_NAME"
-ICON_SRC="$ROOT/assets/icons/icon_app.png"
+# Packaging metadata has a single source of truth in `data/`; the icon lives
+# there under its hicolor install path so the Flatpak can copy the tree as-is.
+DESKTOP_SRC="$ROOT/data/$APP_ID.desktop"
+METAINFO_SRC="$ROOT/data/$APP_ID.metainfo.xml"
+ICON_SRC="$ROOT/data/icons/hicolor/512x512/apps/$APP_ID.png"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)"
 if [[ -z "$VERSION" ]]; then
@@ -55,34 +64,23 @@ if [[ ! -f "$BINARY" ]]; then
   echo "built executable not found: $BINARY" >&2
   exit 1
 fi
-if [[ ! -f "$ICON_SRC" ]]; then
-  echo "missing icon: $ICON_SRC" >&2
-  exit 1
-fi
+for f in "$ICON_SRC" "$DESKTOP_SRC" "$METAINFO_SRC"; do
+  if [[ ! -f "$f" ]]; then
+    echo "missing packaging file: $f" >&2
+    exit 1
+  fi
+done
 
 rm -rf "$STAGE" "$TARBALL"
 mkdir -p "$STAGE/usr/bin" \
   "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/metainfo" \
   "$STAGE/usr/share/icons/hicolor/512x512/apps"
 
 install -m 0755 "$BINARY" "$STAGE/usr/bin/$BIN_NAME"
-install -m 0644 "$ICON_SRC" "$STAGE/usr/share/icons/hicolor/512x512/apps/$BIN_NAME.png"
-
-cat >"$STAGE/usr/share/applications/$BIN_NAME.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=${APP_NAME}
-Comment=Find and clean build caches, agent residue and large files
-Exec=${BIN_NAME}
-Icon=${BIN_NAME}
-# 与窗口 WM_CLASS / Wayland app_id 一致，桌面环境才能把运行中的窗口
-# 归到该启动图标下，避免点击图标后出现第二个任务栏条目。
-StartupWMClass=${BIN_NAME}
-Terminal=false
-Categories=Utility;System;Filesystem;
-Keywords=cleanup;disk;cache;storage;
-StartupNotify=true
-EOF
+install -m 0644 "$ICON_SRC" "$STAGE/usr/share/icons/hicolor/512x512/apps/$APP_ID.png"
+install -m 0644 "$DESKTOP_SRC" "$STAGE/usr/share/applications/$APP_ID.desktop"
+install -m 0644 "$METAINFO_SRC" "$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
 
 tar -C "$STAGE" -czf "$TARBALL" .
 echo "Built $TARBALL"
@@ -103,7 +101,8 @@ install -m 0644 "$ROOT/LICENSE" "$DEB_STAGE/usr/share/doc/$BIN_NAME/copyright"
 
 # Let dpkg compute the exact runtime library dependencies when possible.
 # The fallback keeps the package installable on Debian-family hosts without
-# shlibs metadata for every transitive GTK library.
+# shlibs metadata. Only X11/XCB and xkbcommon are linked directly; the Vulkan
+# loader and the Wayland client are loaded at runtime, hence Recommends.
 DEPENDS=""
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
   SHLIB_WORK="$(mktemp -d)"
@@ -125,7 +124,7 @@ EOF
   rm -rf "$SHLIB_WORK"
 fi
 if [[ -z "$DEPENDS" ]]; then
-  DEPENDS="libc6, libgcc-s1, libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libgdk-pixbuf-2.0-0, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
+  DEPENDS="libc6, libgcc-s1, libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0"
 fi
 
 INSTALLED_SIZE="$(du -sk "$DEB_STAGE/usr" | cut -f1)"
@@ -138,6 +137,7 @@ Section: utils
 Priority: optional
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPENDS
+Recommends: libvulkan1
 Homepage: $HOMEPAGE
 Description: disk cleanup utility for build caches and large files
  CLV3000 Plus finds project build artifacts, toolchain caches,
@@ -145,9 +145,28 @@ Description: disk cleanup utility for build caches and large files
  items to the recycle bin for review.
 EOF
 
-# `dpkg-deb` does not run debhelper triggers, so refresh the desktop and icon
-# caches explicitly after install/removal.
+# `dpkg-deb` does not run debhelper triggers, so refresh the desktop, icon and
+# AppStream caches explicitly after install/removal.
 cat >"$DEB_STAGE/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+# Packages up to 1.3.1 shipped the desktop file and icon under the binary name.
+# They are not part of this package's file list any more, so dpkg would leave
+# them behind and users would see two launchers.
+rm -f /usr/share/applications/clv3000-plus.desktop
+rm -f /usr/share/icons/hicolor/512x512/apps/clv3000-plus.png
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli refresh-cache --force >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+cat >"$DEB_STAGE/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -158,7 +177,6 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 exit 0
 EOF
-cp "$DEB_STAGE/DEBIAN/postinst" "$DEB_STAGE/DEBIAN/postrm"
 chmod 0755 "$DEB_STAGE/DEBIAN/postinst" "$DEB_STAGE/DEBIAN/postrm"
 
 if dpkg-deb --help 2>&1 | grep -q -- "--root-owner-group"; then

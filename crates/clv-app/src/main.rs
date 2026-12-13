@@ -26,9 +26,7 @@ use gpui_kit::*;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use theme::apply_theme;
-#[cfg(not(target_os = "linux"))]
-use tray::TrayController;
-use tray::{TrayAction, TrayPending, new_pending_slot, take_pending};
+use tray::{TrayAction, TrayController, TrayPending, new_pending_slot, take_pending};
 
 static TRAY_PENDING: OnceLock<TrayPending> = OnceLock::new();
 static MAIN_WINDOW: Mutex<Option<WindowHandle<Root>>> = Mutex::new(None);
@@ -58,19 +56,15 @@ fn tray_pending() -> TrayPending {
         .get_or_init(|| {
             let pending = new_pending_slot();
             let lang = resolve_language(load_settings().language);
-            #[cfg(not(target_os = "linux"))]
+            // On Linux `TrayController::install` is a no-op stub: `tray-icon`/
+            // `muda` build GTK menus which need `gtk::init` and a GTK main
+            // loop, while GPUI owns its own event loop. A StatusNotifier
+            // backend is still to be added, so the expected "failure" there
+            // must not be logged as a warning on every launch.
+            if !TrayController::install("CLV3000 Plus", pending.clone(), lang)
+                && !cfg!(target_os = "linux")
             {
-                if !TrayController::install("CLV3000 Plus", pending.clone(), lang) {
-                    tracing::warn!("system tray unavailable on this platform");
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                // `tray-icon`/`muda` build GTK menus, which require `gtk::init`
-                // and a running GTK main loop. GPUI owns its own event loop, so
-                // creating the tray here panics with "GTK has not been
-                // initialized". Skip it until a StatusNotifier backend is added.
-                let _ = lang;
+                tracing::warn!("system tray unavailable on this platform");
             }
             pending
         })
@@ -187,10 +181,15 @@ fn window_options(cx: &App) -> WindowOptions {
         // eight items no longer fit at that height. The default 1280×920 is
         // unchanged — Bounds::centered caps it at the visible bounds.
         window_min_size: Some(size(px(1024.), px(680.))),
-        // Linux 桌面环境靠窗口的 app id 把运行中的窗口关联到启动图标：
-        // X11 下写入 WM_CLASS，Wayland 下写入 xdg_toplevel.app_id。
-        // 这里必须与 `.desktop` 文件名（clv3000-plus.desktop）一致，否则
-        // 点击应用图标会被当成新应用启动，任务栏出现重复条目。
+        // Linux desktop environments associate a running window with its
+        // launcher through the window's app id: WM_CLASS on X11,
+        // xdg_toplevel.app_id on Wayland. It must match the desktop file name
+        // (`io.github.sopaco.CLV3000-Plus.desktop`, which is also the Flatpak
+        // app id), otherwise clicking the launcher is treated as a new
+        // application and the dock shows a duplicate entry.
+        #[cfg(target_os = "linux")]
+        app_id: Some("io.github.sopaco.CLV3000-Plus".to_string()),
+        #[cfg(not(target_os = "linux"))]
         app_id: Some("clv3000-plus".to_string()),
         titlebar: Some(TitleBar::title_bar_options()),
         ..WindowOptions::default()
