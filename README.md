@@ -22,6 +22,8 @@ Chances are you have piled up quite a few project folders that "seemed useful at
 
 CLV3000 Plus is a desktop cleanup tool for **Windows and macOS**, built for people who use AI agents every day — technical or not. It sorts out the mess for you: what can be deleted, how much space it takes, and lets you see everything clearly before you commit.
 
+https://github.com/user-attachments/assets/ed72a0f4-5017-499d-b0e0-52b37542e0da
+
 ### Lightweight, portable, ridiculously fast
 
 No bloat, no slowdown. CLV3000 Plus is built with high-performance **Rust** — the same technology behind **Codex** — so it launches, scans and cleans at blazing speed with minimal CPU and memory usage. Even on a machine that is several years old, everything just flies.
