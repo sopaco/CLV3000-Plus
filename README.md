@@ -20,7 +20,7 @@
 You have probably been using AI tools like WorkBuddy, Deepseek Harness, Codex, Claude Code or Cursor.  
 Chances are you have piled up quite a few project folders that "seemed useful at the time" and were never opened again — each one carrying caches, dependencies and leftovers from your agents, quietly eating tens of gigabytes.
 
-CLV3000 Plus is a desktop cleanup tool for **Windows and macOS**, built for people who use AI agents every day — technical or not. It sorts out the mess for you: what can be deleted, how much space it takes, and lets you see everything clearly before you commit.
+CLV3000 Plus is a desktop cleanup tool for **Linux, Windows and macOS**, built for people who use AI agents every day — technical or not. It sorts out the mess for you: what can be deleted, how much space it takes, and lets you see everything clearly before you commit.
 
 ### Lightweight, portable, ridiculously fast
 
