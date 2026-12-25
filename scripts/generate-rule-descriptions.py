@@ -23,6 +23,7 @@ SOURCES = [
 ]
 OUT = CORE / "messages/rule_description.rs"
 TRANSLATIONS = Path(__file__).with_name("rule-description-translations.json")
+IMPACT_TRANSLATIONS = Path(__file__).with_name("rule-impact-translations.json")
 
 PATTERN = re.compile(r'(CleanupCategory::\w+,\s*\n\s*)"([^"]+)",', re.MULTILINE)
 
@@ -53,11 +54,53 @@ def collect_descriptions(translations: dict[str, tuple[str, str]]) -> list[str]:
     return list(translations.keys())
 
 
+def load_impacts(descriptions: list[str]) -> dict[str, tuple[str, str, str]]:
+    """Load the optional impact table.
+
+    The file is keyed by the existing Chinese `description` string so impact
+    copy never participates in `R00N` ordering. Each value must be
+    `{"zh": ..., "en": ..., "ja": ...}`. Missing entries simply have no impact.
+    """
+    if not IMPACT_TRANSLATIONS.exists():
+        return {}
+    data = json.loads(IMPACT_TRANSLATIONS.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{IMPACT_TRANSLATIONS.name} must contain an object")
+    known = set(descriptions)
+    out: dict[str, tuple[str, str, str]] = {}
+    for desc, entry in data.items():
+        if desc not in known:
+            raise ValueError(
+                f"impact key is not an existing rule description: {desc!r}"
+            )
+        if not isinstance(entry, dict) or set(entry) != {"zh", "en", "ja"}:
+            raise ValueError(
+                f"impact entry for {desc!r} must be an object with zh/en/ja"
+            )
+        for lang in ("zh", "en", "ja"):
+            text = entry[lang]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(
+                    f"impact {lang!r} for {desc!r} must be a non-empty string"
+                )
+        if len(entry["zh"]) > 60:
+            raise ValueError(
+                f"Chinese impact for {desc!r} is {len(entry['zh'])} chars (max 60)"
+            )
+        out[desc] = (entry["zh"], entry["en"], entry["ja"])
+    return out
+
+
 def variant_name(index: int) -> str:
     return f"R{index:03d}"
 
 
-def generate_enum(descriptions: list[str], translations: dict[str, tuple[str, str]]) -> str:
+def generate_enum(
+    descriptions: list[str],
+    translations: dict[str, tuple[str, str]],
+    impacts: dict[str, tuple[str, str, str]] | None = None,
+) -> str:
+    impacts = impacts or {}
     missing = [d for d in descriptions if d not in translations]
     if missing:
         print("Missing translations:", file=sys.stderr)
@@ -100,6 +143,32 @@ def generate_enum(descriptions: list[str], translations: dict[str, tuple[str, st
         )
     lines.append("        }")
     lines.append("    }")
+    lines.append("")
+    if impacts:
+        lines.append(
+            "    pub fn impact(self, lang: Language) -> Option<&'static str> {"
+        )
+        lines.append("        use RuleDescription::*;")
+        lines.append("        match self {")
+        for i, zh in enumerate(descriptions, start=1):
+            impact = impacts.get(zh)
+            if impact is None:
+                continue
+            izh, ien, ija = impact
+            lines.append(
+                f"            {variant_name(i)} => Some(tr(lang, {rust_str(izh)}, {rust_str(ien)}, {rust_str(ija)})),"
+            )
+        if len(impacts) < len(descriptions):
+            lines.append("            _ => None,")
+        lines.append("        }")
+        lines.append("    }")
+    else:
+        lines.append(
+            "    pub fn impact(self, lang: Language) -> Option<&'static str> {"
+        )
+        lines.append("        let _ = (self, lang);")
+        lines.append("        None")
+        lines.append("    }")
     lines.append("}")
     return "\n".join(lines) + TAIL
 
@@ -138,12 +207,16 @@ def main() -> None:
 
     translations = load_translations()
     descriptions = collect_descriptions(translations)
+    impacts = load_impacts(descriptions)
     zh_to_variant = {zh: variant_name(i + 1) for i, zh in enumerate(descriptions)}
 
-    body = generate_enum(descriptions, translations)
+    body = generate_enum(descriptions, translations, impacts)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(body + "\n", encoding="utf-8")
-    print(f"Generated {OUT.relative_to(ROOT)} ({len(descriptions)} variants)")
+    print(
+        f"Generated {OUT.relative_to(ROOT)} ({len(descriptions)} variants, "
+        f"{len(impacts)} impact entries)"
+    )
 
     if args.patch:
         patch_sources(zh_to_variant)

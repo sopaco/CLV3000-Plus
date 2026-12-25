@@ -16,6 +16,16 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 RuleDescription::R001,
             )
             .marker("Cargo.toml"),
+            // Kotlin — kept ahead of the Android `build.gradle.kts` rule so a
+            // KMP/Kotlin project is not mislabelled as an Android project.
+            CleanupRule::project(
+                "build",
+                TechStack::Kotlin,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R198,
+            )
+            .marker("settings.gradle.kts"),
             // Node / Web
             CleanupRule::project(
                 "node_modules",
@@ -192,6 +202,36 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 CleanupCategory::BuildOutput,
                 RuleDescription::R025,
             ),
+            CleanupRule::project(
+                ".nx",
+                TechStack::NodeWeb,
+                RiskLevel::Safe,
+                CleanupCategory::BuildCache,
+                RuleDescription::R206,
+            )
+            .marker("package.json"),
+            // Historical web dependency trees; still common in older repos.
+            CleanupRule::project(
+                "bower_components",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::Dependencies,
+                RuleDescription::R207,
+            ),
+            CleanupRule::project(
+                "jspm_packages",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::Dependencies,
+                RuleDescription::R207,
+            ),
+            CleanupRule::project(
+                "web_modules",
+                TechStack::NodeWeb,
+                RiskLevel::Caution,
+                CleanupCategory::Dependencies,
+                RuleDescription::R207,
+            ),
             // Python
             CleanupRule::project(
                 "__pycache__",
@@ -288,6 +328,25 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 RuleDescription::R037,
             )
             .marker("composer.json"),
+            // Symfony/Laravel regenerate these on the next request or command.
+            CleanupRule::project(
+                "cache",
+                TechStack::Php,
+                RiskLevel::Safe,
+                CleanupCategory::ToolCache,
+                RuleDescription::R204,
+            )
+            .marker("composer.json")
+            .parent("var"),
+            CleanupRule::project(
+                "cache",
+                TechStack::Php,
+                RiskLevel::Safe,
+                CleanupCategory::ToolCache,
+                RuleDescription::R204,
+            )
+            .marker("composer.json")
+            .parent("bootstrap"),
             CleanupRule::project(
                 "bundle",
                 TechStack::Ruby,
@@ -312,12 +371,38 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 CleanupCategory::BuildOutput,
                 RuleDescription::R040,
             ),
+            // NDK/JNI incremental compilation cache (app/.cxx, module/.cxx).
+            CleanupRule::project(
+                ".cxx",
+                TechStack::Android,
+                RiskLevel::Safe,
+                CleanupCategory::BuildCache,
+                RuleDescription::R203,
+            )
+            .marker("build.gradle"),
+            CleanupRule::project(
+                ".cxx",
+                TechStack::Android,
+                RiskLevel::Safe,
+                CleanupCategory::BuildCache,
+                RuleDescription::R203,
+            )
+            .marker("build.gradle.kts"),
             CleanupRule::project(
                 "target",
                 TechStack::Java,
                 RiskLevel::Safe,
                 CleanupCategory::BuildOutput,
                 RuleDescription::R041,
+            )
+            .marker("pom.xml"),
+            // IntelliJ's legacy Java compiler output; Maven's target is R041.
+            CleanupRule::project(
+                "out",
+                TechStack::Java,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R201,
             )
             .marker("pom.xml"),
             // iOS
@@ -335,6 +420,32 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 CleanupCategory::XcodeCache,
                 RuleDescription::R043,
             ),
+            // Swift Package Manager / Carthage outputs.
+            CleanupRule::project(
+                ".build",
+                TechStack::Ios,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R199,
+            )
+            .marker("Package.swift"),
+            CleanupRule::project(
+                ".swiftpm",
+                TechStack::Ios,
+                RiskLevel::Safe,
+                CleanupCategory::ToolCache,
+                RuleDescription::R200,
+            )
+            .marker("Package.swift"),
+            CleanupRule::project(
+                "Build",
+                TechStack::Ios,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R208,
+            )
+            .marker("Cartfile")
+            .parent("Carthage"),
             // Flutter
             CleanupRule::project(
                 ".dart_tool",
@@ -350,6 +461,14 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 CleanupCategory::PluginCache,
                 RuleDescription::R045,
             ),
+            CleanupRule::project(
+                "build",
+                TechStack::Flutter,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R202,
+            )
+            .marker("pubspec.yaml"),
             // .NET
             CleanupRule::project(
                 "bin",
@@ -501,6 +620,51 @@ pub fn project_rules() -> &'static [CleanupRule] {
                 RuleDescription::R164,
             )
             .parent("node_modules"),
+            // HarmonyOS (DevEco / Hvigor). Huawei documents .hvigor as a
+            // disposable build cache, so it is Safe; oh_modules is restorable
+            // with ohpm install.
+            CleanupRule::project(
+                ".hvigor",
+                TechStack::Harmony,
+                RiskLevel::Safe,
+                CleanupCategory::BuildCache,
+                RuleDescription::R195,
+            )
+            .marker("build-profile.json5"),
+            CleanupRule::project(
+                "oh_modules",
+                TechStack::Harmony,
+                RiskLevel::Safe,
+                CleanupCategory::Dependencies,
+                RuleDescription::R196,
+            )
+            .marker("oh-package.json5"),
+            CleanupRule::project(
+                "build",
+                TechStack::Harmony,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R197,
+            )
+            .marker("build-profile.json5"),
+            // Marked Python outputs must precede the generic `dist`/`out`
+            // rules below, otherwise the Caution variants win the first match.
+            CleanupRule::project(
+                "dist",
+                TechStack::Python,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R205,
+            )
+            .marker("pyproject.toml"),
+            CleanupRule::project(
+                "build",
+                TechStack::Python,
+                RiskLevel::Safe,
+                CleanupCategory::BuildOutput,
+                RuleDescription::R205,
+            )
+            .marker("pyproject.toml"),
             // Generic build outputs without a marker file: kept at Caution so
             // an arbitrary `out`/`dist` directory is never auto-selected. The
             // earlier marked rules (R015/R049) still win when they match.
@@ -598,5 +762,57 @@ mod tests {
                 "missing generic {name} rule"
             );
         }
+    }
+
+    #[test]
+    fn build_artifact_rules_cover_all_focus_stacks() {
+        let rules = project_rules();
+        for stack in [
+            TechStack::Rust,
+            TechStack::Java,
+            TechStack::Kotlin,
+            TechStack::Flutter,
+            TechStack::NodeWeb,
+            TechStack::Android,
+            TechStack::Ios,
+            TechStack::Harmony,
+            TechStack::Php,
+            TechStack::Python,
+        ] {
+            assert!(
+                rules.iter().any(|r| r.stack == stack),
+                "no project rule for {stack:?}"
+            );
+        }
+
+        let has = |name: &str, stack: TechStack, marker: &str| {
+            rules.iter().any(|r| {
+                r.relative == name && r.stack == stack && r.requires_marker == Some(marker)
+            })
+        };
+        assert!(has("target", TechStack::Rust, "Cargo.toml"));
+        assert!(has("target", TechStack::Java, "pom.xml"));
+        assert!(has("build", TechStack::Kotlin, "settings.gradle.kts"));
+        assert!(has("build", TechStack::Flutter, "pubspec.yaml"));
+        assert!(has(".hvigor", TechStack::Harmony, "build-profile.json5"));
+        assert!(has("oh_modules", TechStack::Harmony, "oh-package.json5"));
+        assert!(has(".build", TechStack::Ios, "Package.swift"));
+        assert!(has("out", TechStack::Java, "pom.xml"));
+        assert!(has(".cxx", TechStack::Android, "build.gradle.kts"));
+        assert!(has(".nx", TechStack::NodeWeb, "package.json"));
+        assert!(has("dist", TechStack::Python, "pyproject.toml"));
+        assert!(has("cache", TechStack::Php, "composer.json"));
+
+        // Marked Python `dist` must be evaluated before the generic Caution
+        // `dist` rule, otherwise it can never win the first match.
+        let python_dist = rules
+            .iter()
+            .position(|r| r.relative == "dist" && r.requires_marker == Some("pyproject.toml"))
+            .unwrap();
+        let generic_dist = rules
+            .iter()
+            .position(|r| r.relative == "dist" && r.requires_marker.is_none())
+            .unwrap();
+        assert!(python_dist < generic_dist);
     }
 }

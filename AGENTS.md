@@ -4,11 +4,11 @@ This file guides AI coding agents working in this repository.
 
 ## UI 依赖（gpui-kit）
 
-本项目 UI 基于 **`gpui-kit` 0.9**（Longbridge GPUI 工具箱）。**只声明 `gpui-kit` 一个依赖**，不要另行引入上游子 crate。
+本项目 UI 基于 **`gpui-kit` 0.12**（Longbridge GPUI 工具箱）。**只声明 `gpui-kit` 一个依赖**，不要另行引入上游子 crate。
 
 ```toml
 # Cargo.toml（workspace）
-gpui-kit = "0.9"
+gpui-kit = "0.12"
 ```
 
 ### 门面路径

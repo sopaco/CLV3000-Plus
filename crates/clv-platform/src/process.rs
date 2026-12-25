@@ -35,7 +35,7 @@ pub struct ProcessEnumerator {
 
 impl ProcessEnumerator {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().expect("failed to initialize sysinfo");
         sys.refresh_all();
         Self { sys }
     }
@@ -43,6 +43,12 @@ impl ProcessEnumerator {
     pub fn list(&mut self, sort: ProcessSort) -> Vec<ProcessInfo> {
         self.sys.refresh_all();
         collect_processes(&self.sys, sort)
+    }
+}
+
+impl Default for ProcessEnumerator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -70,7 +76,9 @@ fn collect_processes(sys: &System, sort: ProcessSort) -> Vec<ProcessInfo> {
         .collect();
 
     match sort {
-        ProcessSort::Memory => processes.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes)),
+        ProcessSort::Memory => {
+            processes.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
+        }
         ProcessSort::Cpu => processes.sort_by(|a, b| {
             b.cpu_percent
                 .partial_cmp(&a.cpu_percent)
@@ -85,7 +93,7 @@ fn collect_processes(sys: &System, sort: ProcessSort) -> Vec<ProcessInfo> {
 pub fn kill_process(pid: u32) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        return kill_process_windows(pid);
+        kill_process_windows(pid)
     }
 
     #[cfg(unix)]
@@ -97,7 +105,9 @@ pub fn kill_process(pid: u32) -> anyhow::Result<()> {
 /// Executable paths of all live processes. The app-uninstaller scanner uses
 /// these to flag running applications (bundle-path prefix match).
 pub fn running_executable_paths() -> Vec<std::path::PathBuf> {
-    let sys = System::new_all();
+    let Ok(sys) = System::new_all() else {
+        return Vec::new();
+    };
     sys.processes()
         .values()
         .filter(|p| is_listable_process(p.status()))
@@ -187,7 +197,7 @@ fn kill_process_windows(pid: u32) -> anyhow::Result<()> {
 
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-        if handle == std::ptr::null_mut() {
+        if handle.is_null() {
             anyhow::bail!(
                 "无法打开进程 {pid}（错误码 {}），可能需要管理员权限",
                 GetLastError()
@@ -206,7 +216,7 @@ fn kill_process_windows(pid: u32) -> anyhow::Result<()> {
     }
 
     std::thread::sleep(std::time::Duration::from_millis(150));
-    let mut sys = System::new();
+    let mut sys = System::new().map_err(|e| anyhow::anyhow!("无法初始化系统信息：{e}"))?;
     let pid_obj = Pid::from_u32(pid);
     sys.refresh_processes(ProcessesToUpdate::Some(&[pid_obj]), false);
     if sys
@@ -274,6 +284,7 @@ mod kill_tests {
     }
 
     #[test]
+    #[allow(clippy::zombie_processes)] // intentionally leaves a zombie to assert it is hidden
     fn collect_processes_hides_zombies_after_kill() {
         let child = Command::new("sleep")
             .arg("999")
@@ -284,7 +295,7 @@ mod kill_tests {
         kill_process(pid).expect("kill");
         std::thread::sleep(Duration::from_millis(200));
 
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().expect("failed to initialize sysinfo");
         sys.refresh_all();
         let list = collect_processes(&sys, ProcessSort::Name);
         assert!(

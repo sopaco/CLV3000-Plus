@@ -19,6 +19,10 @@ actions!(
         NavSettings,
         UndoCleanup,
         ExportReport,
-        OpenDiagnostics
+        OpenDiagnostics,
+        /// Enter inside the privacy confirmation dialog. Bound in its own key
+        /// context so the dialog's default Enter (confirm) cannot delete files
+        /// the user did not explicitly click to delete.
+        PrivacyEnterCancel
     ]
 );

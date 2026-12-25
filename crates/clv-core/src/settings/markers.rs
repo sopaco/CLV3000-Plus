@@ -46,6 +46,11 @@ pub fn project_marker_files() -> &'static [(&'static str, TechStack)] {
         ("build.gradle.kts", TechStack::Android),
         ("settings.gradle.kts", TechStack::Kmp),
         ("Podfile", TechStack::Ios),
+        ("Package.swift", TechStack::Ios),
+        ("Cartfile", TechStack::Ios),
+        ("build-profile.json5", TechStack::Harmony),
+        ("oh-package.json5", TechStack::Harmony),
+        ("hvigorfile.ts", TechStack::Harmony),
         ("pubspec.yaml", TechStack::Flutter),
         ("pom.xml", TechStack::Java),
         ("pyproject.toml", TechStack::Python),
@@ -61,4 +66,26 @@ pub fn project_marker_files() -> &'static [(&'static str, TechStack)] {
         ("main.tf", TechStack::Infra),
         ("versions.tf", TechStack::Infra),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_stack_markers_are_registered_for_project_root_detection() {
+        let markers = project_marker_files();
+        for (name, stack) in [
+            ("Package.swift", TechStack::Ios),
+            ("Cartfile", TechStack::Ios),
+            ("build-profile.json5", TechStack::Harmony),
+            ("oh-package.json5", TechStack::Harmony),
+            ("hvigorfile.ts", TechStack::Harmony),
+        ] {
+            assert!(
+                markers.contains(&(name, stack)),
+                "missing marker {name} for {stack:?}"
+            );
+        }
+    }
 }

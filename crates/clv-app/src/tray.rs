@@ -56,7 +56,7 @@ impl TrayController {
         };
 
         let pending_menu = pending.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if let Some(action) = menu_action_for_id(event.id().as_ref()) {
                 if matches!(action, TrayAction::Scan) {
                     request_scan();
@@ -65,7 +65,7 @@ impl TrayController {
                     *slot = Some(action);
                 }
             }
-        }));
+        })));
 
         let pending_tray = pending;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -81,10 +81,8 @@ impl TrayController {
                 TrayIconEvent::DoubleClick { .. } => true,
                 _ => false,
             };
-            if open {
-                if let Ok(mut slot) = pending_tray.lock() {
-                    *slot = Some(TrayAction::Open);
-                }
+            if open && let Ok(mut slot) = pending_tray.lock() {
+                *slot = Some(TrayAction::Open);
             }
         }));
 
@@ -97,20 +95,20 @@ impl TrayController {
 
     pub fn set_global_tooltip(text: &str) {
         TRAY.with(|slot| {
-            if let Some(tray) = *slot.borrow() {
-                if let Ok(icon) = tray.lock() {
-                    let _ = icon.set_tooltip(Some(text));
-                }
+            if let Some(tray) = *slot.borrow()
+                && let Ok(icon) = tray.lock()
+            {
+                let _ = icon.set_tooltip(Some(text));
             }
         });
     }
 
     pub fn set_global_menu(lang: Language) {
         TRAY.with(|slot| {
-            if let Some(tray) = *slot.borrow() {
-                if let (Ok(icon), Some(menu)) = (tray.lock(), build_menu(lang)) {
-                    icon.set_menu(Some(Box::new(menu)));
-                }
+            if let Some(tray) = *slot.borrow()
+                && let (Ok(icon), Some(menu)) = (tray.lock(), build_menu(lang))
+            {
+                icon.set_menu(Some(Box::new(menu)));
             }
         });
     }
@@ -134,8 +132,13 @@ fn build_menu(lang: Language) -> Option<Menu> {
     ))
     .ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
-    menu.append(&MenuItem::with_id("clv-tray-quit", i18n.tray_quit(), true, None))
-        .ok()?;
+    menu.append(&MenuItem::with_id(
+        "clv-tray-quit",
+        i18n.tray_quit(),
+        true,
+        None,
+    ))
+    .ok()?;
     Some(menu)
 }
 

@@ -9,8 +9,8 @@ use sysinfo::Disks;
 /// - **Windows**: sums every local fixed disk (all drive letters such as `C:\`,
 ///   `D:\`, …), excluding removable and network volumes.
 pub fn primary_disk_usage() -> Option<(u64, u64)> {
-    let disks = Disks::new_with_refreshed_list();
-    disk_usage_from_disks(disks.list())
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    disk_usage_from_disks(&disks)
 }
 
 #[cfg(target_os = "windows")]
@@ -104,8 +104,10 @@ pub struct MountTable {
 
 impl MountTable {
     pub fn detect() -> Self {
-        let disks = Disks::new_with_refreshed_list();
-        Self::from_disks(disks.list())
+        match Disks::new_with_refreshed_list() {
+            Ok(disks) => Self::from_disks(&disks),
+            Err(_) => Self::from_disks(&[]),
+        }
     }
 
     fn from_disks(disks: &[sysinfo::Disk]) -> Self {
@@ -136,11 +138,6 @@ impl MountTable {
             .map(|(mount, _)| mount.display().to_string())
             .unwrap_or_default()
     }
-
-    /// Free bytes on the volume hosting `path`.
-    pub fn free_bytes(&self, path: &Path) -> Option<u64> {
-        self.best(path).map(|(_, free)| *free)
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -159,8 +156,10 @@ fn path_on_mount(path: &Path, mount: &Path) -> bool {
 /// Lists local fixed volumes. On Windows this is one entry per drive letter; on macOS/Linux
 /// typically a single data volume.
 pub fn list_disk_volumes() -> Vec<DiskVolume> {
-    let disks = Disks::new_with_refreshed_list();
-    list_volumes_from_disks(disks.list())
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    list_volumes_from_disks(&disks)
 }
 
 #[cfg(target_os = "windows")]
@@ -375,7 +374,6 @@ mod tests {
         ]);
         assert_eq!(table.key(Path::new(r"C:\Users\dev")), r"C:\");
         assert_eq!(table.key(Path::new(r"d:\Projects\app")), r"D:\");
-        assert_eq!(table.free_bytes(Path::new(r"d:\Projects\app")), Some(200));
     }
 
     #[test]
@@ -390,7 +388,5 @@ mod tests {
             table.key(Path::new("/Volumes/Ext/Projects/app")),
             "/Volumes/Ext"
         );
-        assert_eq!(table.free_bytes(Path::new("/Volumes/Ext/x")), Some(200));
-        assert_eq!(table.free_bytes(Path::new("/opt/x")), Some(1_000));
     }
 }

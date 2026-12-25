@@ -1,15 +1,18 @@
 use crate::category::CleanupCategory;
 use crate::locale::{
-    resolve_language, scan_phase_agent_sessions, scan_phase_discovering, scan_phase_orphan_residue,
-    scan_phase_preparing, scan_phase_scanning_path, scan_phase_scanning_projects,
-    scan_phase_system_caches,
+    resolve_language, scan_phase_agent_sessions, scan_phase_discovering,
+    scan_phase_installer_cache, scan_phase_orphan_residue, scan_phase_preparing,
+    scan_phase_scanning_path, scan_phase_scanning_projects, scan_phase_system_caches,
+    scan_phase_volume_advisor,
 };
 use crate::messages::{AgentReasonPart, RuleDescription};
-use crate::models::{RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack};
+use crate::models::{
+    MAX_SCAN_ERRORS, RiskLevel, ScanError, ScanItem, ScanProgress, ScanReport, TechStack,
+};
 use crate::settings::{
-    AppSettings, CleanupRule, CustomRule, agent_marker_files, agent_name_patterns,
-    global_cache_rules, is_protected_system_path, project_marker_files, project_rules,
-    resolve_global_path,
+    AppSettings, CleanupRule, CustomRule, ExcludePath, ExcludeScope, agent_marker_files,
+    agent_name_patterns, covered, custom_glob_matches, global_cache_rules,
+    is_protected_system_path, project_marker_files, project_rules, resolve_global_path,
 };
 use chrono::{DateTime, Utc};
 use std::cell::RefCell;
@@ -22,9 +25,28 @@ use walkdir::WalkDir;
 /// Ignore scan hits smaller than this threshold to reduce list noise.
 pub const MIN_SCAN_ITEM_BYTES: u64 = 1024 * 1024;
 
-/// Cap the collected error list so a permission-heavy volume cannot bloat the
-/// serialized `last_scan.json`.
-const MAX_SCAN_ERRORS: usize = 200;
+/// Maximum age of a cached directory size before it must be recomputed.
+///
+/// Recursive directory contents can change without touching any single
+/// directory's mtime: a file added three levels down only updates its direct
+/// parent. Encoding that signal in one mtime (the old implementation used the
+/// parent's) silently froze sizes for days. A short TTL bounds staleness
+/// without depending on an unreliable signal: repeated scans within the
+/// window stay cheap, anything older is measured again.
+pub const REUSE_TTL: Duration = Duration::from_secs(15 * 60);
+
+// The error-list cap lives in `models` so `ScanReport::coverage` can flag its
+// own per-kind counts as lower bounds. It stays a hard limit here so a
+// permission-heavy volume cannot bloat the serialized `last_scan.json`.
+
+/// A worktree touched within this window counts as actively developed. Safe
+/// rules under it are downgraded to Caution so build caches still in use are
+/// never pre-selected.
+const ACTIVE_PROJECT_DAYS: i64 = 3;
+/// Bounded deep scan used only for the activity signal. Keeping both limits
+/// small matters: this runs once per project root, not once per rule.
+const ACTIVITY_SCAN_DEPTH: usize = 3;
+const ACTIVITY_SCAN_ENTRIES: usize = 2_000;
 
 /// Emit a throttled progress tick at least every N walked entries. Combined
 /// with `ProgressThrottle`'s time gate this gives count + time reporting even
@@ -72,16 +94,31 @@ struct ScanContext {
     errors: Vec<ScanError>,
     budget_exceeded: bool,
     disabled_rules: HashSet<RuleDescription>,
-    exclude_paths: Vec<PathBuf>,
+    exclude_paths: Vec<ExcludePath>,
     reuse: Option<ReuseCache>,
     custom_rules: Vec<CustomRule>,
     roots_done: usize,
     roots_total: usize,
+    /// Paths skipped because the user excluded them. `Cell` so the walk filter
+    /// (which borrows an immutable `excludes` clone) can keep counting while
+    /// the loop body mutates the rest of the context.
+    excluded_hits: std::cell::Cell<usize>,
+    /// One activity decision per project root. Without this, every rule that
+    /// matches under the same project would repeat the bounded deep scan.
+    active_projects: HashMap<PathBuf, bool>,
 }
 
 impl ScanContext {
     fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    fn project_is_active(&mut self, root: &Path) -> bool {
+        let key = root.to_path_buf();
+        *self
+            .active_projects
+            .entry(key)
+            .or_insert_with(|| is_likely_active_project(root))
     }
 
     /// Latch and report once the global time budget is spent. Once true the
@@ -117,7 +154,29 @@ impl ScanContext {
     }
 
     fn excluded(&self, path: &Path) -> bool {
-        is_excluded(path, &self.exclude_paths)
+        covered(path, &self.exclude_paths, ExcludeScope::Cleanup)
+    }
+
+    /// The large-files consumer. A path excluded only from the large-files list
+    /// still contributes cleanup items, and vice versa.
+    fn large_file_excluded(&self, path: &Path) -> bool {
+        covered(path, &self.exclude_paths, ExcludeScope::LargeFiles)
+    }
+
+    /// A subtree that protects every consumer this walk serves can be pruned
+    /// instead of read. One-scope exclusions keep the walk going, because the
+    /// other consumer still needs it.
+    fn fully_excluded(&self, path: &Path) -> bool {
+        self.excluded(path) && self.large_file_excluded(path)
+    }
+
+    /// Record one path the scan skipped because of a user exclusion. Counts
+    /// decisions, not distinct paths: a path checked twice (candidate + walk)
+    /// is reported twice, which only ever makes the number conservative.
+    fn add_excluded_hits(&self, hits: usize) {
+        if hits > 0 {
+            self.excluded_hits.set(self.excluded_hits.get() + hits);
+        }
     }
 
     fn rule_disabled(&self, description: RuleDescription) -> bool {
@@ -204,8 +263,12 @@ impl Scanner {
             deadline,
             max_depth,
             large_file: crate::large_files::LargeFileConfig {
+                threshold_bytes: self
+                    .settings
+                    .large_file_threshold_mb
+                    .saturating_mul(1024 * 1024),
+                max_files: self.settings.large_file_max_count,
                 max_depth: max_depth.min(crate::large_files::LARGE_FILE_MAX_DEPTH),
-                ..Default::default()
             },
             errors: Vec::new(),
             budget_exceeded: false,
@@ -215,6 +278,8 @@ impl Scanner {
             custom_rules: effective_custom_rules(&self.settings.custom_rules, project_rules()),
             roots_done: 0,
             roots_total: self.settings.scan_paths.len(),
+            active_projects: HashMap::new(),
+            excluded_hits: std::cell::Cell::new(0),
         };
 
         let mut items = Vec::new();
@@ -225,6 +290,7 @@ impl Scanner {
         let mut agent_roots: HashSet<PathBuf> = HashSet::new();
         let mut large_files: Vec<crate::large_files::LargeFileEntry> = Vec::new();
         let mut cancelled = false;
+        let mut installer_summary = crate::installer_cache::InstallerCacheSummary::default();
 
         on_progress.emit(ctx.progress(scan_phase_preparing(lang), None, 0, 0), true);
 
@@ -242,6 +308,48 @@ impl Scanner {
             };
             // Exclusions are enforced before a global rule can claim a path.
             if ctx.excluded(&path) {
+                continue;
+            }
+            // `$TEMP` and `%LOCALAPPDATA%\Temp` usually resolve to the same
+            // directory. The first rule to reach a path owns it, so the second
+            // cannot rediscover the same children (and the whole-root item is
+            // never emitted twice).
+            if seen_paths.contains(&path) {
+                continue;
+            }
+            // The system-temp root is a container, not a single cleanup target.
+            // Replace the whole-tree item with per-child hotspots so a large
+            // test-artifact folder is visible and individually actionable.
+            if rule.category == CleanupCategory::SystemTemp
+                && crate::temp_hotspots::is_temp_root_rule_path(&path)
+                && !ctx.rule_disabled(rule.description)
+            {
+                let hotspots =
+                    crate::temp_hotspots::discover_temp_hotspots(&path, cancel, Utc::now());
+                // Reserve the root even when nothing qualifies: the whole-tree
+                // item is never the right granularity here. Falling back to it
+                // would also expose recently written, possibly in-use children
+                // that the per-child view deliberately keeps separate.
+                seen_paths.insert(path.clone());
+                for hotspot in hotspots {
+                    if ctx.past_deadline() {
+                        break;
+                    }
+                    if !seen_paths.insert(hotspot.path.clone()) {
+                        continue;
+                    }
+                    bytes_found += hotspot.size_bytes;
+                    items.push(hotspot);
+                }
+                on_progress.emit(
+                    ctx.progress(
+                        scan_phase_system_caches(lang),
+                        Some(path.clone()),
+                        items.len(),
+                        bytes_found,
+                    ),
+                    false,
+                );
                 continue;
             }
             self.try_add_rule_path(
@@ -263,22 +371,42 @@ impl Scanner {
         // the fixed rules means `seen_paths` lets the rule table win whenever
         // a path is named by both sources; `drop_nested_items` then prunes any
         // remaining parent/child overlaps.
-        if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
-            if let Some(home) = crate::paths::user_home_dir() {
-                let caches =
-                    crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
-                self.add_discovered_items(
-                    caches,
-                    scan_phase_system_caches(lang),
-                    &mut items,
-                    &mut seen_paths,
-                    &mut bytes_found,
-                    &mut on_progress,
-                    &mut ctx,
-                );
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                }
+        if !cancelled
+            && !ctx.past_deadline()
+            && self.settings.include_system_cleanup
+            && let Some(home) = crate::paths::user_home_dir()
+        {
+            let caches = crate::system_caches::discover_system_caches(&home, cancel, Utc::now());
+            self.add_discovered_items(
+                caches,
+                scan_phase_system_caches(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
+        }
+        if !cancelled
+            && !ctx.past_deadline()
+            && self.settings.include_system_cleanup
+            && let Some(home) = crate::paths::user_home_dir()
+        {
+            let advisories = crate::volume_advisor::discover_volume_advisories(&home, cancel);
+            self.add_discovered_items(
+                advisories,
+                scan_phase_volume_advisor(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
             }
         }
         if !cancelled && !ctx.past_deadline() && self.settings.include_system_cleanup {
@@ -286,6 +414,23 @@ impl Scanner {
             self.add_discovered_items(
                 orphans,
                 scan_phase_orphan_residue(lang),
+                &mut items,
+                &mut seen_paths,
+                &mut bytes_found,
+                &mut on_progress,
+                &mut ctx,
+            );
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+            }
+        }
+
+        if !cancelled && !ctx.past_deadline() && self.settings.include_installer_cache {
+            let installer = self.installer_cache_report(cancel);
+            installer_summary = installer.summary.clone();
+            self.add_discovered_items(
+                installer.items,
+                scan_phase_installer_cache(lang),
                 &mut items,
                 &mut seen_paths,
                 &mut bytes_found,
@@ -330,7 +475,10 @@ impl Scanner {
                     break;
                 }
                 ctx.roots_done += 1;
-                if !root.exists() || is_protected_system_path(root) || ctx.excluded(root) {
+                // A root excluded from every consumer this walk serves has
+                // nothing left to contribute. Excluded only from cleanup, it is
+                // still walked for large files.
+                if !root.exists() || is_protected_system_path(root) || ctx.fully_excluded(root) {
                     continue;
                 }
                 roots_scanned.push(root.clone());
@@ -377,6 +525,9 @@ impl Scanner {
             sizes_truncated,
             budget_exceeded: ctx.budget_exceeded,
             errors: std::mem::take(&mut ctx.errors),
+            excluded_hits: ctx.excluded_hits.get(),
+            large_file_threshold_mb: Some(self.settings.large_file_threshold_mb),
+            installer_cache: installer_summary,
         };
 
         if self.settings.include_agent_heuristics {
@@ -414,6 +565,30 @@ impl Scanner {
         }
     }
 
+    /// Windows Installer cache: root-level `.msi` / `.msp` packages that no
+    /// installed product or patch references. The decision chain lives in
+    /// `clv-core::installer_cache`; the platform layer only supplies the census.
+    /// Non-Windows hosts have no such folder and report nothing.
+    fn installer_cache_report(
+        &self,
+        cancel: &AtomicBool,
+    ) -> crate::installer_cache::InstallerCacheReport {
+        #[cfg(target_os = "windows")]
+        {
+            crate::installer_cache::classify(
+                &self.windows_inputs.installer_cache,
+                Utc::now(),
+                cancel,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cancel;
+            crate::installer_cache::InstallerCacheReport::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_discovered_items<F>(
         &self,
         discovered: Vec<ScanItem>,
@@ -430,7 +605,12 @@ impl Scanner {
             if ctx.past_deadline() {
                 break;
             }
-            if is_protected_system_path(&item.path)
+            // System-advisor items intentionally point at OS-owned paths
+            // (WinSxS, hiberfil.sys) to make them visible for diagnosis. They
+            // are Protected and the executor refuses to delete them, so the
+            // normal protected-path filter must not drop them here.
+            let advisory = item.category == CleanupCategory::SystemAdvisor;
+            if (!advisory && is_protected_system_path(&item.path))
                 || ctx.excluded(&item.path)
                 || !seen.insert(item.path.clone())
             {
@@ -453,14 +633,15 @@ impl Scanner {
             .map(|p| p.path.clone())
             .collect();
         for item in &mut report.items {
-            if let Some(root) = &item.project_root {
-                if agent_roots.contains(root) {
-                    item.stack = TechStack::Agent;
-                }
+            if let Some(root) = &item.project_root
+                && agent_roots.contains(root)
+            {
+                item.stack = TechStack::Agent;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_tree<F>(
         &self,
         root: &Path,
@@ -486,6 +667,10 @@ impl Scanner {
         let excludes = ctx.exclude_paths.clone();
         let custom_rules = ctx.custom_rules.clone();
         let prune_roots: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+        // Walk-level exclusion count. The `filter_entry` closure cannot touch
+        // `ctx` (the loop body holds it mutably), so it counts locally and the
+        // total is folded in once the walk is over.
+        let walk_excluded = std::cell::Cell::new(0usize);
         let mut entries_seen = 0usize;
         let mut large_files_full = false;
 
@@ -496,12 +681,21 @@ impl Scanner {
             .into_iter()
             .filter_entry(|e| {
                 let path = e.path();
-                !is_excluded(path, &excludes)
-                    && !should_skip_dir(path)
-                    && !is_under_prune_root(path, &prune_roots.borrow())
+                // Only a subtree that protects every consumer of this walk can
+                // be pruned instead of read. A cleanup-only exclusion must keep
+                // the walk going so its large files are still found, and vice
+                // versa.
+                let pruned = covered(path, &excludes, ExcludeScope::Cleanup)
+                    && covered(path, &excludes, ExcludeScope::LargeFiles);
+                if pruned {
+                    walk_excluded.set(walk_excluded.get() + 1);
+                    return false;
+                }
+                !should_skip_dir(path) && !is_under_prune_root(path, &prune_roots.borrow())
             })
         {
             if cancel.load(Ordering::Relaxed) {
+                ctx.add_excluded_hits(walk_excluded.get());
                 return false;
             }
             if ctx.past_deadline() {
@@ -528,7 +722,10 @@ impl Scanner {
             let file_name = entry.file_name().to_str().unwrap_or_default();
             maybe_record_agent_root(path, file_name, agent_roots);
 
-            if entry.file_type().is_file() && !large_files_full {
+            if entry.file_type().is_file()
+                && !large_files_full
+                && !covered(path, &excludes, ExcludeScope::LargeFiles)
+            {
                 match entry.metadata() {
                     Ok(meta) => {
                         // Stop this branch once the collector reports it is full.
@@ -552,7 +749,7 @@ impl Scanner {
             // Count + time dual reporting: a count tick, then the throttle
             // applies the 300ms time gate.
             entries_seen += 1;
-            if entries_seen % PROGRESS_ENTRY_INTERVAL == 0 {
+            if entries_seen.is_multiple_of(PROGRESS_ENTRY_INTERVAL) {
                 on_progress.emit(
                     ctx.progress(
                         scan_phase_scanning_projects(lang),
@@ -621,9 +818,11 @@ impl Scanner {
                 }
             }
         }
+        ctx.add_excluded_hits(walk_excluded.get());
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_add_agent_session<F>(
         &self,
         target: &crate::agent_sessions::AgentSessionTarget,
@@ -683,6 +882,7 @@ impl Scanner {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_add_rule_path<F>(
         &self,
         path: &Path,
@@ -702,6 +902,12 @@ impl Scanner {
         if ctx.rule_disabled(rule.description) || !path.exists() {
             return;
         }
+        // A whole-directory delete cannot spare a subtree, so a rule whose
+        // root contains an expensive-to-rebuild child must not be offered at
+        // all. The dedicated child rules (or system-cache discovery) take over.
+        if !rule.protected_subpaths(path).is_empty() {
+            return;
+        }
         // Avoid canonicalize() — on macOS it can block on iCloud / network paths.
         let key = path.to_path_buf();
         if seen.contains(&key) || is_protected_system_path(path) || ctx.excluded(path) {
@@ -715,12 +921,11 @@ impl Scanner {
         }
 
         let mut risk = rule.risk;
-        if let Some(root) = &project_root {
-            if is_likely_active_project(root) {
-                if risk == RiskLevel::Safe {
-                    risk = RiskLevel::Caution;
-                }
-            }
+        if let Some(root) = &project_root
+            && ctx.project_is_active(root)
+            && risk == RiskLevel::Safe
+        {
+            risk = RiskLevel::Caution;
         }
 
         let name = path
@@ -731,10 +936,10 @@ impl Scanner {
         let last_modified = last_modified(path);
 
         seen.insert(key.clone());
-        if path.is_dir() {
-            if let Some(prune_roots) = prune_roots {
-                prune_roots.borrow_mut().insert(key.clone());
-            }
+        if path.is_dir()
+            && let Some(prune_roots) = prune_roots
+        {
+            prune_roots.borrow_mut().insert(key.clone());
         }
         *bytes_found += size;
         items.push(ScanItem {
@@ -766,10 +971,10 @@ impl Scanner {
 /// still valid, otherwise walk the directory (bounded by the global budget).
 fn measured_size(path: &Path, cancel: &AtomicBool, ctx: &mut ScanContext) -> (u64, bool) {
     let (previous_size, scanned_at) = match &ctx.reuse {
-        Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at.clone()),
+        Some(reuse) => (reuse.sizes.get(path).copied(), reuse.scanned_at),
         None => (None, None),
     };
-    match reuse_previous_size(previous_size, parent_mtime(path), scanned_at) {
+    match reuse_previous_size(previous_size, scanned_at, Utc::now(), REUSE_TTL) {
         Some(size) => (size, false),
         None => scan_dir_size(path, cancel, ctx),
     }
@@ -824,10 +1029,10 @@ fn scan_dir_size_impl(
         if cancel.load(Ordering::Relaxed) {
             return (total, false);
         }
-        if let Some(c) = ctx.as_deref_mut() {
-            if c.past_deadline() {
-                return (total, false);
-            }
+        if let Some(c) = ctx.as_deref_mut()
+            && c.past_deadline()
+        {
+            return (total, false);
         }
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(read_dir) => read_dir,
@@ -879,10 +1084,10 @@ fn scan_dir_size_impl(
                         }
                     }
                 }
-            } else if file_type.is_symlink() {
-                if let Ok(meta) = entry.metadata() {
-                    total += meta.len();
-                }
+            } else if file_type.is_symlink()
+                && let Ok(meta) = entry.metadata()
+            {
+                total += meta.len();
             }
         }
     }
@@ -912,27 +1117,25 @@ fn build_reuse_cache(last: Option<ScanReport>, roots: &HashSet<PathBuf>) -> Opti
     })
 }
 
-fn parent_mtime(path: &Path) -> Option<DateTime<Utc>> {
-    let parent = path.parent()?;
-    let modified = std::fs::metadata(parent).ok()?.modified().ok()?;
-    Some(DateTime::<Utc>::from(modified))
-}
-
-/// Conservative incremental reuse: the path must have been measured before
-/// and its parent directory must not have been written since the last scan.
-/// `None` means "recompute". Kept pure so path/mtime changes are unit-testable.
+/// Conservative incremental reuse: a size may be reused only while the
+/// previous snapshot is still fresh. Directory contents can grow deep inside
+/// the tree without changing any one directory's mtime, so no single mtime is
+/// a sound invalidation signal. The TTL bounds staleness instead.
+///
+/// `None` means "recompute". Kept pure so the time boundary is unit-testable.
 fn reuse_previous_size(
     previous_size: Option<u64>,
-    parent_mtime: Option<DateTime<Utc>>,
     scanned_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    ttl: Duration,
 ) -> Option<u64> {
     let size = previous_size?;
-    let (mtime, at) = (parent_mtime?, scanned_at?);
-    (mtime <= at).then_some(size)
-}
-
-fn is_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
-    excludes.iter().any(|exclude| path.starts_with(exclude))
+    let at = scanned_at?;
+    // A future timestamp (clock skew) is never trusted; only a snapshot in
+    // `[now - ttl, now]` is reusable.
+    let age = now.signed_duration_since(at);
+    let max_age = chrono::Duration::from_std(ttl).ok()?;
+    (age >= chrono::Duration::zero() && age <= max_age).then_some(size)
 }
 
 fn disabled_rule_set(ids: &[String]) -> HashSet<RuleDescription> {
@@ -964,7 +1167,7 @@ pub(crate) fn effective_custom_rules(
 
 fn custom_rule_matches(file_name: &str, custom: &CustomRule) -> bool {
     let normalized = custom.normalized();
-    !normalized.is_empty() && file_name.to_lowercase() == normalized
+    !normalized.is_empty() && custom_glob_matches(&normalized, file_name)
 }
 
 /// Stable id derived solely from the normalized path, so re-scanning the same
@@ -979,7 +1182,7 @@ fn stable_item_id(path: &Path) -> String {
 
 fn normalize_path_for_id(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches(|c| c == '/' || c == '\\');
+    let trimmed = raw.trim_end_matches(['/', '\\']);
     #[cfg(target_os = "windows")]
     {
         trimmed.replace('\\', "/").to_lowercase()
@@ -1134,12 +1337,51 @@ fn is_project_root(path: &Path) -> bool {
     false
 }
 
-fn is_likely_active_project(root: &Path) -> bool {
-    if let Some(modified) = last_modified(root) {
-        let days = (Utc::now() - modified).num_days();
-        return days < 3;
+/// Most recent Git activity for a worktree. The reflog is written on every
+/// commit, checkout and branch switch, so it tracks real development even
+/// when the worktree root's own mtime has not changed for days. Returns
+/// `None` for non-repositories or unreadable metadata, never "old".
+pub fn git_last_activity(root: &Path) -> Option<DateTime<Utc>> {
+    let git_dir = root.join(".git");
+    if !git_dir.is_dir() {
+        return None;
     }
-    false
+    let reflog = git_dir.join("logs/HEAD");
+    if reflog.is_file() {
+        if let Some(at) = last_modified(&reflog) {
+            return Some(at);
+        }
+    }
+    // Repos without a reflog still touch HEAD on branch switches and the git
+    // directory on most writes; this is weaker but better than nothing.
+    last_modified(&git_dir)
+}
+
+/// Pure activity decision so the signal trade-off is testable without relying
+/// on filesystem mtimes. Any single fresh signal is enough: a false "active"
+/// only costs a missed pre-selection, while a false "inactive" can pre-select
+/// a cache that is still in use.
+fn active_at(
+    root: Option<DateTime<Utc>>,
+    git: Option<DateTime<Utc>>,
+    deep: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let recent = |at: Option<DateTime<Utc>>| {
+        at.is_some_and(|at| (now - at).num_days() < ACTIVE_PROJECT_DAYS)
+    };
+    recent(root) || recent(git) || recent(deep)
+}
+
+fn is_likely_active_project(root: &Path) -> bool {
+    // The worktree root's own mtime is unreliable for Git projects, where
+    // commits only touch nested `src/` and `.git/`.
+    active_at(
+        last_modified(root),
+        git_last_activity(root),
+        latest_change_bounded(root, ACTIVITY_SCAN_DEPTH, ACTIVITY_SCAN_ENTRIES),
+        Utc::now(),
+    )
 }
 
 pub fn agent_path_signals(path: &Path) -> (bool, bool, Vec<AgentReasonPart>) {
@@ -1212,6 +1454,38 @@ mod tests {
     use crate::category::CleanupCategory;
     use crate::messages::RuleDescription;
 
+    #[test]
+    fn active_at_treats_git_and_nested_activity_as_live() {
+        use chrono::{Duration, TimeZone, Utc as UtcClock};
+        let now = UtcClock.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap();
+        let old = now - Duration::days(30);
+        let fresh = now - Duration::hours(2);
+
+        // Nothing fresh -> inactive.
+        assert!(!active_at(Some(old), None, None, now));
+        // Stale worktree root but a recent commit or nested source write:
+        // exactly the Git-worktree case the old mtime-only check missed.
+        assert!(active_at(Some(old), Some(fresh), None, now));
+        assert!(active_at(Some(old), None, Some(fresh), now));
+        assert!(active_at(Some(fresh), Some(fresh), Some(fresh), now));
+    }
+
+    #[test]
+    fn git_last_activity_reads_reflog_and_falls_back_to_git_dir() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(git_last_activity(root).is_none());
+
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("logs")).unwrap();
+        assert_eq!(git_last_activity(root), last_modified(&git_dir));
+
+        let reflog = git_dir.join("logs/HEAD");
+        fs::write(&reflog, "commit\n").unwrap();
+        assert_eq!(git_last_activity(root), last_modified(&reflog));
+    }
+
     fn item(path: &str) -> ScanItem {
         ScanItem {
             id: path.to_string(),
@@ -1262,39 +1536,75 @@ mod tests {
     }
 
     #[test]
-    fn reuse_requires_matching_path_and_stable_parent_mtime() {
-        use chrono::{Duration, TimeZone, Utc as Utc2};
-        let at = Utc2.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
-        let older = at - Duration::days(1);
-        let newer = at + Duration::days(1);
+    fn reuse_expires_after_ttl_and_never_trusts_future_timestamps() {
+        use chrono::{Duration as ChronoDuration, TimeZone, Utc as Utc2};
+        let now = Utc2.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+        let ttl = Duration::from_secs(15 * 60);
 
         // No previous measurement (path changed / new path) -> recompute.
-        assert_eq!(reuse_previous_size(None, Some(older), Some(at)), None);
-        // Parent written after the previous scan -> recompute (mtime changed).
-        assert_eq!(reuse_previous_size(Some(42), Some(newer), Some(at)), None);
-        // Unknown parent mtime or missing scan timestamp -> recompute.
-        assert_eq!(reuse_previous_size(Some(42), None, Some(at)), None);
-        assert_eq!(reuse_previous_size(Some(42), Some(older), None), None);
-        // Unchanged parent -> reuse the measured size.
+        assert_eq!(reuse_previous_size(None, Some(now), now, ttl), None);
+        // Missing scan timestamp -> recompute.
+        assert_eq!(reuse_previous_size(Some(42), None, now, ttl), None);
+        // Fresh snapshot inside the TTL window -> reuse.
         assert_eq!(
-            reuse_previous_size(Some(42), Some(older), Some(at)),
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(30)), now, ttl),
             Some(42)
         );
-        assert_eq!(reuse_previous_size(Some(42), Some(at), Some(at)), Some(42));
+        // Exactly at the TTL boundary -> still reusable.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(900)), now, ttl),
+            Some(42)
+        );
+        // One second past the TTL -> recompute, regardless of any mtime.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::seconds(901)), now, ttl),
+            None
+        );
+        // Day-old snapshot (the frozen-report case) -> recompute.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now - ChronoDuration::days(1)), now, ttl),
+            None
+        );
+        // Clock skew: a future timestamp is never trusted.
+        assert_eq!(
+            reuse_previous_size(Some(42), Some(now + ChronoDuration::seconds(1)), now, ttl),
+            None
+        );
+    }
+
+    #[test]
+    fn reuse_does_not_freeze_size_when_contents_grow_under_a_stale_parent() {
+        // Reproduces the reported failure: the previous scan was long ago,
+        // the parent directory mtime never changed, and the target grew by
+        // several GB. The old mtime-only predicate reused the stale size.
+        use chrono::{Duration as ChronoDuration, Utc as Utc2};
+        let now = Utc2::now();
+        let stale = Some(now - ChronoDuration::days(1));
+        assert_eq!(
+            reuse_previous_size(Some(43 * 1024 * 1024), stale, now, REUSE_TTL),
+            None,
+            "a day-old size must never be reused even if the parent mtime is stable"
+        );
     }
 
     #[test]
     fn exclude_paths_match_component_prefixes() {
-        let excludes = vec![PathBuf::from("/Users/me/Projects/secret")];
-        assert!(is_excluded(
+        let excludes = vec![ExcludePath::all(PathBuf::from("/Users/me/Projects/secret"))];
+        assert!(covered(
             Path::new("/Users/me/Projects/secret/target"),
-            &excludes
+            &excludes,
+            ExcludeScope::Cleanup
         ));
-        assert!(!is_excluded(
+        assert!(!covered(
             Path::new("/Users/me/Projects/secret-other/target"),
-            &excludes
+            &excludes,
+            ExcludeScope::Cleanup
         ));
-        assert!(!is_excluded(Path::new("/Users/me/Projects"), &excludes));
+        assert!(!covered(
+            Path::new("/Users/me/Projects"),
+            &excludes,
+            ExcludeScope::Cleanup
+        ));
     }
 
     #[test]
@@ -1381,6 +1691,54 @@ mod tests {
     }
 
     #[test]
+    fn excluded_paths_are_counted_for_the_coverage_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let node_modules = project.join("node_modules");
+        std::fs::create_dir_all(node_modules.join("nested")).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        big_file(&node_modules.join("nested/file"));
+
+        let control = Scanner::new(test_settings(&project)).scan(|_| {});
+        assert_eq!(control.excluded_hits, 0);
+
+        let mut settings = test_settings(&project);
+        settings.exclude_paths = vec![ExcludePath::all(node_modules.clone())];
+        let report = Scanner::new(settings).scan(|_| {});
+        assert!(!report.items.iter().any(|i| i.path == node_modules));
+        assert!(
+            report.excluded_hits > 0,
+            "an excluded subtree must be counted, got {}",
+            report.excluded_hits
+        );
+        assert_eq!(report.coverage().excluded, report.excluded_hits);
+        // Exclusions alone are not an "omission": the footer line only earns
+        // its space next to a real gap (errors / budget / truncation). The
+        // exclusion count is then appended as context.
+        assert!(!report.coverage().has_omissions());
+    }
+
+    #[test]
+    fn recovery_area_is_skipped_by_the_scanner() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let trash_target = project.join(".clv-trash").join("old-target");
+        std::fs::create_dir_all(&trash_target).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        big_file(&trash_target.join("artifact"));
+
+        let report = Scanner::new(test_settings(&project)).scan(|_| {});
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|i| crate::paths::path_has_trash_component(&i.path)),
+            "items: {:?}",
+            report.items.iter().map(|i| &i.path).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn exclude_paths_prevent_hits_under_a_prefix() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("proj");
@@ -1393,10 +1751,104 @@ mod tests {
         big_file(&blocked.join("b"));
 
         let mut settings = test_settings(&project);
-        settings.exclude_paths = vec![project.join("blocked")];
+        settings.exclude_paths = vec![ExcludePath::all(project.join("blocked"))];
         let report = Scanner::new(settings).scan(|_| {});
         assert!(report.items.iter().any(|i| i.path == allowed));
         assert!(!report.items.iter().any(|i| i.path == blocked));
+    }
+
+    #[test]
+    fn a_cleanup_only_exclusion_keeps_large_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let blocked = project.join("blocked");
+        let target = blocked.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        big_file(&blocked.join("big.bin"));
+        big_file(&target.join("artifact"));
+
+        let mut settings = test_settings(&project);
+        settings.large_file_threshold_mb = 1;
+        settings.exclude_paths = vec![ExcludePath {
+            path: blocked.clone(),
+            scopes: vec![ExcludeScope::Cleanup],
+        }];
+        let report = Scanner::new(settings).scan(|_| {});
+
+        // Nothing under the excluded prefix is offered as cleanup...
+        assert!(
+            !report
+                .items
+                .iter()
+                .any(|item| item.path.starts_with(&blocked)),
+            "items: {:?}",
+            report
+                .items
+                .iter()
+                .map(|item| &item.path)
+                .collect::<Vec<_>>()
+        );
+        // ...but the walk still descends for the large-files consumer.
+        assert!(
+            report
+                .large_files
+                .iter()
+                .any(|file| file.path == blocked.join("big.bin")),
+            "large files: {:?}",
+            report
+                .large_files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            report.excluded_hits, 0,
+            "a cleanup-only exclusion must not be reported as a pruned subtree"
+        );
+    }
+
+    #[test]
+    fn a_large_files_only_exclusion_still_offers_cleanup_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj");
+        let blocked = project.join("blocked");
+        let target = blocked.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+        big_file(&blocked.join("big.bin"));
+        big_file(&target.join("artifact"));
+
+        let mut settings = test_settings(&project);
+        settings.large_file_threshold_mb = 1;
+        settings.exclude_paths = vec![ExcludePath {
+            path: blocked.clone(),
+            scopes: vec![ExcludeScope::LargeFiles],
+        }];
+        let report = Scanner::new(settings).scan(|_| {});
+
+        assert!(
+            report.items.iter().any(|item| item.path == target),
+            "cleanup item must survive a large-files-only exclusion; items: {:?}",
+            report
+                .items
+                .iter()
+                .map(|item| &item.path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !report
+                .large_files
+                .iter()
+                .any(|file| file.path == blocked.join("big.bin")),
+            "large files: {:?}",
+            report
+                .large_files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(report.excluded_hits, 0);
     }
 
     #[test]
@@ -1436,6 +1888,8 @@ mod tests {
             custom_rules: Vec::new(),
             roots_done: 0,
             roots_total: 0,
+            active_projects: HashMap::new(),
+            excluded_hits: std::cell::Cell::new(0),
         };
         assert!(!ctx.budget_exceeded);
         assert!(ctx.past_deadline());
@@ -1458,6 +1912,8 @@ mod tests {
             custom_rules: Vec::new(),
             roots_done: 0,
             roots_total: 0,
+            active_projects: HashMap::new(),
+            excluded_hits: std::cell::Cell::new(0),
         };
         for _ in 0..MAX_SCAN_ERRORS + 25 {
             ctx.record_error(Path::new("/tmp/unreadable"), "read_dir", None);

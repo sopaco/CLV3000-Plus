@@ -1,11 +1,11 @@
 ---
 type: project
 project: clv3000-plus
-title: clv3000-plus
+title: CLV3000-Plus
 source: .
 ---
 
-# clv3000-plus
+# CLV3000-Plus
 
 
 
@@ -19,21 +19,25 @@ source: .
 
 ## Structure
 
-  - Cargo.toml
-  - crates/
-    - clv-app/
-    - clv-platform/
-    - clv-core/
-  - README_ja.md
-  - Cargo.lock
-  - README.md
-  - README_zh.md
-  - scripts/
-    - rule-description-translations.json
-    - bundle-macos.sh
-    - generate-rule-descriptions.py
   - AGENTS.md
   - assets/
-    - snapshots/
     - icons/
+    - snapshots/
+  - Cargo.lock
+  - Cargo.toml
+  - CHANGELOG.md
   - CLAUDE.md
+  - crates/
+    - clv-app/
+    - clv-core/
+    - clv-platform/
+  - LICENSE
+  - README.md
+  - README_ja.md
+  - README_zh.md
+  - rust-toolchain.toml
+  - scripts/
+    - bundle-macos.sh
+    - bundle-windows.ps1
+    - generate-rule-descriptions.py
+    - rule-description-translations.json

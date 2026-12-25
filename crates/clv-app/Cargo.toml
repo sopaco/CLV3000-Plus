@@ -23,6 +23,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 gpui-kit.workspace = true
+sysinfo.workspace = true
 tray-icon.workspace = true
 muda.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

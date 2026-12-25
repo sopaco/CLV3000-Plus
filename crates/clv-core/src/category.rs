@@ -59,6 +59,19 @@ pub enum CleanupCategory {
     RegistryLeftover,
     /// Windows: Start Menu / Desktop `.lnk` shortcuts (M2).
     AppShortcut,
+    /// Windows: cached `.msi` / `.msp` packages in `C:\Windows\Installer` that
+    /// no installed product or patch references any more.
+    InstallerCache,
+    /// Advisory-only system items (hibernation file, page file, WinSxS, large
+    /// files on the volume). They are surfaced for diagnosis and never
+    /// deleted: `CleanupExecutor::validate_item` refuses this category even
+    /// in Expert Mode, and `ScanReport` excludes them from reclaimable totals.
+    SystemAdvisor,
+    /// Space-analysis page: a folder the user picked from the drill-down list.
+    /// Deleted through the same `CleanupExecutor` + per-volume recovery area as
+    /// every other cleanup, so "restorable" still holds. Never part of the
+    /// rule-driven scan report.
+    AnalysisItem,
 }
 
 impl CleanupCategory {
@@ -66,12 +79,20 @@ impl CleanupCategory {
         match self {
             Self::AgentCache | Self::AgentSession => CleanupBucket::AiGenerated,
             Self::GlobalCache | Self::SystemTemp => CleanupBucket::SharedToolCache,
-            Self::SystemAppCache | Self::BrowserCache | Self::ExpensiveCache => {
-                CleanupBucket::SystemCache
-            }
+            Self::SystemAppCache
+            | Self::BrowserCache
+            | Self::ExpensiveCache
+            | Self::SystemAdvisor => CleanupBucket::SystemCache,
             // Orphan residue is a first-class Clean-page bucket; the apps
             // view keeps its own AppEntry report untouched.
             Self::OrphanResidue => CleanupBucket::OrphanResidue,
+            // Space-analysis deletions are audited under their own bucket so
+            // the history never files a user-picked folder under "build cache".
+            Self::AnalysisItem => CleanupBucket::Analysis,
+            // Windows Installer cache: its own bucket because the evidence
+            // (product/patch records) and the review story differ from
+            // ordinary system caches.
+            Self::InstallerCache => CleanupBucket::InstallerCache,
             Self::Toolchain
             | Self::VirtualEnv
             | Self::TestEnv

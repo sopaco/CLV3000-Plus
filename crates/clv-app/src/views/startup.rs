@@ -1,7 +1,7 @@
 use crate::app::state::{AppPage, AppStore};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::{colors, corner_sm};
+use crate::theme::{colors, corner_sm, space};
 use clv_platform::{StartupImpact, list_startup_items, set_startup_enabled};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::{Subscription, UniformListScrollHandle};
@@ -57,8 +57,7 @@ impl StartupView {
                 view.loaded = true;
                 let count = view.items.len();
                 view.store.update(cx, |store, cx| {
-                    store.startup_count = count;
-                    cx.notify();
+                    store.set_startup_count(count, cx);
                 });
                 cx.notify();
             })
@@ -68,8 +67,25 @@ impl StartupView {
     }
 
     fn toggle_item(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        // Keep the display name: the audit row must read like the row the user
+        // just flipped, not like its registry / LaunchAgent identifier.
+        let name = self
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.clone());
         match set_startup_enabled(id, enabled) {
-            Ok(()) => self.last_error = None,
+            Ok(()) => {
+                self.last_error = None;
+                if let Some(name) = name {
+                    self.store.update(cx, |store, cx| {
+                        store.record_operation(
+                            clv_core::OperationRecord::startup_toggle(&name, enabled),
+                            cx,
+                        );
+                    });
+                }
+            }
             Err(e) => {
                 tracing::warn!("startup toggle: {e}");
                 self.last_error = Some(
@@ -110,35 +126,42 @@ impl StartupView {
             StartupImpact::Low => colors::text_muted(),
         };
 
-        ui::soft_card().h(px(STARTUP_ROW_H)).px_4().child(
+        // Flat table row, same shape as the analysis / cleanup / process lists.
+        ui::list_row().h(px(STARTUP_ROW_H)).px(space::x4()).child(
             h_flex()
                 .size_full()
                 .justify_between()
                 .items_center()
-                .gap_4()
+                .gap(space::x4())
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(space::x1())
                         .child(
                             div()
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(crate::theme::font_title())
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors::text_primary())
                                 .truncate()
                                 .child(name),
                         )
                         .child(
                             h_flex()
-                                .gap_2()
-                                .child(div().text_sm().text_color(colors::text_muted()).child(kind))
+                                .gap(space::x2())
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .px(px(8.))
-                                        .py(px(2.))
+                                        .text_size(crate::theme::font_body())
+                                        .text_color(colors::text_muted())
+                                        .child(kind),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::font_body())
+                                        .px(space::x2())
+                                        .py(space::hairline())
                                         .rounded(corner_sm())
                                         .bg(impact_color.opacity(0.15))
                                         .text_color(impact_color)
@@ -147,7 +170,7 @@ impl StartupView {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(crate::theme::font_meta())
                                 .text_color(colors::text_secondary())
                                 .truncate()
                                 .child(description),
@@ -222,34 +245,47 @@ impl Render for StartupView {
             .min_h_0()
             .overflow_hidden()
             .child(
-                div().flex_shrink_0().px_6().pt_6().pb_4().child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(ui::page_header(
-                            i18n.startup_page_title(),
-                            i18n.startup_page_subtitle(count, high_impact),
-                        ))
-                        .child(
-                            ui::action_button("startup-refresh", i18n.refresh(), None, false, cx)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh(cx);
-                                })),
-                        ),
-                ),
+                div()
+                    .flex_shrink_0()
+                    .px(space::x6())
+                    .pt(space::x6())
+                    .pb(space::x4())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(ui::page_header(
+                                i18n.startup_page_title(),
+                                Some(i18n.startup_page_subtitle(count, high_impact)),
+                            ))
+                            .child(
+                                ui::action_button(
+                                    "startup-refresh",
+                                    i18n.refresh(),
+                                    None,
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.refresh(cx);
+                                    },
+                                )),
+                            ),
+                    ),
             )
             .when_some(self.last_error.clone(), |this, error| {
                 this.child(
                     div()
                         .flex_shrink_0()
-                        .mx_6()
-                        .mb_2()
-                        .px_4()
-                        .py_2()
+                        .mx(space::x6())
+                        .mb(space::x2())
+                        .px(space::x4())
+                        .py(space::x2())
                         .rounded(corner_sm())
                         .bg(colors::red().opacity(0.12))
                         .text_color(colors::red())
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .child(error),
                 )
             })
@@ -259,12 +295,12 @@ impl Render for StartupView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .px_6()
-                    .pb_6()
+                    .px(space::x6())
+                    .pb(space::x6())
                     .when(!self.loaded, |this| {
                         this.flex().items_center().justify_center().child(
                             div()
-                                .text_base()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_muted())
                                 .child(i18n.loading_startup_items()),
                         )
@@ -273,7 +309,7 @@ impl Render for StartupView {
                         this.flex()
                             .items_center()
                             .justify_center()
-                            .child(ui::empty_state(
+                            .child(ui::empty_state_hint(
                                 ui::EMPTY_STARTUP,
                                 i18n.startup_empty_title(),
                                 i18n.startup_empty_hint(),

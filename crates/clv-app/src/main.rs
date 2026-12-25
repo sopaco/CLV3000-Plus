@@ -16,7 +16,7 @@ mod views;
 
 use actions::{
     CloseWindow, ExportReport, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles,
-    NavProcess, NavSettings, NavStartup, OpenDiagnostics, ScanNow, UndoCleanup,
+    NavProcess, NavSettings, NavStartup, OpenDiagnostics, PrivacyEnterCancel, ScanNow, UndoCleanup,
 };
 use app::state::{AppPage, AppStore};
 use app::{ClvApp, shell::AppShell};
@@ -75,21 +75,20 @@ fn tracked_window() -> Option<AnyWindowHandle> {
     MAIN_WINDOW
         .lock()
         .ok()
-        .and_then(|slot| slot.clone())
+        .and_then(|slot| *slot)
         .map(AnyWindowHandle::from)
 }
 
 fn ensure_main_window(cx: &mut App) {
     cx.activate(true);
-    if let Some(handle) = tracked_window() {
-        if handle
+    if let Some(handle) = tracked_window()
+        && handle
             .update(cx, |_, window, _| {
                 window.activate_window();
             })
             .is_ok()
-        {
-            return;
-        }
+    {
+        return;
     }
     match open_main_window(cx) {
         Ok(handle) => remember_window(handle),
@@ -105,6 +104,9 @@ fn main() {
     let theme = settings.theme;
     // 开机自启（LaunchAgent / HKCU Run）以该参数启动：常驻托盘、不开主窗口。
     let minimized = std::env::args().any(|arg| arg == "--minimized");
+    // 提权重启（"以管理员身份重启"）以该参数启动：开窗后立即扫描，让只有
+    // 管理员令牌才能列出的安装包缓存项直接出现。
+    let scan_on_start = std::env::args().any(|arg| arg == "--scan");
     let application = gpui_kit::application().with_assets(assets::Assets);
     application.on_reopen(|app| {
         // Fired when the app is re-activated — typically by clicking the dock
@@ -120,6 +122,11 @@ fn main() {
         init_shortcuts(cx);
         let _ = tray_pending();
         let pending = tray_pending();
+        // Must be set before `build_root_view` runs; `ClvApp::new` consumes it
+        // when it decides whether to scan on startup.
+        if scan_on_start {
+            tray::request_scan();
+        }
         cx.spawn(async move |cx| {
             loop {
                 cx.background_executor()
@@ -129,7 +136,7 @@ fn main() {
                 if action.is_none() {
                     continue;
                 }
-                let _ = cx.update(|cx| match action {
+                cx.update(|cx| match action {
                     Some(TrayAction::Open) => ensure_main_window(cx),
                     Some(TrayAction::Scan) => ensure_main_window(cx),
                     Some(TrayAction::Quit) => cx.quit(),
@@ -158,7 +165,7 @@ fn window_options(cx: &App) -> WindowOptions {
         // 86px nav items + gaps + settings 98); 920 keeps a comfortable
         // margin and clamps gracefully to shorter displays (Bounds::centered
         // caps the request at the visible bounds).
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(800.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
         // Keep the three-column shell usable: below this the sidebar and the
         // detail pane start overlapping. 1366×768 laptops are the floor target
         // (only ~720px of usable height after the Windows taskbar), so the
@@ -180,7 +187,7 @@ fn build_root_view(window: &mut Window, cx: &mut App) -> Entity<Root> {
 
 fn open_main_window(app: &mut App) -> anyhow::Result<WindowHandle<Root>> {
     let handle = app.open_window(window_options(app), build_root_view)?;
-    remember_window(handle.clone());
+    remember_window(handle);
     Ok(handle)
 }
 
@@ -215,7 +222,7 @@ fn close_active_window(_: &CloseWindow, cx: &mut App) {
 /// always hands interceptors `action: None`, so the guard below only skips the
 /// work when a future version starts populating it.
 fn init_window_close_shortcuts(cx: &mut App) {
-    // gpui-pre 0.3.12 (gpui-kit 0.9) resolves `secondary-` only through
+    // gpui-pre 0.3.15 (gpui-kit 0.12) resolves `secondary-` only through
     // `Keystroke::parse_with_os`; `KeyBinding::new` uses the static parser and
     // panics at startup on it. Spell out the equivalent explicitly instead:
     // ⌘W on macOS, Ctrl+W on Windows/Linux. The `cmd-w` binding stays
@@ -227,6 +234,14 @@ fn init_window_close_shortcuts(cx: &mut App) {
         bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
     }
     cx.bind_keys(bindings);
+    // Inside the privacy confirmation dialog Enter must cancel, not confirm:
+    // an accidental keypress must not delete traces the user did not click to
+    // delete. The context only matches while that dialog's footer has focus.
+    cx.bind_keys([KeyBinding::new(
+        "enter",
+        PrivacyEnterCancel,
+        Some("PrivacyDialog"),
+    )]);
     cx.on_action(close_active_window);
     let _ = cx.intercept_keystrokes(|event, _window, cx| {
         if event.action.is_some() {
@@ -425,8 +440,12 @@ fn install_panic_hook() {
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "unknown".to_string());
+        // A crash report without a stack is a location, not a diagnosis. This
+        // capture ignores `RUST_BACKTRACE` on purpose, so the file is
+        // self-sufficient on a user's machine where no env var is set.
+        let backtrace = std::backtrace::Backtrace::force_capture();
         let summary = format!(
-            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\n",
+            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\nBacktrace:\n{backtrace}\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -434,14 +453,14 @@ fn install_panic_hook() {
             message
         );
         eprintln!("{summary}");
-        if let Some(dir) = clv_core::diagnostics_dir() {
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs())
-                    .unwrap_or(0);
-                let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
-            }
+        if let Some(dir) = clv_core::diagnostics_dir()
+            && std::fs::create_dir_all(&dir).is_ok()
+        {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), &summary);
         }
         default_hook(info);
     }));

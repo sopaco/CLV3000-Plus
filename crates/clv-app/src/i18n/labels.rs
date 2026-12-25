@@ -32,6 +32,8 @@ pub fn tech_stack_label(lang: Language, stack: TechStack) -> &'static str {
         TechStack::Ios => "iOS",
         TechStack::Flutter => "Flutter",
         TechStack::Kmp => "KMP",
+        TechStack::Kotlin => "Kotlin",
+        TechStack::Harmony => "HarmonyOS",
         TechStack::Java => "Java",
         TechStack::Python => "Python",
         TechStack::DotNet => ".NET",
@@ -155,11 +157,28 @@ pub fn scan_category_label(lang: Language, category: CleanupCategory) -> &'stati
         OrphanResidue => tr(lang, "游离残留", "Orphan Residue", "孤立残留"),
         RegistryLeftover => tr(lang, "注册表残留", "Registry Residue", "レジストリ残留"),
         AppShortcut => tr(lang, "快捷方式", "Shortcut", "ショートカット"),
+        InstallerCache => tr(
+            lang,
+            "安装包缓存",
+            "Installer Cache",
+            "インストーラー キャッシュ",
+        ),
+        SystemAdvisor => tr(
+            lang,
+            "系统盘提示",
+            "System Advisory",
+            "システムに関するヒント",
+        ),
+        AnalysisItem => tr(lang, "空间分析目录", "Analysis Folder", "分析フォルダ"),
     }
 }
 
 pub fn rule_description_label(lang: Language, description: RuleDescription) -> &'static str {
     description.text(lang)
+}
+
+pub fn rule_impact_label(lang: Language, description: RuleDescription) -> Option<&'static str> {
+    description.impact(lang)
 }
 
 pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static str {
@@ -179,7 +198,14 @@ pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static s
         CleanupBucket::OrphanResidue => {
             tr(lang, "卸载残留", "App Leftovers", "アンインストール残骸")
         }
+        CleanupBucket::InstallerCache => tr(
+            lang,
+            "安装包缓存",
+            "Installer Cache",
+            "インストーラー キャッシュ",
+        ),
         CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
+        CleanupBucket::Analysis => tr(lang, "空间分析", "Space Analysis", "スペース分析"),
     }
 }
 
@@ -208,9 +234,9 @@ pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str
         ),
         CleanupBucket::AiGenerated => tr(
             lang,
-            "AI 编码工具的会话与缓存，清理后历史记录可能无法恢复",
-            "AI coding tool sessions and caches — history may not be recoverable",
-            "AI ツールのセッションとキャッシュ。履歴は復元できない場合があります",
+            "AI 编码工具的会话与缓存，清理后这些工具的对话记录可能无法恢复",
+            "AI coding tool sessions and caches — each tool's own transcripts may not survive",
+            "AI ツールのセッションとキャッシュ。ツール側の対話記録は残らない場合があります",
         ),
         CleanupBucket::SystemCache => tr(
             lang,
@@ -224,11 +250,23 @@ pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str
             "Data left behind by uninstalled apps — clean once you no longer need it",
             "アンインストール済みアプリの残存データ。不要なら削除できます",
         ),
+        CleanupBucket::InstallerCache => tr(
+            lang,
+            "Windows Installer 缓存的安装包，没有任何已安装产品或补丁引用它们；清理后修复/卸载可能需要原始安装介质",
+            "Cached Windows Installer packages nothing references — a later repair or uninstall may need the original media",
+            "Windows Installer キャッシュのうち、どの製品・パッチからも参照されていないパッケージ。後で修復・アンインストールに元のメディアが必要になる場合があります",
+        ),
         CleanupBucket::AppResidue => tr(
             lang,
             "以应用为中心识别的本体与关联残留",
             "App-centric bundles and related residue",
             "アプリ単位で検出した本体と関連残留",
+        ),
+        CleanupBucket::Analysis => tr(
+            lang,
+            "从空间分析中手动选中的目录，删除后可在回收区恢复",
+            "Folders picked in Space Analysis — restorable from the recovery area",
+            "スペース分析で選択したフォルダ。削除後は復元領域から復元できます",
         ),
     }
 }
