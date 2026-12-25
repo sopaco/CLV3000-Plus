@@ -75,12 +75,7 @@ pub fn discover_volume_advisories(home: &Path, cancel: &AtomicBool) -> Vec<ScanI
                     && meta.is_file()
                     && meta.len() >= MIN_SCAN_ITEM_BYTES
                 {
-                    items.push(advisory(
-                        path,
-                        file_name.to_string(),
-                        meta.len(),
-                        desc,
-                    ));
+                    items.push(advisory(path, file_name.to_string(), meta.len(), desc));
                 }
             }
 

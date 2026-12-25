@@ -14,16 +14,35 @@ pub use text::*;
 
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::{colors, corner_sm};
+use crate::theme::{colors, corner_sm, space};
 use clv_core::RiskLevel;
 use gpui_kit::component::menu::{self, ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::{
-    Animation, AnimationExt, ClipboardItem, ElementId, InteractiveElement, Stateful, ease_in_out,
+    Animation, AnimationExt, ClipboardItem, ElementId, Hsla, InteractiveElement, Stateful,
+    ease_in_out, relative,
 };
 use std::time::Duration;
 
 // ── Layout ────────────────────────────────────────────────────────────────────
+
+/// One row of a dense table: full width, a hairline underneath, no card, the
+/// page showing through. Every list (cleanup, large files, analysis, process,
+/// apps, startup, agent) uses this shape so a "table" reads as one table on
+/// every page instead of a stack of cards on some of them.
+///
+/// Callers add their own height and padding; a selected row goes through
+/// [`row_selected`].
+pub fn list_row() -> Div {
+    div().w_full().border_b_1().border_color(colors::border())
+}
+
+/// Selection wash for a [`list_row`]: one faint accent tint, nothing else. No
+/// second border and no second color — a selected row must not restyle the row
+/// into a card.
+pub fn row_selected(el: Div) -> Div {
+    el.bg(colors::accent_blue().opacity(0.06))
+}
 
 /// Hover + pressed background for custom clickable surfaces (not gpui-kit Button).
 pub fn surface_pressable(el: Stateful<Div>) -> Stateful<Div> {
@@ -87,28 +106,107 @@ pub fn panel_divider() -> Div {
 
 // ── Typography ──────────────────────────────────────────────────────────────
 
+/// Page title — 20px semibold (level 1).
 pub fn page_title(text: impl Into<SharedString>) -> Div {
     div()
-        .text_xl()
+        .text_size(crate::theme::font_page_title())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_primary())
         .child(text.into())
 }
 
+/// Page subtitle — 13px secondary, optional: only when it carries a number or
+/// state the title does not already say.
 pub fn page_subtitle(text: impl Into<SharedString>) -> Div {
     div()
-        .text_base()
+        .text_size(crate::theme::font_body())
         .text_color(colors::text_secondary())
         .child(text.into())
 }
 
-pub fn page_header(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
+/// Section heading inside a page — 15px semibold (level 2).
+pub fn section_title(text: impl Into<SharedString>) -> Div {
     div()
+        .text_size(crate::theme::font_title())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors::text_primary())
+        .child(text.into())
+}
+
+/// One header component for every page: title + optional subtitle.
+pub fn page_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<impl Into<SharedString>>,
+) -> Div {
+    let mut header = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(page_title(title))
-        .child(page_subtitle(subtitle))
+        .gap(space::x1())
+        .child(page_title(title));
+    if let Some(subtitle) = subtitle {
+        header = header.child(page_subtitle(subtitle));
+    }
+    header
+}
+
+/// Body copy — 13px, secondary colour.
+pub fn body_text(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(crate::theme::font_body())
+        .text_color(colors::text_secondary())
+        .child(text.into())
+}
+
+/// Meta / caption line — 12px muted.
+pub fn meta_text(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(crate::theme::font_meta())
+        .text_color(colors::text_muted())
+        .child(text.into())
+}
+
+/// Neutral informational pill, e.g. the "> 100 MB" threshold next to a title.
+/// Deliberately not accent-coloured: blue is reserved for interactive things.
+pub fn chip(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(space::x2())
+        .py(space::x1())
+        .rounded(crate::theme::corner_pill())
+        .border_1()
+        .border_color(colors::border())
+        .bg(colors::glass_bg_soft())
+        .text_size(crate::theme::font_meta())
+        .text_color(colors::text_secondary())
+        .child(label.into())
+}
+
+/// Share-of-total rule painted along the **bottom edge** of a row.
+///
+/// A full-height tinted block read as a second selection state: stacked with
+/// the accent wash of a ticked row it turned that row two-tone (grey over
+/// blue). A 2px rule keeps the proportional reading — a bigger folder draws a
+/// longer rule — while staying out of the text's way and out of the
+/// selection's colour.
+///
+/// `relative()` + an absolutely positioned layer instead of a canvas: no
+/// measured width, no extra layout pass, and it works inside a virtualized row
+/// as long as the parent is `relative`. A zero fraction draws nothing — an
+/// empty folder must not show a sliver that reads as "some data". Below 1% it
+/// draws nothing either: at that width the rule is shorter than the pick-up
+/// point of the eye and reads as an artefact rather than as "0.4%".
+pub fn share_bar(fraction: f32, color: Hsla) -> Div {
+    let fraction = fraction.clamp(0., 1.);
+    if fraction < 0.01 {
+        return div().absolute().left_0().bottom(px(0.)).h(px(0.)).w(px(0.));
+    }
+    div()
+        .absolute()
+        .left_0()
+        .bottom(px(0.))
+        .h(px(2.))
+        .w(relative(fraction))
+        .bg(color.opacity(0.40))
 }
 
 // ── Cards ───────────────────────────────────────────────────────────────────
@@ -117,12 +215,16 @@ pub fn card() -> Div {
     glass_card()
 }
 
-pub fn empty_state(
+pub fn empty_state(icon: IconName, title: impl Into<SharedString>) -> Div {
+    security::empty_state(icon, title, None)
+}
+
+pub fn empty_state_hint(
     icon: IconName,
     title: impl Into<SharedString>,
     hint: impl Into<SharedString>,
 ) -> Div {
-    security::empty_state(icon, title, hint)
+    security::empty_state(icon, title, Some(hint.into()))
 }
 
 pub fn empty_state_loading(title: impl Into<SharedString>, hint: impl Into<SharedString>) -> Div {
@@ -199,6 +301,91 @@ pub fn hero_action_button(
     lg_button(action_button(id, label, icon, false, cx))
 }
 
+/// Destructive action, solid tier: dialog confirm and page-level destructive
+/// CTAs (`danger_fill` + white, same box as a standard button).
+///
+/// This is the fourth member of the button set — primary, secondary, ghost,
+/// danger. Row-level destructive actions use [`danger_row`] instead: a column of
+/// solid red rows would read as an alarm rather than a table.
+pub fn danger_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
+    std_button(Button::new(id.into()).label(label).danger())
+}
+
+/// Destructive CTA that only wears the danger fill once it can actually fire.
+///
+/// A *disabled* danger button is the loudest thing on an empty page: gpui-kit
+/// fades the solid fill, so the resting CTA reads as a pale pink slab above a
+/// list of nothing. Pass `armed = false` and it renders as a plain disabled
+/// button; pass `true` and it is the solid danger tier.
+pub fn danger_cta(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    armed: bool,
+) -> Button {
+    let button = Button::new(id.into()).label(label);
+    let button = if armed { button.danger() } else { button };
+    std_button(button).disabled(!armed)
+}
+
+/// Destructive action, row tier: danger text, no fill at rest, a faint
+/// `red_bg` only under the pointer. Compact, because it lives inside a row.
+///
+/// Deliberately a `Div`, not a `Button`: gpui-kit's `Ghost` variant registers
+/// its own `hover` during render, so a second `.hover(..)` panics ("hover style
+/// already set"), and its built-in hover fill is the blue accent wash — wrong
+/// for a delete. A custom `ButtonCustomVariant` is worse still (its resting fill
+/// is blended 20% toward transparent). A row action that never paints a fill
+/// until hovered is exactly a styled `Div`.
+pub fn danger_row(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(crate::theme::space::x2())
+        .py(crate::theme::space::x1())
+        .rounded(crate::theme::corner_sm())
+        .text_size(crate::theme::font_body())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors::red())
+        .cursor_pointer()
+        .hover(|s| s.bg(colors::red_bg()))
+        .child(label.into())
+}
+
+/// Dialog footer button: both footer buttons get the same box, so a short
+/// label never renders as a tiny pill next to a stretched one. `flex_shrink_0`
+/// keeps the pair content-sized — a footer that stretches its buttons reads as
+/// two text fields.
+pub fn dialog_button(btn: Button) -> Button {
+    std_button(btn).min_w(px(88.)).flex_shrink_0()
+}
+
+/// Inline text action: accent label, no fill, content width, 28px tall.
+/// Used for the secondary action inside banners ("restart as administrator")
+/// and row-level links, instead of a full bordered button.
+pub fn text_action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
+    sm_button(Button::new(id.into()).label(label).ghost())
+        .text_size(crate::theme::font_body())
+        .px(space::x1())
+}
+
+/// Link inside a dialog body (e.g. "restart as administrator" under a failure
+/// list). Deliberately a `Div`, not [`text_action`]: a `Button` is focusable, and
+/// a dialog gives initial focus to its first focusable element — the link then
+/// wears a focus ring and, being the widest child of the body column, stretches
+/// to full width and reads as a text field. A link has no business holding
+/// focus anyway; it borrows the same look as the row-level "view details" links.
+pub fn inline_link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .text_size(crate::theme::font_body())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors::accent_text())
+        .cursor_pointer()
+        .hover(|style| style.underline())
+        .child(label.into())
+}
+
 pub fn ghost_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -222,9 +409,9 @@ pub fn ghost_pill(
 
 pub fn open_path_button(id: SharedString, path: &std::path::Path, i18n: &I18n) -> Button {
     let open_path = folder_open_target(path);
-    std_button(
+    sm_button(
         Button::new(id)
-            .icon(Icon::new(ACTION_OPEN_FOLDER).with_size(px(20.)))
+            .icon(Icon::new(ACTION_OPEN_FOLDER).with_size(px(18.)))
             .label(i18n.open_location())
             .ghost(),
     )
@@ -285,8 +472,8 @@ pub fn row_actions_menu(
     let trigger = Button::new(id.into())
         .icon(Icon::new(IconName::EllipsisVertical).with_size(px(16.)))
         .ghost()
-        .w(px(32.))
-        .h(px(28.))
+        .w(space::x8())
+        .h(crate::theme::control::height_sm())
         .cursor_pointer();
 
     trigger.dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
@@ -341,29 +528,53 @@ pub fn risk_badge(risk: RiskLevel, lang: clv_core::Language) -> Div {
     // Tinted background + 1px border already carry the risk level; the previous
     // 4px solid bar stacked a third redundant accent on top of it.
     //
-    // Compact metrics mirror the startup-view impact chip (`px(8.) py(2.)`):
-    // the old 12/6 padding made the badge ~33px tall, crowding the fixed-height
-    // rows and reading as bloated next to 14px meta text.
+    // Badge dimensions come from the shared scale: 8px inline, 4px block, and
+    // the meta text step. The old 12/6 padding made the badge ~33px tall and
+    // crowded the fixed-height rows next to 14px text.
     h_flex()
         .items_center()
-        .gap_2()
-        .px(px(8.))
-        .py(px(2.))
+        .gap(space::x2())
+        .px(space::x2())
+        .py(space::x1())
         .rounded(corner_sm())
         .bg(bg)
         .border_1()
         .border_color(border)
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_meta())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .child(i18n::risk_label(lang, risk).to_string()),
         )
 }
 
+/// Inline risk label for dense list rows: plain colored text instead of a
+/// filled badge, so a long list stays calm and does not turn into zebra
+/// stripes. Filled badges stay for detail panes and confirmation dialogs.
+pub fn risk_text(risk: RiskLevel, lang: clv_core::Language) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(crate::theme::font_meta())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(risk_text_color(risk))
+        .child(i18n::risk_label(lang, risk).to_string())
+}
+
+fn risk_text_color(risk: RiskLevel) -> gpui_kit::Hsla {
+    match risk {
+        // Green / amber / red carry three distinct hues; the text label itself
+        // also names the level, so colour is never the only cue.
+        RiskLevel::Safe => colors::green(),
+        RiskLevel::Caution => colors::risk_caution_fg(),
+        RiskLevel::Protected => colors::red(),
+    }
+}
+
 pub fn setting_row(label: &str, desc: &str, control: Switch) -> Div {
-    card().p_4().child(setting_row_inline(label, desc, control))
+    card()
+        .p(space::x4())
+        .child(setting_row_inline(label, desc, control))
 }
 
 /// Same label / description / control row **without** card chrome.
@@ -375,24 +586,48 @@ pub fn setting_row_inline(label: &str, desc: &str, control: Switch) -> Div {
         .w_full()
         .justify_between()
         .items_center()
-        .gap_4()
+        .gap(space::x4())
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(space::x1())
                 .child(
                     div()
+                        .text_size(crate::theme::font_body())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors::text_primary())
                         .child(label.to_string()),
                 )
                 .child(
                     div()
-                        .text_base()
+                        .text_size(crate::theme::font_meta())
                         .text_color(colors::text_secondary())
                         .child(desc.to_string()),
                 ),
         )
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_text_color_distinguishes_levels_without_filled_badges() {
+        assert_eq!(risk_text_color(RiskLevel::Safe), colors::green());
+        assert_eq!(
+            risk_text_color(RiskLevel::Caution),
+            colors::risk_caution_fg()
+        );
+        assert_eq!(risk_text_color(RiskLevel::Protected), colors::red());
+        assert_ne!(
+            risk_text_color(RiskLevel::Safe),
+            risk_text_color(RiskLevel::Caution)
+        );
+        assert_ne!(
+            risk_text_color(RiskLevel::Caution),
+            risk_text_color(RiskLevel::Protected)
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 use super::{ClvApp, state::AppPage};
 use crate::prelude::*;
-use crate::theme::colors;
+use crate::theme::{colors, space};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{linear_color_stop, linear_gradient};
 
@@ -36,19 +36,19 @@ impl Render for AppShell {
                         .w_full()
                         .h_full()
                         .items_center()
-                        .gap_3()
+                        .gap(space::x3())
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors::accent_blue())
+                                .text_color(colors::accent_text())
                                 .child("CLV3000 Plus"),
                         )
                         .when(page != AppPage::Onboarding, |this| {
                             this.child(div().w(px(1.)).h(px(14.)).bg(colors::panel_divider()))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(crate::theme::font_body())
                                         .text_color(colors::text_secondary())
                                         .child(page_title),
                                 )

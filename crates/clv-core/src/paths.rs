@@ -7,6 +7,44 @@ pub fn user_home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
 }
 
+/// Root of the app's own config directory (`settings.json`, `last_scan.json`,
+/// `cleanup_history.json`, `ui_session.json`).
+///
+/// `CLV_CONFIG_DIR` overrides it so screenshots, manual QA and the ignored
+/// real-cleanup smoke test can run against a throwaway directory. This cannot
+/// be done by pointing `APPDATA` / `LOCALAPPDATA` at a temp dir: the
+/// `directories` crate resolves Windows known folders through
+/// `SHGetKnownFolderPath` and ignores those variables. Before this switch
+/// existed a fixture run wrote a fake row into the real
+/// `cleanup_history.json`, which then showed up in the dashboard trend.
+pub fn app_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("CLV_CONFIG_DIR") {
+        return Some(dir);
+    }
+    directories::ProjectDirs::from("com", "clv3000", "plus").map(|d| d.config_dir().to_path_buf())
+}
+
+/// Root of the app's own data directory (recovery area, diagnostics).
+///
+/// `CLV_DATA_DIR` wins; otherwise a `CLV_CONFIG_DIR` override keeps data inside
+/// `<override>/data` so a single variable isolates both halves of the app.
+pub fn app_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("CLV_DATA_DIR") {
+        return Some(dir);
+    }
+    if let Some(dir) = non_empty_env("CLV_CONFIG_DIR") {
+        return Some(dir.join("data"));
+    }
+    directories::ProjectDirs::from("com", "clv3000", "plus")
+        .map(|d| d.data_local_dir().to_path_buf())
+}
+
+fn non_empty_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn default_scan_paths() -> Vec<PathBuf> {
     let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
 
@@ -246,6 +284,29 @@ pub fn is_under(path: &Path, ancestor: &Path) -> bool {
     // everything: a stray empty entry in the exclusion list must not refuse
     // the whole cleanup.
     saw_ancestor_part
+}
+
+/// True when one of `a` / `b` contains the other (or they are the same path).
+///
+/// Deleting a directory takes everything below it, so "is it inside" is only
+/// half of the danger: `AppData/Local` contains the recovery area and CLV's own
+/// config even though it is not inside either of them.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    is_under(a, b) || is_under(b, a)
+}
+
+/// CLV's own directories on this machine: config (settings, history) and data
+/// (recovery area, diagnostics).
+///
+/// Both the space-analysis walk and the executor consult this list, so a path
+/// cannot be counted as the user's disk usage in one place and deleted in the
+/// other. Environment overrides (`CLV_CONFIG_DIR` / `CLV_DATA_DIR`) mean the
+/// answer is per-process, not a constant.
+pub fn app_owned_roots() -> Vec<PathBuf> {
+    [app_config_dir(), app_data_dir()]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// True for a root-level `.msi` / `.msp` directly inside `installer_root`.

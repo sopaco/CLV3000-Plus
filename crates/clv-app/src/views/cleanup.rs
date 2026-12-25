@@ -1,26 +1,40 @@
 use crate::app::state::{AppStore, CleanupScope, CleanupViewStats};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::{colors, corner_md, corner_sm};
+use crate::theme::{colors, corner_sm, space};
 use crate::ui::SearchInput;
 use clv_core::{
-    CleanupBucket, CleanupHistoryRecord, InstallerCacheSkipReason, Language, ScanItem, format_bytes,
+    CleanupBucket, FailureReason, InstallerCacheSkipReason, Language, OperationRecord, RunningApp,
+    ScanItem, format_bytes, running_apps_in,
 };
+use clv_platform::{ProcessEnumerator, ProcessSort};
 use gpui_kit::component::Icon;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{ScrollStrategy, Stateful, UniformListScrollHandle};
 use std::path::Path;
 
-/// Virtualized row slot — card body + gap between rows.
+/// Card height for the default (simple) density: two dense lines.
 ///
-/// `uniform_list` needs a fixed row height, so the numbers have to fit the
-/// tallest real content: `p_4` (32) + path/size line (36) + `gap_1` (4) +
-/// risk/meta line (~26) = ~98. The old 96 card clipped the meta line by a
-/// couple of pixels once the compact risk badge landed.
-const CLEANUP_ROW_H: f32 = 124.;
-const CLEANUP_CARD_H: f32 = 112.;
-const CLEANUP_PATH_ROW_H: f32 = 26.;
+/// MangoDisk fits 20+ rows on one screen; the old 112px card only fit 5.
+/// The simple row keeps the two-line structure (name/risk/size, then parent
+/// path/idle/description) but compresses padding so the card lands at 64px.
+const CLEANUP_CARD_H: f32 = 64.;
+/// Card height for expert mode: a true single line with no vertical padding.
+const CLEANUP_CARD_H_EXPERT: f32 = 44.;
+/// Gap between rows - applied as bottom padding of the virtualized slot.
+/// Rows are flat (no card border/radius) and separated by a hairline, so the
+/// slot carries no extra air of its own.
+const CLEANUP_ROW_GAP: f32 = 0.;
+/// Virtualized row slot - card body + gap between rows.
+///
+/// `uniform_list` measures the first row and lays out every other row from
+/// that height, so both constants below must stay in sync with the real card
+/// content. Changing one without the other clips the last row of the list.
+const CLEANUP_ROW_H: f32 = CLEANUP_CARD_H + CLEANUP_ROW_GAP;
+const CLEANUP_ROW_H_EXPERT: f32 = CLEANUP_CARD_H_EXPERT + CLEANUP_ROW_GAP;
+const CLEANUP_PATH_ROW_H: f32 = 22.;
 
 pub struct CleanupView {
     store: Entity<AppStore>,
@@ -77,23 +91,25 @@ impl CleanupView {
     fn render_row(
         &self,
         item: &ScanItem,
-        _expert: bool,
+        expert: bool,
         i18n: &I18n,
         lang: clv_core::Language,
         store: Entity<AppStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        // Line 2 priority is parent path > idle days > rule description, so
-        // the description is the first thing to disappear on narrow windows
-        // instead of squeezing the path to "E:\Proj…".
-        let show_description = window.viewport_size().width >= px(1150.);
+        // Idle days are the only secondary fact worth listing; the rule
+        // description stays in the details panel.
+        // Expert rows are a single line: at the 1024 minimum the idle hint is
+        // the first thing to yield so the pinned path tail is never clipped.
+        let show_idle = !expert || window.viewport_size().width >= px(1150.);
         let id = item.id.clone();
         let selected = store.read(cx).is_item_selected(&id);
         let path_display = item.path.display().to_string();
         let item_path = item.path.clone();
         let item_name = item.name.clone();
         let item_description = i18n::rule_description_label(lang, item.description);
+        let item_impact = i18n::rule_impact_label(lang, item.description);
         let parent_path = item
             .path
             .parent()
@@ -108,164 +124,230 @@ impl CleanupView {
         let path_id = eid(format!("path-{id}"));
         let row_id = eid(format!("row-{id}"));
 
-        div().w_full().h(px(CLEANUP_ROW_H)).pb_3().child(
+        let row_h = if expert {
+            CLEANUP_ROW_H_EXPERT
+        } else {
+            CLEANUP_ROW_H
+        };
+        let card_h = if expert {
+            CLEANUP_CARD_H_EXPERT
+        } else {
+            CLEANUP_CARD_H
+        };
+        let checkbox = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(
+                Checkbox::new(cb_id)
+                    .checked(selected)
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        let store = store.clone();
+                        move |_, checked, _, cx| {
+                            let selected = *checked;
+                            store.update(cx, |s, _| {
+                                s.set_item_selected(&id, selected);
+                            });
+                            cx.notify();
+                        }
+                    })),
+            );
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(space::x1())
+            .child(
+                ui::std_button(Button::new(exp_id).ghost().label(i18n.details())).on_click(
+                    cx.listener({
+                        let ok_text = i18n.dialog_ok();
+                        let detail_i18n = *i18n;
+                        let detail_path = item_path.clone();
+                        let detail_name = item_name.clone();
+                        let detail_description = item_description;
+                        let detail_impact = item_impact;
+                        let detail_modified = item.last_modified;
+                        move |_, _, window, cx| {
+                            open_item_detail_dialog(
+                                window,
+                                cx,
+                                &detail_i18n,
+                                ok_text,
+                                &detail_name,
+                                detail_description,
+                                detail_impact,
+                                &detail_path,
+                                detail_modified,
+                            );
+                        }
+                    }),
+                ),
+            )
+            // Visible entry point for Open Location / Copy Path; right-click
+            // still works, but nothing advertised it.
+            .child(ui::row_actions_menu(
+                eid(format!("more-{id}")),
+                &item_path,
+                i18n,
+            ));
+
+        let content = if expert {
+            // Expert density: a true single line. The card drops all vertical
+            // padding and shares one baseline for name, parent path, risk,
+            // idle days and size, so the 44px slot has no clipped text.
+            h_flex()
+                .size_full()
+                .items_center()
+                .gap(space::x3())
+                .child(checkbox)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(space::x2())
+                        .child(
+                            Icon::new(ui::ACTION_OPEN_FOLDER)
+                                .with_size(px(16.))
+                                .text_color(colors::accent_blue()),
+                        )
+                        .child(
+                            div()
+                                // The folder name is the key identifier: never let
+                                // the path's shrink factor squeeze it down to "ta...".
+                                // It truncates only past a hard cap; the path yields first.
+                                .flex_shrink_0()
+                                .max_w(px(220.))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::theme::font_body())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::text_primary())
+                                .child(item_name.clone()),
+                        )
+                        .child(div().flex_shrink(1.).min_w_0().max_w(px(300.)).child(
+                            clickable_parent_path(path_id, &item_path, parent_path.clone()),
+                        ))
+                        .when_some(if show_idle { idle.clone() } else { None }, |row, idle| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(crate::theme::font_meta())
+                                    .text_color(colors::warn_orange())
+                                    .child(idle),
+                            )
+                        }),
+                )
+                .child(ui::risk_text(item.risk, lang))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(crate::theme::font_body())
+                        .text_color(colors::text_primary())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(item.size_human()),
+                )
+                .child(actions)
+        } else {
+            h_flex()
+                .size_full()
+                .items_center()
+                .gap(space::x3())
+                .child(checkbox)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(space::x1())
+                        // Line 1: folder name, risk, size. The name is the
+                        // part users recognise; the full path moves below.
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_h(px(CLEANUP_PATH_ROW_H))
+                                .items_center()
+                                .gap(space::x3())
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(space::x2())
+                                        .items_center()
+                                        .child(
+                                            Icon::new(ui::ACTION_OPEN_FOLDER)
+                                                .with_size(px(18.))
+                                                .text_color(colors::accent_blue()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(crate::theme::font_title())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::text_primary())
+                                                .child(item_name.clone()),
+                                        ),
+                                )
+                                .child(ui::risk_text(item.risk, lang))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(crate::theme::font_body())
+                                        .text_color(colors::text_primary())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(item.size_human()),
+                                ),
+                        )
+                        // Line 2: parent path first (highest priority), then
+                        // idle days. The rule description lives in the
+                        // details panel: repeating it on every row turned a
+                        // scannable list into a wall of prose.
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(space::x3())
+                                .items_center()
+                                .child(clickable_parent_path(path_id, &item_path, parent_path))
+                                .when_some(idle, |row, idle| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(crate::theme::font_meta())
+                                            .text_color(colors::warn_orange())
+                                            .child(idle),
+                                    )
+                                }),
+                        ),
+                )
+                .child(actions)
+        };
+
+        div().w_full().h(px(row_h)).child(
             ui::ctx_menu(
-                ui::card()
+                div()
                     .id(row_id)
                     .w_full()
-                    .h(px(CLEANUP_CARD_H))
-                    .p_4()
+                    .h(px(card_h))
+                    .px(space::x3())
+                    .when(expert, |card| card.py(space::x1()))
+                    .when(!expert, |card| card.py(space::x2()))
                     .flex()
                     .flex_col()
-                    .gap_1(),
+                    .gap(space::x1())
+                    .bg(colors::bg_card())
+                    .border_b_1()
+                    .border_color(colors::border()),
                 &item_path,
                 i18n,
             )
-            .child(
-                h_flex()
-                    .size_full()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Checkbox::new(cb_id)
-                                    .checked(selected)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        let store = store.clone();
-                                        move |_, checked, _, cx| {
-                                            let selected = *checked;
-                                            store.update(cx, |s, _| {
-                                                s.set_item_selected(&id, selected);
-                                            });
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            // Line 1: folder name, risk, size. The name is the
-                            // part users recognise; the full path moves below.
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_h(px(CLEANUP_PATH_ROW_H))
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                Icon::new(ui::ACTION_OPEN_FOLDER)
-                                                    .with_size(px(18.))
-                                                    .text_color(colors::accent_blue()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(colors::text_primary())
-                                                    .child(item_name.clone()),
-                                            ),
-                                    )
-                                    .child(ui::risk_badge(item.risk, lang))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_base()
-                                            .text_color(colors::accent_blue())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(item.size_human()),
-                                    ),
-                            )
-                            // Line 2: parent path first (highest priority),
-                            // then idle days, then the rule description, which
-                            // yields width first when the row gets narrow.
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(clickable_parent_path(path_id, &item_path, parent_path))
-                                    .when_some(idle, |row, idle| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_sm()
-                                                .text_color(colors::warn_orange())
-                                                .child(idle),
-                                        )
-                                    })
-                                    .when(show_description, |row| {
-                                        row.child(
-                                            div()
-                                                .max_w(px(240.))
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .text_color(colors::text_muted())
-                                                .child(item_description),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                ui::std_button(Button::new(exp_id).ghost().label(i18n.details()))
-                                    .on_click(cx.listener({
-                                        let ok_text = i18n.dialog_ok();
-                                        let detail_i18n = *i18n;
-                                        let detail_path = item_path.clone();
-                                        let detail_name = item_name.clone();
-                                        let detail_description = item_description;
-                                        let detail_modified = item.last_modified;
-                                        move |_, _, window, cx| {
-                                            open_item_detail_dialog(
-                                                window,
-                                                cx,
-                                                &detail_i18n,
-                                                ok_text,
-                                                &detail_name,
-                                                detail_description,
-                                                &detail_path,
-                                                detail_modified,
-                                            );
-                                        }
-                                    })),
-                            )
-                            // Visible entry point for Open Location / Copy Path;
-                            // right-click still works, but nothing advertised it.
-                            .child(ui::row_actions_menu(
-                                eid(format!("more-{id}")),
-                                &item_path,
-                                i18n,
-                            )),
-                    ),
-            ),
+            .child(content),
         )
     }
 }
@@ -295,6 +377,8 @@ impl Render for CleanupView {
             scope_counts: counts,
             selected_count,
             selected_bytes,
+            view_count,
+            view_bytes,
             hidden_selected_count,
             protected_hidden_count,
             safety_hidden_count,
@@ -312,24 +396,23 @@ impl Render for CleanupView {
         let scanning = store_ref.scanning;
         let cleaning = store_ref.cleaning;
         let expert = store_ref.settings.expert_mode;
-        let dry_run = store_ref.settings.dry_run;
         let soft_delete = store_ref.settings.soft_delete;
-        let sizes_truncated = store_ref
-            .last_report
-            .as_ref()
-            .is_some_and(|r| r.sizes_truncated);
-        // A budget-limited report is deliberately incomplete; surface it next
-        // to the truncated-size hint instead of only in the transient status.
-        let budget_exceeded = store_ref
-            .last_report
-            .as_ref()
-            .is_some_and(|r| r.budget_exceeded);
+        // What the scan skipped, as one line: coverage() derives it from the
+        // error kinds plus the completion flags, so the footer no longer needs
+        // a separate paragraph per flag.
+        let coverage = store_ref.last_report.as_ref().map(|r| r.coverage());
+        let coverage_line = coverage.and_then(|c| i18n.scan_coverage_line(&c));
+        let coverage_warns =
+            coverage.is_some_and(|c| c.recorded_errors() > 0 || c.budget_exceeded || c.cancelled);
         // Most recent cleanup record drives the "view failure details" entry.
-        let last_failure = store_ref.cleanup_history.records.last().cloned();
+        let last_failure = store_ref.operation_history.records.last().cloned();
         let has_failure_details = last_failure
             .as_ref()
             .is_some_and(|r| r.failed_count > 0 || r.protected_count > 0);
         let elevated = store_ref.elevated;
+        let has_footer = has_failure_details
+            || (hidden_selected_count > 0 && cleanable_all_count > 0)
+            || coverage_line.is_some();
         // Two ways a user lands here without the rights a cleanup needs: the
         // previous run already failed on a machine-wide item, or the current
         // selection includes one. Both offer the same restart action.
@@ -374,6 +457,18 @@ impl Render for CleanupView {
         // Both skip reasons share one banner, so name the busier one here to
         // keep the text a single expression.
         let installer_busy = installer_skipped == Some(InstallerCacheSkipReason::InstallerBusy);
+        // One admin banner, not two: the installer notice and the past-failure
+        // sentence share the same cause (a non-elevated process) and the same
+        // action, so they belong on the same line.
+        let admin_banner_text: Option<SharedString> = {
+            let not_elevated = installer_skipped == Some(InstallerCacheSkipReason::NotElevated);
+            match (not_elevated, elevation_banner_text.clone()) {
+                (true, Some(_)) => Some(i18n.admin_combined_hint().into()),
+                (true, None) => Some(i18n.installer_cache_not_elevated().into()),
+                (false, Some(past)) => Some(past.into()),
+                (false, None) => None,
+            }
+        };
 
         div()
             .size_full()
@@ -386,19 +481,19 @@ impl Render for CleanupView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .p_3()
-                    .gap_1()
+                    .p(space::x3())
+                    .gap(space::x1())
                     .bg(colors::bg_sidebar())
                     .child(
                         h_flex()
                             .w_full()
-                            .px_2()
-                            .pb_2()
+                            .px(space::x2())
+                            .pb(space::x2())
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(crate::theme::font_body())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors::text_muted())
                                     .child(i18n.filter_label()),
@@ -408,9 +503,9 @@ impl Render for CleanupView {
                                 row.child(
                                     div()
                                         .id("filter-reset")
-                                        .px_1()
-                                        .text_xs()
-                                        .text_color(colors::accent_blue())
+                                        .px(space::x1())
+                                        .text_size(crate::theme::font_meta())
+                                        .text_color(colors::accent_text())
                                         .cursor_pointer()
                                         .child(i18n.filter_reset())
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -428,7 +523,7 @@ impl Render for CleanupView {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(space::x1())
                             .overflow_y_scrollbar()
                             .child(filter_group_label(i18n.filter_scope_label()))
                             .children(
@@ -486,18 +581,18 @@ impl Render for CleanupView {
                     .child(
                         v_flex()
                             .flex_shrink_0()
-                            .p_4()
-                            .gap_3()
+                            .p(space::x4())
+                            .gap(space::x3())
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .gap_3()
+                                    .gap(space::x3())
                                     .items_center()
                                     .justify_between()
                                     .flex_wrap()
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap(space::x2())
                                             .items_center()
                                             .min_w_0()
                                             .child(
@@ -537,28 +632,8 @@ impl Render for CleanupView {
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap(space::x2())
                                             .flex_shrink_0()
-                                            .child(
-                                                ui::ghost_pill(
-                                                    "cleanup-dry-run-toggle",
-                                                    i18n.dry_run_toggle(dry_run),
-                                                    dry_run,
-                                                    cx,
-                                                )
-                                                .on_click({
-                                                    let store = store.clone();
-                                                    move |_, _, cx| {
-                                                        let next = !dry_run;
-                                                        store.update(cx, |s, cx| {
-                                                            s.update_settings(
-                                                                |settings| settings.dry_run = next,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                            )
                                             .child(
                                                 ui::action_button(
                                                     "rescan",
@@ -582,11 +657,7 @@ impl Render for CleanupView {
                                             .child(
                                                 ui::action_button(
                                                     "cleanup-run",
-                                                    if dry_run {
-                                                        i18n.preview_selected()
-                                                    } else {
-                                                        i18n.clean_selected()
-                                                    },
+                                                    i18n.clean_selected(),
                                                     Some(ui::ACTION_CLEAN),
                                                     true,
                                                     cx,
@@ -610,95 +681,71 @@ impl Render for CleanupView {
                                             ),
                                     ),
                             )
-                            .when(dry_run, |header| {
+                            .when(has_report, |header| {
                                 header.child(
-                                    h_flex()
-                                        .w_full()
-                                        .px_3()
-                                        .py_2()
-                                        .gap_3()
-                                        .items_center()
-                                        .rounded(corner_sm())
-                                        .bg(colors::accent_blue_bg())
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(colors::text_secondary())
-                                                .child(i18n.dry_run_banner()),
-                                        )
-                                        .child(
-                                            ui::std_button(
-                                                Button::new("cleanup-disable-dry-run")
-                                                    .label(i18n.disable_dry_run_and_clean()),
-                                            )
-                                            .flex_shrink_0()
-                                            .disabled(
-                                                selected_count == 0 || cleaning || !has_report,
-                                            )
-                                            .on_click(
-                                                {
-                                                    let store = store.clone();
-                                                    move |_, window, cx| {
-                                                        // Leave preview mode before opening
-                                                        // the dialog so it describes a real
-                                                        // cleanup, not another dry run.
-                                                        store.update(cx, |s, cx| {
-                                                            s.update_settings(
-                                                                |settings| settings.dry_run = false,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        open_cleanup_confirmation(
-                                                            window,
-                                                            cx,
-                                                            store.clone(),
-                                                            selected_count,
-                                                            selected_bytes,
-                                                            false,
-                                                        );
-                                                    }
-                                                },
-                                            ),
-                                        ),
+                                    div()
+                                        .id("cleanup-selection-summary")
+                                        .text_size(crate::theme::font_body())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if selected_count > 0 {
+                                            colors::text_primary()
+                                        } else {
+                                            colors::text_muted()
+                                        })
+                                        .child(i18n.header_selection_summary(
+                                            selected_count,
+                                            selected_bytes,
+                                            soft_delete,
+                                        )),
                                 )
                             })
                             .child(div().w_full().child(ui::search_field(&search_input)))
                             .child({
                                 // The filtered count lives here instead of
                                 // the pill row: at 1024 the button group
-                                // left it truncated to "当前筛选 16…".
-                                let mut row = h_flex().w_full().gap_3().items_center().child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::text_secondary())
-                                        .child(if has_report {
-                                            i18n.items_filtered_summary(count)
-                                        } else {
-                                            i18n.not_scanned_yet().to_string()
-                                        }),
-                                );
+                                // left it truncated to the count + ellipsis.
+                                let mut row =
+                                    h_flex().w_full().gap(space::x3()).items_center().child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(crate::theme::font_meta())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors::text_secondary())
+                                            .child(if has_report {
+                                                i18n.items_filtered_summary(
+                                                    view_count,
+                                                    &format_bytes(view_bytes),
+                                                )
+                                            } else {
+                                                i18n.not_scanned_yet().to_string()
+                                            }),
+                                    );
                                 if let Some((time, roots, duration, skipped, errors)) = scan_meta {
+                                    // Only the two facts a user acts on stay
+                                    // visible (when it ran, how many items);
+                                    // roots/duration/skipped move into the
+                                    // tooltip so the row stays one glance.
                                     let summary =
                                         i18n.scan_summary(&time, roots, &duration, skipped);
                                     row = row.child(
                                         div()
+                                            .id("cleanup-scan-meta")
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_xs()
+                                            .text_size(crate::theme::font_meta())
                                             .text_color(colors::text_muted())
-                                            .child(summary),
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(summary.clone()).build(window, cx)
+                                            })
+                                            .child(i18n.hero_last_scan(&time)),
                                     );
                                     if skipped > 0 {
                                         row = row.child(
                                             div()
                                                 .id("cleanup-skipped")
                                                 .flex_shrink_0()
-                                                .text_xs()
+                                                .text_size(crate::theme::font_meta())
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(colors::warn_orange())
                                                 .cursor_pointer()
@@ -714,95 +761,21 @@ impl Render for CleanupView {
                                 row
                             })
                             .when(scope_hint.is_some(), |header| {
-                                header.child(
-                                    h_flex()
-                                        .w_full()
-                                        .px_3()
-                                        .py_2()
-                                        .items_center()
-                                        .rounded(corner_sm())
-                                        .bg(colors::accent_blue_bg())
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors::text_secondary())
-                                                .child(scope_hint.unwrap_or_default()),
-                                        ),
-                                )
+                                header.child(notice_bar(scope_hint.unwrap_or_default()))
                             })
-                            .when(
-                                installer_skipped == Some(InstallerCacheSkipReason::NotElevated),
-                                |header| {
-                                    header.child(
-                                        h_flex()
-                                            .w_full()
-                                            .px_3()
-                                            .py_2()
-                                            .gap_3()
-                                            .items_center()
-                                            .rounded(corner_sm())
-                                            .bg(colors::accent_blue_bg())
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(colors::text_secondary())
-                                                    .child(i18n.installer_cache_not_elevated()),
-                                            )
-                                            .child(
-                                                ui::std_button(
-                                                    Button::new("installer-restart-elevated")
-                                                        .label(
-                                                            i18n.installer_cache_restart_elevated(),
-                                                        ),
-                                                )
-                                                .flex_shrink_0()
-                                                .on_click({
-                                                    let store = store.clone();
-                                                    move |_, _, cx| {
-                                                        store.update(cx, |s, cx| {
-                                                            s.request_elevation(cx);
-                                                        });
-                                                    }
-                                                }),
-                                            ),
-                                    )
-                                },
-                            )
-                            .when_some(elevation_banner_text, |header, text| {
+                            .when_some(admin_banner_text, |header, text| {
                                 let store = store.clone();
+                                let label = i18n.installer_cache_restart_elevated();
                                 header.child(
-                                    h_flex()
-                                        .w_full()
-                                        .px_3()
-                                        .py_2()
-                                        .gap_3()
-                                        .items_center()
-                                        .rounded(corner_sm())
-                                        .bg(colors::accent_blue_bg())
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(colors::text_secondary())
-                                                .child(text),
-                                        )
-                                        .child(
-                                            ui::std_button(
-                                                Button::new("cleanup-restart-elevated")
-                                                    .label(i18n.installer_cache_restart_elevated()),
-                                            )
+                                    notice_bar(text).child(
+                                        crate::ui::text_action("cleanup-restart-elevated", label)
                                             .flex_shrink_0()
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    store.update(cx, |s, cx| {
-                                                        s.request_elevation(cx);
-                                                    });
-                                                },
-                                            ),
-                                        ),
+                                            .on_click(move |_, _, cx| {
+                                                store.update(cx, |s, cx| {
+                                                    s.request_elevation(cx);
+                                                });
+                                            }),
+                                    ),
                                 )
                             })
                             .when(
@@ -814,25 +787,11 @@ impl Render for CleanupView {
                                     )
                                 ),
                                 |header| {
-                                    header.child(
-                                        h_flex()
-                                            .w_full()
-                                            .px_3()
-                                            .py_2()
-                                            .items_center()
-                                            .rounded(corner_sm())
-                                            .bg(colors::accent_blue_bg())
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(colors::warn_orange())
-                                                    .child(if installer_busy {
-                                                        i18n.installer_cache_busy()
-                                                    } else {
-                                                        i18n.installer_cache_incomplete()
-                                                    }),
-                                            ),
-                                    )
+                                    header.child(notice_bar(if installer_busy {
+                                        i18n.installer_cache_busy()
+                                    } else {
+                                        i18n.installer_cache_incomplete()
+                                    }))
                                 },
                             )
                             .when(
@@ -843,9 +802,9 @@ impl Render for CleanupView {
                                     header.child(
                                         div()
                                             .w_full()
-                                            .px_3()
-                                            .py_1()
-                                            .text_xs()
+                                            .px(space::x3())
+                                            .py(space::x1())
+                                            .text_size(crate::theme::font_meta())
                                             .text_color(colors::text_muted())
                                             .child(i18n.installer_cache_left_alone(
                                                 installer_summary.left_alone_files,
@@ -863,7 +822,7 @@ impl Render for CleanupView {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .p_4()
+                            .p(space::x4())
                             .when(!has_report && !scanning, |this| {
                                 this.child(cleanup_scan_prompt(&store, &i18n, cx))
                             })
@@ -930,56 +889,57 @@ impl Render for CleanupView {
                                 ))
                             }),
                     ))
-                    .child(ui::panel_divider())
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .p_4()
-                            .gap_3()
-                            .items_start()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div().text_sm().text_color(colors::text_secondary()).child(
-                                            i18n.selected_summary(
-                                                selected_count,
-                                                selected_bytes,
-                                                dry_run,
-                                                soft_delete,
-                                            ),
-                                        ),
-                                    )
-                                    .when(has_failure_details, |col| {
-                                        let Some(record) = last_failure.clone() else {
-                                            return col;
-                                        };
-                                        col.child(
-                                            div()
-                                                .id("cleanup-view-failed")
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::accent_blue())
-                                                .cursor_pointer()
-                                                .child(i18n.view_failed_details())
-                                                .on_click(move |_, window, cx| {
-                                                    open_failed_details_dialog(
-                                                        window, cx, &i18n, &record, elevated,
-                                                    );
-                                                }),
-                                        )
-                                    })
-                                    .when(
-                                        hidden_selected_count > 0 && cleanable_all_count > 0,
-                                        |col| {
+                    .when(has_footer, |panel| {
+                        panel.child(ui::panel_divider()).child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .p(space::x4())
+                                .gap(space::x3())
+                                .items_start()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .gap(space::x1())
+                                        .when(has_failure_details, |col| {
+                                            let Some(record) = last_failure.clone() else {
+                                                return col;
+                                            };
+                                            let detail_store = store.clone();
+                                            let entry_label = if record.failed_count > 0 {
+                                                i18n.view_failed_details()
+                                            } else {
+                                                i18n.view_skipped_details()
+                                            };
                                             col.child(
+                                                div()
+                                                    .id("cleanup-view-failed")
+                                                    .text_size(crate::theme::font_meta())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors::accent_text())
+                                                    .cursor_pointer()
+                                                    .child(entry_label)
+                                                    .on_click(move |_, window, cx| {
+                                                        open_failed_details_dialog(
+                                                            window,
+                                                            cx,
+                                                            &i18n,
+                                                            &record,
+                                                            elevated,
+                                                            detail_store.clone(),
+                                                        );
+                                                    }),
+                                            )
+                                        })
+                                        .when(
+                                            hidden_selected_count > 0 && cleanable_all_count > 0,
+                                            |col| {
+                                                col.child(
                                                 h_flex()
-                                                    .gap_2()
+                                                    .gap(space::x2())
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(crate::theme::font_meta())
                                                             .text_color(colors::warn_orange())
                                                             .child(i18n.hidden_selection_hint(
                                                                 hidden_selected_count,
@@ -988,9 +948,9 @@ impl Render for CleanupView {
                                                     .child(
                                                         div()
                                                             .id("cleanup-all-selected")
-                                                            .text_xs()
+                                                            .text_size(crate::theme::font_meta())
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(colors::accent_blue())
+                                                            .text_color(colors::accent_text())
                                                             .cursor_pointer()
                                                             .child(i18n.clean_all_selected())
                                                             .on_click({
@@ -1012,26 +972,23 @@ impl Render for CleanupView {
                                                             }),
                                                     ),
                                             )
-                                        },
-                                    ),
-                            )
-                            .when(budget_exceeded, |col| {
-                                col.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors::warn_orange())
-                                        .child(i18n.scan_budget_exceeded()),
+                                            },
+                                        ),
                                 )
-                            })
-                            .when(sizes_truncated, |row| {
-                                row.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors::warn_orange())
-                                        .child(i18n.sizes_truncated_hint()),
-                                )
-                            }),
-                    ),
+                                .when_some(coverage_line.clone(), |col, line| {
+                                    col.child(
+                                        div()
+                                            .text_size(crate::theme::font_meta())
+                                            .text_color(if coverage_warns {
+                                                colors::warn_orange()
+                                            } else {
+                                                colors::text_muted()
+                                            })
+                                            .child(line),
+                                    )
+                                }),
+                        )
+                    }),
             )
     }
 }
@@ -1044,14 +1001,17 @@ fn open_item_detail_dialog(
     ok_text: &'static str,
     name: &str,
     description: &str,
+    impact: Option<&'static str>,
     path: &Path,
     last_modified: Option<chrono::DateTime<chrono::Utc>>,
 ) {
     let name: SharedString = name.to_string().into();
     let description: SharedString = description.to_string().into();
+    let impact: Option<SharedString> = impact.map(|text| text.to_string().into());
     let path: SharedString = path.display().to_string().into();
     let full_path_label = i18n.detail_full_path();
     let rule_label = i18n.detail_rule_desc();
+    let impact_label = i18n.detail_rule_impact();
     let modified_label = i18n.detail_last_modified();
     let modified: SharedString = last_modified
         .map(|at| {
@@ -1062,17 +1022,18 @@ fn open_item_detail_dialog(
         .unwrap_or_else(|| "—".into())
         .into();
     window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let mut body = v_flex()
+            .gap(space::x3())
+            .child(detail_field(rule_label, description.clone()));
+        if let Some(impact) = impact.clone() {
+            body = body.child(detail_field(impact_label, impact));
+        }
+        body = body
+            .child(detail_field(modified_label, modified.clone()))
+            .child(detail_field(full_path_label, path.clone()));
         alert
             .title(name.clone())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(detail_field(rule_label, description.clone()))
-                    .child(detail_field(modified_label, modified.clone()))
-                    .child(detail_field(full_path_label, path.clone())),
-            )
+            .child(body)
             .button_props(DialogButtonProps::default().ok_text(ok_text))
             .on_ok(|_, _, _| true)
     });
@@ -1080,96 +1041,252 @@ fn open_item_detail_dialog(
 
 fn detail_field(label: &'static str, value: SharedString) -> Div {
     v_flex()
-        .gap_1()
+        .gap(space::x1())
         .child(
             div()
-                .text_xs()
+                .text_size(crate::theme::font_meta())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors::text_muted())
                 .child(label),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(value),
         )
 }
 
-/// Informational dialog listing the failed / OS-protected items of the most
-/// recent cleanup, so a one-line "N failed" status can be diagnosed.
-fn open_failed_details_dialog(
+/// Informational dialog listing the failed / OS-protected items of one cleanup
+/// record, grouped by cause so each group carries one actionable hint.
+///
+/// `pub(crate)`: the History page reuses it for an older record, so a failure
+/// list is never a dead end once the Clean page has moved on to a newer run.
+pub(crate) fn open_failed_details_dialog(
     window: &mut Window,
     cx: &mut App,
     i18n: &I18n,
-    record: &CleanupHistoryRecord,
+    record: &OperationRecord,
     elevated: bool,
+    store: Entity<AppStore>,
 ) {
-    let title = i18n.cleanup_failed_details_title();
+    let failed_count = record.failed_count;
+    let protected_count = record.protected_count;
+    // A run that only refused items (nothing was even attempted) has no
+    // failure to report; naming its dialog after failures would contradict the
+    // row that opened it.
+    let title = if failed_count > 0 {
+        i18n.cleanup_failed_details_title()
+    } else {
+        i18n.cleanup_skipped_details_title()
+    };
     let ok_text = i18n.dialog_ok();
-    let failed_section = i18n.cleanup_failed_section(record.failed_count);
-    let protected_section = i18n.cleanup_protected_section(record.protected_count);
     let elevation_hint =
         (!elevated && record.elevation_required).then(|| i18n.cleanup_elevation_required_hint());
     let no_failures = i18n.cleanup_no_failures();
-    let failed: Vec<(String, String)> = record
-        .failed
-        .iter()
-        .map(|item| (item.path.display().to_string(), item.reason.clone()))
-        .collect();
-    let failed_count = record.failed_count;
-    let protected_count = record.protected_count;
+    // When the elevation line is shown it already carries the "restart as
+    // administrator" advice and the link that performs it, so the permission
+    // group must not repeat the same sentence a third time.
+    let show_permission_hint = elevation_hint.is_none();
+    // Resolved outside the dialog builder: `open_alert_dialog` requires a
+    // `'static` closure, so it cannot borrow `i18n`.
+    let relaunch_label = i18n.installer_cache_restart_elevated();
+    let skipped_heading =
+        (protected_count > 0).then(|| i18n.cleanup_protected_section(protected_count));
+    // Some removed + some failed = partial success; say so instead of leading
+    // with a bare failure count. The title already says "failure details", so
+    // the no-success subtitle is count-only rather than a second verdict.
+    let failed_heading = if record.success_count > 0 {
+        i18n.cleanup_partial_summary(record.success_count, failed_count)
+    } else {
+        i18n.cleanup_failed_count(failed_count)
+    };
+
+    // Most actionable causes first. Records written before `reason_kind`
+    // existed deserialize as `Other`, so re-classify those from the raw text
+    // instead of dumping everything into one catch-all group.
+    let failed_groups = group_failure_rows(
+        record.failed.iter().map(|item| {
+            let kind = if item.reason_kind == FailureReason::Other {
+                FailureReason::classify(&item.path, &item.reason)
+            } else {
+                item.reason_kind
+            };
+            (kind, item.path.display().to_string(), item.reason.clone())
+        }),
+        i18n,
+        show_permission_hint,
+    );
+    // Refusals happen before deletion and are a different thing from OS
+    // failures: each one carries its own typed cause, so the dialog can name
+    // the real reason (app-owned directory, recovery area, exclusion, ...)
+    // instead of blaming macOS sandboxes on every platform.
+    let skipped_groups = group_failure_rows(
+        record.protected.iter().map(|item| {
+            let reason = if matches!(
+                item.kind,
+                FailureReason::AppOwned
+                    | FailureReason::RecoveryArea
+                    | FailureReason::UserExcluded
+                    | FailureReason::ProtectedLocation
+            ) {
+                String::new()
+            } else {
+                item.reason.clone()
+            };
+            (item.kind, item.path.display().to_string(), reason)
+        }),
+        i18n,
+        // Same switch as the failed groups: when the elevation line and its
+        // restart link are already on screen, a permission group must not repeat
+        // the same advice a third time.
+        show_permission_hint,
+    );
 
     // `open_alert_dialog`'s builder is `Fn` (may run more than once), so the
     // body is rebuilt on each call instead of cloning a `Div` element.
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let mut body = v_flex().gap_3();
+        let mut body = v_flex().gap(space::x3());
         if failed_count > 0 {
             body = body.child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors::text_primary())
-                    .child(failed_section.clone()),
+                    .child(failed_heading.clone()),
             );
-            for (path, reason) in &failed {
+            for (group_title, hint, items) in &failed_groups {
                 body = body.child(
                     v_flex()
-                        .gap_0p5()
+                        .gap(space::x1())
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(colors::text_secondary())
-                                .child(path.clone()),
+                                .text_size(crate::theme::font_body())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::warn_orange())
+                                .child(group_title.clone()),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors::text_muted())
-                                .child(reason.clone()),
-                        ),
+                        .when(!hint.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(crate::theme::font_meta())
+                                    .text_color(colors::text_muted())
+                                    .child(hint.clone()),
+                            )
+                        })
+                        .children(items.iter().map(|(path, reason)| {
+                            v_flex()
+                                .gap(space::hairline())
+                                .w_full()
+                                .min_w_0()
+                                // One line, tail pinned: the leaf name is what
+                                // identifies the item, and wrapped paths break
+                                // mid-component in the narrow dialog.
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(crate::theme::font_body())
+                                        .text_color(colors::text_secondary())
+                                        .child(ui::middle_ellipsis_path(path.clone(), 26)),
+                                )
+                                .when(!reason.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(crate::theme::font_meta())
+                                            .text_color(colors::text_muted())
+                                            .child(reason.clone()),
+                                    )
+                                })
+                        })),
                 );
             }
         }
         if protected_count > 0 {
             body = body.child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::warn_orange())
-                    .child(protected_section.clone()),
+                    .child(skipped_heading.clone().unwrap_or_default()),
             );
+            // Old records only store the count; new ones also list the refused
+            // paths and their causes.
+            for (group_title, hint, items) in &skipped_groups {
+                body = body.child(
+                    v_flex()
+                        .gap(space::x1())
+                        .child(
+                            div()
+                                .text_size(crate::theme::font_body())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::text_secondary())
+                                .child(group_title.clone()),
+                        )
+                        .when(!hint.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(crate::theme::font_meta())
+                                    .text_color(colors::text_muted())
+                                    .child(hint.clone()),
+                            )
+                        })
+                        .children(items.iter().map(|(path, reason)| {
+                            v_flex()
+                                .gap(space::hairline())
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(crate::theme::font_body())
+                                        .text_color(colors::text_secondary())
+                                        .child(ui::middle_ellipsis_path(path.clone(), 26)),
+                                )
+                                .when(!reason.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(crate::theme::font_meta())
+                                            .text_color(colors::text_muted())
+                                            .child(reason.clone()),
+                                    )
+                                })
+                        })),
+                );
+            }
         }
         if let Some(hint) = &elevation_hint {
+            // Coloured like a link is not enough: this line tells the user to
+            // restart elevated, so it *is* the action. Before, it was plain
+            // text in `accent_text` — it looked clickable and did nothing.
+            //
+            // The link sits on its own line: CJK glyphs measure narrower than
+            // they paint in this font stack, so an inline link ends up clipped
+            // at the dialog edge instead of wrapping. `items_start` keeps the
+            // link's hit area on the text rather than the full dialog width.
+            let store = store.clone();
             body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(colors::accent_blue())
-                    .child(*hint),
+                v_flex()
+                    .items_start()
+                    .gap(space::x1())
+                    .child(
+                        div()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_secondary())
+                            .child(*hint),
+                    )
+                    .child(
+                        ui::inline_link("failed-details-elevate", relaunch_label).on_click(
+                            move |_, _, cx| {
+                                store.update(cx, |store, cx| store.request_elevation(cx));
+                            },
+                        ),
+                    ),
             );
         }
         if failed_count == 0 && protected_count == 0 {
             body = body.child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(no_failures),
             );
@@ -1180,6 +1297,61 @@ fn open_failed_details_dialog(
             .button_props(DialogButtonProps::default().ok_text(ok_text))
             .on_ok(|_, _, _| true)
     });
+}
+
+/// Order failure groups by how actionable the cause is, not alphabetically.
+fn failure_kind_rank(kind: FailureReason) -> usize {
+    match kind {
+        FailureReason::PermissionDenied => 0,
+        FailureReason::Busy => 1,
+        FailureReason::Changed => 2,
+        FailureReason::NotFound => 3,
+        FailureReason::AppOwned => 4,
+        FailureReason::RecoveryArea => 5,
+        FailureReason::UserExcluded => 6,
+        FailureReason::ProtectedLocation => 7,
+        FailureReason::Protected => 8,
+        FailureReason::Other => 9,
+    }
+}
+
+/// Fold path/reason rows into one group per cause, each with the cause's
+/// translated title and hint.
+///
+/// `show_permission_hint` is false when the dialog already shows the single
+/// elevation hint + action: the permission group then keeps its title and
+/// paths but drops a duplicate "restart as administrator" sentence.
+fn group_failure_rows<I>(
+    rows: I,
+    i18n: &I18n,
+    show_permission_hint: bool,
+) -> Vec<(String, String, Vec<(String, String)>)>
+where
+    I: IntoIterator<Item = (FailureReason, String, String)>,
+{
+    let mut groups: Vec<(FailureReason, Vec<(String, String)>)> = Vec::new();
+    for (kind, path, reason) in rows {
+        match groups.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, items)) => items.push((path, reason)),
+            None => groups.push((kind, vec![(path, reason)])),
+        }
+    }
+    groups.sort_by_key(|(kind, _)| failure_kind_rank(*kind));
+    groups
+        .into_iter()
+        .map(|(kind, items)| {
+            let hint = if kind == FailureReason::PermissionDenied && !show_permission_hint {
+                String::new()
+            } else {
+                i18n.cleanup_failure_hint(kind).to_string()
+            };
+            (
+                i18n.cleanup_failure_group_title(kind, items.len()),
+                hint,
+                items,
+            )
+        })
+        .collect()
 }
 
 /// Group skipped scan paths by cause so a large permission wall does not read
@@ -1219,11 +1391,11 @@ fn open_scan_skipped_dialog(
     }
 
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let mut body = v_flex().gap_3();
+        let mut body = v_flex().gap(space::x3());
         if total == 0 {
             body = body.child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(empty_label),
             );
@@ -1241,7 +1413,7 @@ fn open_scan_skipped_dialog(
             for path in entries {
                 body = body.child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(path.clone()),
                 );
@@ -1250,7 +1422,7 @@ fn open_scan_skipped_dialog(
         if let Some(more) = &more_label {
             body = body.child(
                 div()
-                    .text_xs()
+                    .text_size(crate::theme::font_meta())
                     .text_color(colors::text_muted())
                     .child(more.clone()),
             );
@@ -1271,20 +1443,18 @@ fn cleanup_scan_prompt(store: &Entity<AppStore>, i18n: &I18n, cx: &App) -> Div {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_5()
-        .py_12()
+        .gap(space::x5())
+        .py(space::x8())
         .child(
             div()
-                .size(px(72.))
-                .rounded(corner_md())
-                .bg(colors::accent_blue_bg())
+                .size(px(40.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     gpui_kit::component::Icon::new(ui::EMPTY_SCAN)
-                        .with_size(px(36.))
-                        .text_color(colors::accent_blue()),
+                        .with_size(px(40.))
+                        .text_color(colors::text_muted()),
                 ),
         )
         .child(
@@ -1292,17 +1462,11 @@ fn cleanup_scan_prompt(store: &Entity<AppStore>, i18n: &I18n, cx: &App) -> Div {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_2()
+                .gap(space::x2())
+                .child(ui::section_title(i18n.no_scan_results_title()))
                 .child(
                     div()
-                        .text_xl()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors::text_primary())
-                        .child(i18n.no_scan_results_title()),
-                )
-                .child(
-                    div()
-                        .text_base()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(i18n.no_scan_results_hint()),
                 ),
@@ -1336,7 +1500,7 @@ fn clickable_parent_path(
         .id(id)
         .flex_1()
         .min_w_0()
-        .gap_1()
+        .gap(space::x1())
         .items_center()
         .cursor_pointer()
         .on_click(move |_, _, _| {
@@ -1351,13 +1515,10 @@ fn clickable_parent_path(
                 .text_color(colors::text_muted()),
         )
         .child(
-            div()
+            ui::middle_ellipsis_path(label, ui::PATH_TAIL_CHARS)
                 .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(colors::text_muted())
-                .child(label),
+                .text_size(crate::theme::font_body())
+                .text_color(colors::text_secondary()),
         )
 }
 
@@ -1378,7 +1539,7 @@ fn abbreviate_home_path(path: &Path) -> String {
         .unwrap_or(full)
 }
 
-// ── Clean-page filter sidebar ──────────────────────────────────────────────
+// -- Clean-page filter sidebar ----------------------------------------------
 
 fn scope_label(i18n: &I18n, lang: Language, scope: CleanupScope) -> SharedString {
     let bucket = match scope {
@@ -1397,18 +1558,50 @@ fn scope_label(i18n: &I18n, lang: Language, scope: CleanupScope) -> SharedString
 fn filter_group_label(text: impl Into<SharedString>) -> Div {
     div()
         .w_full()
-        .px_2()
-        .pt_3()
-        .pb_1()
-        .text_xs()
+        .px(space::x2())
+        .pt(space::x3())
+        .pb(space::x1())
+        .text_size(crate::theme::font_meta())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_muted())
         .child(text.into())
 }
 
+/// One-line notice: a small accent bar on the left plus tinted background.
+/// Banners used to be full blocks with a large button, which competed with the
+/// page's primary action; a trailing text action is enough.
+fn notice_bar(text: impl Into<SharedString>) -> Div {
+    h_flex()
+        .w_full()
+        .gap(space::x3())
+        .items_center()
+        .pl(space::x3())
+        .pr(space::x2())
+        .py(space::x2())
+        .rounded(corner_sm())
+        .bg(colors::accent_blue_bg())
+        .child(
+            div()
+                .w(px(3.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .rounded(crate::theme::corner_pill())
+                .bg(colors::accent_blue()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::theme::font_meta())
+                .text_color(colors::text_secondary())
+                .child(text.into()),
+        )
+}
+
 /// A single scope row. Counts sit on the right so labels stay scannable, and
-/// the active row gets a tinted surface rather than a different button shape —
-/// the sidebar reads as one list, not eight competing pills.
+/// the active row gets a tinted surface rather than a different button shape,
+/// so the sidebar reads as one list, not eight competing pills.
 fn filter_row(
     scope: CleanupScope,
     label: impl Into<SharedString>,
@@ -1440,8 +1633,8 @@ fn filter_row(
         .id(id)
         .w_full()
         .h(px(34.))
-        .px(px(10.))
-        .gap_2()
+        .px(space::x3())
+        .gap(space::x2())
         .items_center()
         .justify_between()
         .rounded(corner_sm())
@@ -1453,7 +1646,7 @@ fn filter_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_base()
+                .text_size(crate::theme::font_body())
                 .text_color(label_color)
                 .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                 .child(label),
@@ -1461,7 +1654,7 @@ fn filter_row(
         .child(
             div()
                 .flex_shrink_0()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(count_color)
                 .child(count.to_string()),
@@ -1498,130 +1691,84 @@ fn safety_toggle(
 ) -> Div {
     let store = store.clone();
     let handle = scroll_handle.clone();
-    let view_store = store.clone();
-    let view_handle = handle.clone();
 
-    let banner = if safe_only && hidden_count > 0 {
-        let size = format_bytes(hidden_bytes);
-        Some(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(colors::warn_orange())
-                        .child(i18n.safety_hidden_banner(hidden_count, &size)),
-                )
-                .child(
-                    div()
-                        .id("safety-show-hidden")
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors::accent_blue())
-                        .cursor_pointer()
-                        .child(i18n.view_action())
-                        .on_click(move |_, _, cx| {
-                            view_store.update(cx, |s, cx| {
-                                s.safe_only = false;
-                                cx.notify();
-                            });
-                            view_handle.scroll_to_item(0, ScrollStrategy::Top);
-                        }),
-                ),
-        )
+    // The sidebar carries exactly one muted line under this toggle (the
+    // protected-items note, rendered by the caller). Everything else lives in
+    // the switch tooltip: the hidden Caution pool and the "safe only" meaning.
+    let mut tips: Vec<String> = vec![i18n.filter_safe_only_hint().to_string()];
+    if safe_only && hidden_count > 0 {
+        tips.push(i18n.safety_hidden_banner(hidden_count, &format_bytes(hidden_bytes)));
     } else if !safe_only && caution_count > 0 {
-        let size = format_bytes(caution_bytes);
-        Some(
-            div()
-                .w_full()
-                .text_xs()
-                .text_color(colors::text_muted())
-                .child(i18n.safety_included_banner(caution_count, &size)),
-        )
-    } else {
-        None
-    };
+        tips.push(i18n.safety_included_banner(caution_count, &format_bytes(caution_bytes)));
+    }
+    if hidden_count > 0 {
+        tips.push(i18n.filter_protected_hint().to_string());
+    }
+    let switch_tip: SharedString = tips.join(" · ").into();
 
-    ui::soft_card()
-        .p_3()
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_base()
-                        .text_color(colors::text_primary())
-                        .child(i18n.filter_safe_only()),
-                )
-                .child(
-                    Switch::new("cleanup-safe-only")
-                        .checked(safe_only)
-                        .cursor_pointer()
-                        .on_click(move |checked, _, cx| {
-                            let value = *checked;
-                            store.update(cx, |s, cx| {
-                                s.safe_only = value;
-                                cx.notify();
-                            });
-                            handle.scroll_to_item(0, ScrollStrategy::Top);
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .pt_2()
-                .text_xs()
-                .text_color(colors::text_muted())
-                .child(i18n.filter_safe_only_hint()),
-        )
-        .when_some(banner, |card, banner| {
-            card.child(div().pt_2().child(banner))
-        })
+    ui::soft_card().p(space::x3()).child(
+        h_flex()
+            .w_full()
+            .gap(space::x2())
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(crate::theme::font_body())
+                    .text_color(colors::text_primary())
+                    .child(i18n.filter_safe_only()),
+            )
+            .child(
+                Switch::new("cleanup-safe-only")
+                    .checked(safe_only)
+                    .tooltip(switch_tip)
+                    .cursor_pointer()
+                    .on_click(move |checked, _, cx| {
+                        let value = *checked;
+                        store.update(cx, |s, cx| {
+                            s.safe_only = value;
+                            cx.notify();
+                        });
+                        handle.scroll_to_item(0, ScrollStrategy::Top);
+                    }),
+            ),
+    )
 }
 
 /// Protected items are hidden outside expert mode by the scan predicate. Say
-/// so instead of letting "All" quietly mean "all except a few".
+/// so instead of letting "All" quietly mean "all except a few". One muted line:
+/// the way to reveal them lives in the tooltip.
 fn protected_note(i18n: &I18n, count: usize) -> Div {
+    let hint: SharedString = i18n.filter_protected_hint().into();
     v_flex()
-        .px_2()
-        .pt_3()
-        .pb_1()
-        .gap_1()
+        .px(space::x2())
+        .pt(space::x3())
+        .pb(space::x1())
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors::text_secondary())
-                .child(i18n.filter_protected_hidden(count)),
-        )
-        .child(
-            div()
-                .text_xs()
+                .id("cleanup-protected-note")
+                .text_size(crate::theme::font_meta())
                 .text_color(colors::text_muted())
-                .child(i18n.filter_protected_hint()),
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .child(i18n.filter_protected_hidden(count)),
         )
 }
 
 /// Expert mode shows Protected rows, so "All" (16) vs "select all" (15) needs
 /// an explanation right where the counts are.
 fn protected_bulk_note(i18n: &I18n, count: usize) -> Div {
-    v_flex().px_2().pt_3().pb_1().child(
-        div()
-            .text_xs()
-            .text_color(colors::text_muted())
-            .child(i18n.protected_bulk_hint(count)),
-    )
+    v_flex()
+        .px(space::x2())
+        .pt(space::x3())
+        .pb(space::x1())
+        .child(
+            div()
+                .text_size(crate::theme::font_meta())
+                .text_color(colors::text_muted())
+                .child(i18n.protected_bulk_hint(count)),
+        )
 }
 
 fn cleanup_empty_state(
@@ -1638,21 +1785,21 @@ fn cleanup_empty_state(
     };
     v_flex()
         .items_center()
-        .gap_4()
-        .child(ui::empty_state(ui::EMPTY_SCAN, title, hint))
+        .gap(space::x4())
+        .child(ui::empty_state_hint(ui::EMPTY_SCAN, title, hint))
         .when(has_filters, |col| {
             let store = store.clone();
             col.child(
                 div()
                     .id("cleanup-reset-empty")
-                    .px(px(16.))
-                    .py(px(8.))
+                    .px(space::x4())
+                    .py(space::x2())
                     .rounded(corner_sm())
                     .border_1()
                     .border_color(colors::border())
                     .bg(colors::bg_card())
-                    .text_base()
-                    .text_color(colors::accent_blue())
+                    .text_size(crate::theme::font_body())
+                    .text_color(colors::accent_text())
                     .cursor_pointer()
                     .child(i18n.filter_reset_filters())
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1665,6 +1812,11 @@ fn cleanup_empty_state(
 /// Shared confirmation for both cleanup entry points. `all` selects the
 /// explicit "clean everything checked" action; the primary CTA always passes
 /// `false` so it only ever removes rows visible in the current view.
+///
+/// The running-app hint needs a process snapshot, so the dialog opens one hop
+/// later than the click: `open_alert_dialog`'s builder runs once per open and
+/// the body cannot be updated afterwards, so the snapshot has to be in hand
+/// before the body is built. Enumeration stays off the UI thread.
 fn open_cleanup_confirmation(
     window: &mut Window,
     cx: &mut App,
@@ -1673,34 +1825,125 @@ fn open_cleanup_confirmation(
     bytes: u64,
     all: bool,
 ) {
+    let window_handle = window.window_handle();
+    let store_for_dialog = store.clone();
+    store.update(cx, |_, cx| {
+        cx.spawn(async move |_, cx| {
+            let names = cx
+                .background_spawn(async {
+                    // One snapshot, taken now. `ProcessEnumerator::new()` is two
+                    // full refreshes; the list call is the cheapest way to get
+                    // names out of the public API.
+                    ProcessEnumerator::new()
+                        .list(ProcessSort::Name)
+                        .into_iter()
+                        .map(|process| process.name)
+                        .collect::<Vec<String>>()
+                })
+                .await;
+            let running = running_apps_in(&names);
+            let _ = window_handle.update(cx, move |_, window, cx| {
+                open_cleanup_dialog(window, cx, store_for_dialog, count, bytes, all, running);
+            });
+        })
+        .detach();
+    });
+}
+
+fn open_cleanup_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    store: Entity<AppStore>,
+    count: usize,
+    bytes: u64,
+    all: bool,
+    running: Vec<RunningApp>,
+) {
+    const MAX_IMPACT_NOTES: usize = 4;
+
     let i18n = store.read(cx).i18n();
+    let lang = store.read(cx).language();
     let settings = store.read(cx).settings.clone();
-    let dry_run = settings.dry_run;
     let soft_delete = settings.soft_delete;
     let days = settings.soft_delete_days;
-    let ok_text = if dry_run {
-        i18n.cleanup_ok_dry_run()
-    } else if soft_delete {
+    let ok_text = if soft_delete {
         i18n.cleanup_ok_soft()
     } else {
         i18n.cleanup_ok_permanent()
     };
-    let ok_variant = if !dry_run && !soft_delete {
+    let ok_variant = if !soft_delete {
         ButtonVariant::Danger
     } else {
         ButtonVariant::Primary
     };
+    let body_text = if all {
+        i18n.confirm_cleanup_all_body(count, bytes, soft_delete, days)
+    } else {
+        i18n.confirm_cleanup_body(count, bytes, soft_delete, days)
+    };
+    let mut impacts: Vec<&'static str> = Vec::new();
+    for description in store.read(cx).cleanup_impact_descriptions(all) {
+        if let Some(text) = i18n::rule_impact_label(lang, description) {
+            if !impacts.contains(&text) {
+                impacts.push(text);
+            }
+        }
+    }
+    let shown_impacts: Vec<&'static str> = impacts.iter().copied().take(MAX_IMPACT_NOTES).collect();
+    let more_impacts = impacts.len().saturating_sub(MAX_IMPACT_NOTES);
+    let more_label = (more_impacts > 0).then(|| i18n.more_impact_notes(more_impacts));
+    let impact_label = i18n.detail_rule_impact();
+    // One line, only when a known app was actually found: naming it is the
+    // actionable part, and "nothing detected" would be noise. Without Restart
+    // Manager / lsof we cannot say which file is held, so the sentence stays at
+    // "files it holds" and never doubles as a failure reason.
+    let running_hint = running
+        .first()
+        .map(|app| i18n.cleanup_running_apps_hint(app.display_name(), running.len()));
     window.open_alert_dialog(cx, move |alert, _, _| {
         // The dialog builder is an `Fn` (it may run on every open), so the
         // entity has to be cloned inside it before moving into `on_ok`.
         let confirm_store = store.clone();
+        let mut body = v_flex()
+            .gap(space::x3())
+            .child(div().child(body_text.clone()));
+        if let Some(hint) = &running_hint {
+            body = body.child(
+                div()
+                    .text_size(crate::theme::font_meta())
+                    .text_color(colors::text_muted())
+                    .child(hint.clone()),
+            );
+        }
+        if !shown_impacts.is_empty() {
+            let mut notes = v_flex().gap(space::x1()).child(
+                div()
+                    .text_size(crate::theme::font_meta())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors::text_muted())
+                    .child(impact_label),
+            );
+            for note in &shown_impacts {
+                notes = notes.child(
+                    div()
+                        .text_size(crate::theme::font_meta())
+                        .text_color(colors::text_secondary())
+                        .child(*note),
+                );
+            }
+            if let Some(more) = &more_label {
+                notes = notes.child(
+                    div()
+                        .text_size(crate::theme::font_meta())
+                        .text_color(colors::text_muted())
+                        .child(more.clone()),
+                );
+            }
+            body = body.child(notes);
+        }
         alert
             .title(i18n.confirm_cleanup_title())
-            .child(if all {
-                i18n.confirm_cleanup_all_body(count, bytes, dry_run, soft_delete, days)
-            } else {
-                i18n.confirm_cleanup_body(count, bytes, dry_run, soft_delete, days)
-            })
+            .child(body)
             // `button_props` must precede `on_ok` (gpui-kit resets callbacks).
             .button_props(
                 DialogButtonProps::default()

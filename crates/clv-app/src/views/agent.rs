@@ -1,17 +1,18 @@
 use crate::app::state::{AppPage, AppStore};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::colors;
+use crate::theme::{colors, space};
 use crate::ui::SearchInput;
 use clv_core::{AgentProject, RiskLevel, agent_reason_matches_query, format_agent_reason};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{ScrollStrategy, UniformListScrollHandle};
 use std::sync::Arc;
 
 /// Virtualized row slot — card body + gap between rows.
-const AGENT_ROW_H: f32 = 104.;
-const AGENT_CARD_H: f32 = 92.;
+const AGENT_ROW_H: f32 = AGENT_CARD_H;
+const AGENT_CARD_H: f32 = 60.;
 
 pub struct AgentView {
     store: Entity<AppStore>,
@@ -93,7 +94,6 @@ impl AgentView {
         lang: clv_core::Language,
         store: Entity<AppStore>,
         scanning: bool,
-        cx: &mut Context<Self>,
     ) -> Div {
         let stacks: String = project
             .stacks
@@ -115,18 +115,27 @@ impl AgentView {
         let clean_id = eid(format!("agent-clean-{}", project.name));
         let open_id = eid(format!("agent-open-{}", project.name));
         let row_id = eid(format!("agent-row-{}", project.path.display()));
+        // The detection reason left the row: it repeated itself on every row
+        // ("marker folder + unused"), so the list now shows only name, stack,
+        // idle days and size. The full sentence stays on the row tooltip.
+        let reason = format_agent_reason(lang, &project.reason_parts);
 
         div()
             .w_full()
             .h(px(AGENT_ROW_H))
-            .pb_3()
             .child(
                 ui::ctx_menu(
-                    ui::soft_card()
+                    div()
                         .id(row_id)
                         .w_full()
                         .h(px(AGENT_CARD_H))
-                        .px_4(),
+                        .px(space::x4())
+                        .bg(colors::bg_card())
+                        .border_b_1()
+                        .border_color(colors::border())
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(reason.clone()).build(window, cx)
+                        }),
                     &path,
                     i18n,
                 )
@@ -135,45 +144,39 @@ impl AgentView {
                             .size_full()
                             .justify_between()
                             .items_center()
-                            .gap_4()
+                            .gap(space::x4())
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(space::x1())
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(crate::theme::font_body())
                                             .text_color(colors::text_primary())
                                             .truncate()
                                             .child(project.name.clone()),
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2()
-                                            .child(ui::risk_badge(risk, lang))
+                                            .gap(space::x2())
+                                            .child(ui::risk_text(risk, lang))
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(crate::theme::font_meta())
                                                     .text_color(colors::text_muted())
                                                     .truncate()
                                                     .child(stacks),
                                             )
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(crate::theme::font_meta())
                                                     .text_color(colors::text_muted())
                                                     .child(inactive),
                                             ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors::text_secondary())
-                                            .truncate()
-                                            .child(format_agent_reason(lang, &project.reason_parts)),
                                     ),
                             )
                             .child(
@@ -182,25 +185,22 @@ impl AgentView {
                                     .flex()
                                     .flex_col()
                                     .items_end()
-                                    .gap_2()
+                                    .gap(space::x2())
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_size(crate::theme::font_body())
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::accent_blue())
+                                            .text_color(colors::text_primary())
                                             .child(project.size_human()),
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_2()
+                                            .gap(space::x2())
                                             .child(ui::open_path_button(open_id, &path, i18n))
                                             .child(
-                                                ui::action_button(
+                                                ui::text_action(
                                                     clean_id,
                                                     i18n.review_in_cleanup(),
-                                                    Some(ui::ACTION_CLEAN),
-                                                    true,
-                                                    cx,
                                                 )
                                                 .disabled(scanning)
                                                 .on_click({
@@ -306,27 +306,27 @@ impl Render for AgentView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_6()
-                    .pt_6()
-                    .pb_4()
+                    .px(space::x6())
+                    .pt(space::x6())
+                    .pb(space::x4())
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .child(ui::page_banner(
+                    .gap(space::x4())
+                    .child(ui::page_header(
                         i18n.agent_page_title(),
-                        if searching {
-                            i18n.agent_projects_found(count, total)
-                        } else if total > 0 {
-                            i18n.agent_projects_total(total)
-                        } else {
-                            i18n.agent_page_subtitle_default().to_string()
-                        },
+                        (total > 0).then(|| {
+                            if searching {
+                                i18n.agent_projects_found(count, total)
+                            } else {
+                                i18n.agent_projects_total(total)
+                            }
+                        }),
                     ))
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .gap_4()
+                            .gap(space::x4())
                             .child(div().w(px(280.)).child(ui::search_field(&search_input)))
                             .child(
                                 ui::action_button(
@@ -357,8 +357,8 @@ impl Render for AgentView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .px_6()
-                    .pb_6()
+                    .px(space::x6())
+                    .pb(space::x6())
                     .when(total == 0 && scanning, |this| {
                         this.flex()
                             .items_center()
@@ -388,12 +388,12 @@ impl Render for AgentView {
                         this.flex()
                             .items_center()
                             .justify_center()
-                            .child(ui::empty_state(ui::EMPTY_AGENT, title, hint))
+                            .child(ui::empty_state_hint(ui::EMPTY_AGENT, title, hint))
                     })
                     .when(total > 0 && count == 0, |this| {
                         this.flex().items_center().justify_center().child(
                             div()
-                                .text_base()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_muted())
                                 .child(i18n.no_matching_projects()),
                         )
@@ -405,7 +405,7 @@ impl Render for AgentView {
                             count,
                             scroll_handle,
                             cx,
-                            move |this, visible_range, _window, cx| {
+                            move |this, visible_range, _window, _cx| {
                                 visible_range
                                     .filter_map(|ix| {
                                         projects.get(ix).map(|project| {
@@ -415,7 +415,6 @@ impl Render for AgentView {
                                                 lang,
                                                 store.clone(),
                                                 scanning,
-                                                cx,
                                             )
                                         })
                                     })

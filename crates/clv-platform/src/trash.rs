@@ -76,8 +76,8 @@ fn unavailable(label: &str, reason: TrashUnavailableReason) -> TrashUnavailable 
     }
 }
 
-/// Create the area when asked. Without `create` (a dry run) nothing touches
-/// disk: a missing area is still a plausible destination.
+/// Create the area when asked. With `create == false` nothing touches disk: a
+/// missing area still counts as a plausible destination.
 fn ensure_dir(path: &Path, create: bool, label: &str) -> Result<(), TrashUnavailable> {
     if path.is_dir() || !create {
         return Ok(());

@@ -3,7 +3,7 @@
 use crate::app::state::AppStore;
 use crate::i18n::I18n;
 use crate::prelude::*;
-use crate::theme::{colors, corner, corner_md, corner_sm};
+use crate::theme::{colors, corner, corner_md, corner_pill, corner_sm, space};
 use crate::ui::icons::*;
 use gpui_kit::component::{Icon, IconName, progress::Progress};
 use gpui_kit::{
@@ -59,6 +59,8 @@ fn glow_orb(size: f32, color: Hsla, top: f32, right: f32) -> Div {
         .rounded_full()
         .bg(color.opacity(0.22))
 }
+
+// ── Hero orbs ────────────────────────────────────────────────────────────────
 
 /// Quick fly-in at mount, then the orbs settle into a slow breathing loop.
 const HERO_ORB_ENTRANCE: Duration = Duration::from_millis(1_440);
@@ -175,16 +177,16 @@ fn hero_orb(
 }
 
 pub fn glass_card() -> Div {
-    let card = div()
-        .rounded(corner())
-        .border_1()
-        .border_color(colors::glass_border())
-        .bg(colors::glass_bg());
-    if colors::is_light() {
-        card.shadow_md()
-    } else {
-        card.shadow_lg()
-    }
+    // Elevation level 1: hairline + (dark only) a soft shadow. Light skins
+    // never stack a medium drop shadow on a light surface — depth there comes
+    // from the surface ladder, not from shadow.
+    crate::theme::elevation::card(
+        div()
+            .rounded(corner())
+            .border_1()
+            .border_color(colors::glass_border())
+            .bg(colors::glass_bg()),
+    )
 }
 
 pub fn soft_card() -> Div {
@@ -291,71 +293,62 @@ pub fn health_ring(
         .flex()
         .flex_col()
         .items_center()
-        .gap_3()
+        .gap(space::x2())
         .child(
+            // Single ring, sized as the hero's anchor: a 168px dial with a 6px
+            // arc reads as a gauge at a glance; earlier 112px / 2px looked like
+            // a badge. One circle, not a halo stack.
             div()
-                .relative()
-                .size(px(156.))
-                .child(
-                    div()
-                        .absolute()
-                        .inset(px(-4.))
-                        .rounded_full()
-                        .bg(ring_color.opacity(0.12)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded_full()
-                        .border_4()
-                        .border_color(ring_color.opacity(0.35)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset(px(8.))
-                        .rounded_full()
-                        .bg(colors::ring_center_bg())
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .when(scanning, |el| {
-                            el.child(crate::ui::loading_spinner(40., colors::accent_cyan()))
-                        })
-                        .when(!scanning, |el| {
-                            el.child(
-                                div()
-                                    .text_2xl()
-                                    .text_size(px(44.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if score > 0 {
-                                        ring_color
-                                    } else {
-                                        colors::text_muted()
-                                    })
-                                    .child(if score > 0 {
-                                        score.to_string()
-                                    } else {
-                                        "—".into()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors::text_muted())
-                                    .child(i18n.health_score_label()),
-                            )
-                        }),
-                ),
+                .size(px(168.))
+                .rounded_full()
+                .border(px(6.))
+                .border_color(ring_color.opacity(0.8))
+                .bg(colors::ring_center_bg())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(space::hairline())
+                .when(scanning, |el| {
+                    el.child(crate::ui::loading_spinner(44., colors::accent_cyan()))
+                })
+                .when(!scanning, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(56.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if score > 0 {
+                                ring_color
+                            } else {
+                                colors::text_muted()
+                            })
+                            .child(if score > 0 {
+                                score.to_string()
+                            } else {
+                                "—".into()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::font_meta())
+                            .text_color(colors::text_muted())
+                            .child(i18n.health_score_label()),
+                    )
+                }),
         )
         .child(
+            // The status used to hang under the ring as loose text, which read
+            // as a stray annotation. As a capsule it belongs to the gauge.
             div()
-                .text_base()
+                .px(space::x3())
+                .py(space::hairline())
+                .rounded(corner_pill())
+                .border_1()
+                .border_color(colors::border())
+                .bg(colors::bg_card())
+                .text_size(crate::theme::font_meta())
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(colors::text_primary())
+                .text_color(colors::text_secondary())
                 .child(status),
         )
 }
@@ -385,6 +378,14 @@ pub fn hero_banner(
     let guard: SharedString = guard.into();
     let subtitle: SharedString = subtitle.into();
 
+    // The call site's subtitle is the last-scan sentence while idle — exactly
+    // what the guard capsule already says — and the scan hint while a scan is
+    // running. Idle therefore renders one sentence (the capsule) and the button
+    // row stays at two buttons plus the inline reclaim summary; the scan hint
+    // only exists while a scan is actually running, where it rides the
+    // subtitle line.
+    let show_subtitle = subtitle != guard;
+
     div()
         .w_full()
         .rounded(corner())
@@ -392,12 +393,15 @@ pub fn hero_banner(
         .overflow_hidden()
         .bg(hero_gradient())
         .shadow_lg()
+        // Decorative orbs sit behind the content child (paint order = tree
+        // order) at low opacity and in the corners, so they never compete with
+        // the title or the summary text in any theme.
         .child(hero_orb(
             "hero-orb-cyan",
-            200.,
-            colors::accent_cyan().opacity(0.22),
+            260.,
+            colors::accent_cyan().opacity(0.18),
             OrbCorner::TopRight,
-            (-50., -30.),
+            (-125., -39.),
             HERO_ORB_ENTRANCE,
             (120., -96.),
             Duration::from_millis(18_000),
@@ -406,10 +410,10 @@ pub fn hero_banner(
         ))
         .child(hero_orb(
             "hero-orb-violet",
-            140.,
-            colors::from_hex(0xa78bfa).opacity(0.22),
+            180.,
+            colors::from_hex(0xa78bfa).opacity(0.16),
             OrbCorner::TopRight,
-            (30., 60.),
+            (10., 77.),
             HERO_ORB_ENTRANCE + Duration::from_millis(224),
             (76., -76.),
             Duration::from_millis(22_000),
@@ -418,10 +422,10 @@ pub fn hero_banner(
         ))
         .child(hero_orb(
             "hero-orb-blue",
-            100.,
-            colors::accent_blue().opacity(0.16),
+            130.,
+            colors::accent_blue().opacity(0.12),
             OrbCorner::BottomLeft,
-            (-20., -30.),
+            (-26., -39.),
             HERO_ORB_ENTRANCE + Duration::from_millis(448),
             (-88., 78.),
             Duration::from_millis(20_000),
@@ -429,24 +433,31 @@ pub fn hero_banner(
             (6., -4.),
         ))
         .child(
-            div().px_8().py_7().child(
+            // Roomier than before: a taller banner with a wider gutter reads as
+            // "atmospheric" instead of a flat strip, and the 40px gap keeps the
+            // ring and the copy from touching at the 1024px minimum width.
+            div().px(space::x8()).py(space::x8()).child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .gap_10()
+                    .gap(space::x8())
                     .flex_wrap()
                     .child(health_ring(score, status, accent, scanning, i18n))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_5()
+                            .gap(space::x5())
                             .child(
+                                // Guard capsule: the one status sentence, as a
+                                // pill that hugs its content rather than a band.
                                 div()
+                                    .self_start()
                                     .text_sm()
-                                    .px(px(12.))
-                                    .py(px(4.))
+                                    .px(space::x3())
+                                    .py(space::x1())
                                     .rounded(corner_sm())
                                     .bg(colors::accent_blue_bg())
                                     .text_color(colors::accent_blue())
@@ -454,20 +465,22 @@ pub fn hero_banner(
                             )
                             .child(
                                 div()
-                                    .text_2xl()
+                                    .text_3xl()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors::text_primary())
                                     .child(i18n.hero_title()),
                             )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .text_color(colors::accent_blue().opacity(0.75))
-                                    .child(subtitle.clone()),
-                            )
+                            .when(show_subtitle, |el| {
+                                el.child(
+                                    div()
+                                        .text_base()
+                                        .text_color(colors::text_secondary())
+                                        .child(subtitle.clone()),
+                                )
+                            })
                             .child(
                                 h_flex()
-                                    .gap_3()
+                                    .gap(space::x3())
                                     .items_center()
                                     .flex_wrap()
                                     .child(
@@ -495,16 +508,10 @@ pub fn hero_banner(
                                         row.child(
                                             div()
                                                 .text_sm()
-                                                .text_color(colors::accent_blue().opacity(0.9))
+                                                .text_color(colors::text_secondary())
                                                 .child(summary),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(colors::accent_blue().opacity(0.85))
-                                            .child(i18n.hero_scan_hint()),
-                                    ),
+                                    }),
                             ),
                     ),
             ),
@@ -538,55 +545,57 @@ pub fn quick_tile(
         .id(id)
         .flex_1()
         .min_w(px(160.))
-        .min_h(px(88.))
-        .p_4()
+        // Fixed floor so a tile without a hint (large files, startup) is not
+        // shorter than its siblings — five tiles sit on one row.
+        .min_h(px(96.))
+        .p(space::x4())
         .rounded(corner())
         .border_1()
-        .border_color(colors::glass_border())
+        .border_color(colors::border())
         .bg(colors::glass_bg_soft())
         .cursor_pointer()
-        .shadow_md()
         .track_focus(focus)
         .focus(|s| s.border_color(colors::accent_blue()))
         .on_click(on_click)
         .hover(|s| {
             s.bg(colors::glass_bg_hover())
                 .border_color(tint.opacity(0.4))
-                .shadow_lg()
         })
         .active(|s| {
             s.bg(colors::glass_bg_active())
                 .border_color(tint.opacity(0.55))
-                .shadow_sm()
         })
         .child(
-            h_flex().h_full().gap_3().child(
+            h_flex().h_full().gap(space::x3()).child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(space::hairline())
+                    .min_w_0()
                     .child(
                         div()
-                            .text_sm()
-                            .line_height(px(18.))
+                            .text_size(crate::theme::font_meta())
+                            .line_height(px(16.))
                             .text_color(colors::text_muted())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xl()
-                            .line_height(px(26.))
-                            .font_weight(FontWeight::BOLD)
+                            .text_size(crate::theme::font_display())
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_primary())
                             .child(value),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .line_height(px(18.))
-                            .text_color(colors::text_secondary())
-                            .child(hint),
-                    ),
+                    .when(!hint.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(crate::theme::font_meta())
+                                .line_height(px(16.))
+                                .text_color(colors::text_secondary())
+                                .child(hint),
+                        )
+                    }),
             ),
         )
 }
@@ -595,20 +604,20 @@ pub fn metric_bar(label: &str, value_pct: f32, color: Hsla) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(space::x2())
         .child(
             h_flex()
                 .justify_between()
                 .child(
                     div()
-                        .text_base()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(label.to_string()),
                 )
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(crate::theme::font_title())
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(format!("{value_pct:.0}%")),
                 ),
@@ -638,10 +647,10 @@ pub fn segmented_metric_bar(
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(space::x2())
         .child(
             h_flex()
-                .gap_4()
+                .gap(space::x4())
                 .flex_wrap()
                 .child(legend_dot(safe_label, colors::safe_green()))
                 .child(legend_dot(caution_label, colors::warn_orange())),
@@ -671,12 +680,12 @@ pub fn segmented_metric_bar(
 
 fn legend_dot(label: String, color: Hsla) -> Div {
     h_flex()
-        .gap_2()
+        .gap(space::x2())
         .items_center()
         .child(div().size(px(8.)).rounded_full().bg(color))
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(label),
         )
@@ -685,7 +694,6 @@ fn legend_dot(label: String, color: Hsla) -> Div {
 // ── Vertical icon navigation ─────────────────────────────────────────────────
 
 const NAV_ITEM_WIDTH: f32 = 72.;
-const NAV_ICON_BOX: f32 = 36.;
 
 pub fn nav_icon(
     id: &'static str,
@@ -704,41 +712,38 @@ pub fn nav_icon(
     } else {
         colors::text_muted()
     };
-    let label_color = if active || is_hovered {
-        colors::accent_blue()
-    } else {
-        colors::text_muted()
-    };
-    let icon_box_bg = if active {
-        colors::accent_blue_bg()
-    } else if is_hovered {
-        colors::accent_blue_bg_hover().opacity(0.55)
-    } else {
-        Hsla::transparent_black()
-    };
     let icon = icon.into().with_size(px(24.)).text_color(icon_color);
 
     div()
         .id(id)
+        .relative()
         .w(px(NAV_ITEM_WIDTH))
-        .min_h(px(60.))
-        .py(px(6.))
+        .min_h(px(56.))
+        .py(space::x2())
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(2.))
+        .gap(space::x1())
         .cursor_pointer()
-        .rounded(corner_md())
+        // A square tile, not a capsule: hover and the selected state both fill
+        // the whole 72px item. The selected fill is the indicator now, so the
+        // old 3x18px accent bar on the left edge is gone — two markers for one
+        // state read as noise.
+        .rounded(crate::theme::corner_sm())
         .track_focus(&focus)
-        // Focus is expressed with the same soft rounded tint as the brand
-        // mark — the generic focus_ring drew a hard outline around the whole
-        // item, which read as a selection border rather than a state change.
         .focus(|style| style.bg(colors::accent_blue_bg().opacity(0.7)))
         .on_click(on_click)
+        .when(active, |el| el.bg(colors::accent_blue_bg()))
         .when(!active, |el| {
-            el.hover(|s| s.bg(colors::accent_blue_bg_hover().opacity(0.25)))
-                .active(|s| s.bg(colors::accent_blue_bg_pressed().opacity(0.45)))
+            // Hover is the same accent fill as selection, only weaker: a single
+            // rule that stays monotonic in both themes. The dedicated hover
+            // token cannot do that — in the light palettes it is a neutral
+            // #f0f0f0 that vanishes on the light rail, and in the dark ones it
+            // is *brighter* than the selected fill (#1a4360 vs #113247), which
+            // would make a hovered row outshine the active one.
+            el.hover(|s| s.bg(colors::accent_blue_bg().opacity(0.5)))
+                .active(|s| s.bg(colors::accent_blue_bg().opacity(0.75)))
         })
         .on_hover({
             let hovered = hovered.clone();
@@ -746,38 +751,29 @@ pub fn nav_icon(
                 hovered.update(cx, |state, _| *state = h);
             }
         })
-        .child(
-            div()
-                .size(px(NAV_ICON_BOX))
-                .flex_shrink_0()
-                .rounded(corner_md())
-                .bg(icon_box_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon),
-        )
+        .child(icon)
         .child(
             div()
                 .w_full()
                 .text_center()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .line_height(px(16.))
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(label_color)
+                .text_color(if active {
+                    colors::accent_text()
+                } else {
+                    colors::text_muted()
+                })
                 .child(label),
         )
 }
 
 pub fn brand_logo(size: f32) -> impl IntoElement {
-    img(ICON_APP_LOGO)
-        .size(px(size))
-        .rounded(corner_md())
-        .shadow_lg()
+    img(ICON_APP_LOGO).size(px(size)).rounded(corner_md())
 }
 
 /// Sidebar brand mark. Clicking it opens the product site in the default browser.
@@ -790,68 +786,53 @@ pub fn sidebar_logo(
     div()
         .id("sidebar-logo")
         .w_full()
-        .py_4()
+        .py(space::x4())
         .flex()
         .flex_col()
         .items_center()
         .cursor_pointer()
-        .rounded(corner_md())
+        // Same radius as the nav tiles below it: the logo is the first item in
+        // the same column, so its hover / focus base must not be a different
+        // shape.
+        .rounded(crate::theme::corner_sm())
         .track_focus(&focus)
         // The generic focus_ring draws a hard 1px rectangle around this whole
         // wide block — it reads as a file-selection outline. A soft rounded
         // tint keeps keyboard focus visible while matching the nav items.
         .focus(|style| style.bg(colors::accent_blue_bg().opacity(0.7)))
-        .hover(|style| style.bg(colors::accent_blue_bg_hover().opacity(0.35)))
-        .active(|style| style.bg(colors::accent_blue_bg_pressed().opacity(0.5)))
+        .hover(|style| style.bg(colors::accent_blue_bg().opacity(0.5)))
+        .active(|style| style.bg(colors::accent_blue_bg().opacity(0.75)))
         .on_click(on_click)
         .child(brand_logo(48.))
 }
 
+/// Page heading used by the older view modules — delegates to
+/// [`crate::ui::page_header`] so there is exactly one header component.
 pub fn page_banner(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
-    // Plain title + subtitle stack — the previous 4px accent bar on the left
-    // looked stylised/cheap against the minimalist palette.
-    div()
-        .w_full()
-        .mb_5()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(colors::text_primary())
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_base()
-                .text_color(colors::text_secondary())
-                .child(subtitle.into()),
-        )
+    crate::ui::page_header(title, Some(subtitle.into())).mb(space::x4())
 }
 
 pub fn empty_state_loading(title: impl Into<SharedString>, hint: impl Into<SharedString>) -> Div {
     glass_card()
-        .p_12()
+        .p(space::x5())
         .flex()
         .flex_col()
         .items_center()
-        .gap_4()
+        .gap(space::x3())
         .child(crate::ui::loading_spinner(
-            48.,
+            28.,
             colors::accent_cyan().opacity(0.85),
         ))
         .child(
             div()
-                .text_lg()
+                .text_size(crate::theme::font_title())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors::text_secondary())
                 .child(title.into()),
         )
         .child(
             div()
-                .text_base()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_muted())
                 .child(hint.into()),
         )
@@ -860,32 +841,35 @@ pub fn empty_state_loading(title: impl Into<SharedString>, hint: impl Into<Share
 pub fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
-    hint: impl Into<SharedString>,
+    hint: Option<SharedString>,
 ) -> Div {
-    glass_card()
-        .p_12()
+    let mut state = glass_card()
+        .p(space::x5())
         .flex()
         .flex_col()
         .items_center()
-        .gap_4()
+        .gap(space::x3())
         .child(
             Icon::new(icon)
-                .with_size(px(48.))
-                .text_color(colors::accent_cyan().opacity(0.85)),
+                .with_size(px(40.))
+                .text_color(colors::text_muted()),
         )
         .child(
             div()
-                .text_lg()
+                .text_size(crate::theme::font_title())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors::text_secondary())
                 .child(title.into()),
-        )
-        .child(
+        );
+    if let Some(hint) = hint {
+        state = state.child(
             div()
-                .text_base()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_muted())
-                .child(hint.into()),
-        )
+                .child(hint),
+        );
+    }
+    state
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -900,24 +884,24 @@ fn inline_progress_bar(
     cx: &App,
 ) -> Div {
     glass_card()
-        .mb_4()
-        .p_4()
+        .mb(space::x4())
+        .p(space::x4())
         .border_color(accent.opacity(0.35))
         .child(
             v_flex()
-                .gap_3()
+                .gap(space::x3())
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::x2())
                                 .items_center()
                                 .child(crate::ui::loading_spinner(18., accent))
                                 .child(
                                     div()
-                                        .text_base()
+                                        .text_size(crate::theme::font_body())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors::text_primary())
                                         .child(title.into()),
@@ -937,7 +921,7 @@ fn inline_progress_bar(
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(detail.into()),
                 ),

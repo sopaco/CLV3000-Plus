@@ -1,3 +1,4 @@
+mod exclusions;
 mod global_rules;
 mod markers;
 mod project_rules;
@@ -10,6 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub use crate::paths::resolve_global_path;
+pub use exclusions::{ExcludePath, ExcludeScope, covered, normalize_excludes, paths_for_scope};
 pub use global_rules::global_cache_rules;
 pub use markers::{agent_marker_files, agent_name_patterns, project_marker_files};
 pub use project_rules::project_rules;
@@ -118,9 +120,10 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     #[serde(default)]
     pub schema_version: u32,
-    /// Directory prefixes the scanner must never descend into.
+    /// Directory prefixes the scanner must never offer, per consumer. A legacy
+    /// plain string reads as "all scopes"; see [`ExcludePath`].
     #[serde(default)]
-    pub exclude_paths: Vec<PathBuf>,
+    pub exclude_paths: Vec<ExcludePath>,
     /// Stable rule ids (`R###`) the user disabled.
     #[serde(default)]
     pub disabled_rule_ids: Vec<String>,
@@ -136,9 +139,6 @@ pub struct AppSettings {
     /// Maximum number of large files kept in a scan report.
     #[serde(default = "default_large_file_max_count")]
     pub large_file_max_count: usize,
-    /// Report what a cleanup would remove without touching the filesystem.
-    #[serde(default)]
-    pub dry_run: bool,
 }
 
 fn default_large_file_threshold_mb() -> u64 {
@@ -195,9 +195,24 @@ impl Default for AppSettings {
             max_scan_depth: default_max_scan_depth(),
             large_file_threshold_mb: default_large_file_threshold_mb(),
             large_file_max_count: default_large_file_max_count(),
-            dry_run: false,
         }
     }
+}
+
+/// How the space-analysis page draws the folder it is looking at. Persisted in
+/// `ui_session.json` (not settings) because it is a view choice, not a
+/// preference: a corrupt session can reset it without touching scan roots.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisViewMode {
+    /// The measured list with shares, selection and delete. Still the only
+    /// place with destructive actions, so it stays one click away from the
+    /// graphic.
+    List,
+    /// Squarified treemap of the same children; drill-only, no deletion.
+    /// Default: someone who has never chosen sees the graphic first.
+    #[default]
+    Graphic,
 }
 
 /// Transient UI context (selection, filters, page) that survives a restart.
@@ -217,22 +232,40 @@ pub struct UiSession {
     pub search_query: String,
     #[serde(default)]
     pub page_index: usize,
+    #[serde(default)]
+    pub analysis_view: AnalysisViewMode,
+    /// Whether the user ever picked a mode. A whole-session snapshot writes
+    /// every field, so `analysis_view` alone cannot distinguish "chose list"
+    /// from "was the default when the file was written"; without this flag a
+    /// stored `list` would silently outrank the graphic default.
+    #[serde(default)]
+    pub analysis_view_chosen: bool,
+}
+
+impl UiSession {
+    /// The mode the analysis page should open in. Only an explicit choice
+    /// outranks the default; a session written before this flag existed reads
+    /// as "never chose", so it starts on the graphic.
+    pub fn effective_analysis_view(&self) -> AnalysisViewMode {
+        if self.analysis_view_chosen {
+            self.analysis_view
+        } else {
+            AnalysisViewMode::Graphic
+        }
+    }
 }
 
 pub fn settings_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.config_dir().join("settings.json"))
+    crate::paths::app_config_dir().map(|dir| dir.join("settings.json"))
 }
 
 fn ui_session_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.config_dir().join("ui_session.json"))
+    crate::paths::app_config_dir().map(|dir| dir.join("ui_session.json"))
 }
 
 /// Crash logs, release logs and diagnostics exports live here.
 pub fn diagnostics_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.data_local_dir().join("diagnostics"))
+    crate::paths::app_data_dir().map(|dir| dir.join("diagnostics"))
 }
 
 pub fn load_settings() -> AppSettings {
@@ -244,7 +277,12 @@ pub fn load_settings() -> AppSettings {
     };
     match serde_json::from_str::<AppSettings>(&contents) {
         Ok(mut settings) => {
-            if migrate_settings(&mut settings) {
+            let migrated = migrate_settings(&mut settings);
+            // A pre-scope file stores bare strings; deserializing already gives
+            // them all three scopes, so only the raw shape can tell that the
+            // file should be rewritten as objects.
+            if normalize_settings(&mut settings) || migrated || excludes_use_legacy_shape(&contents)
+            {
                 let _ = save_settings(&settings);
             }
             settings
@@ -296,10 +334,28 @@ fn migrate_settings(settings: &mut AppSettings) -> bool {
         settings.large_file_max_count = default_large_file_max_count();
     }
     settings.large_file_max_count = settings.large_file_max_count.clamp(10, 1000);
-    settings
-        .exclude_paths
-        .retain(|path| !path.as_os_str().is_empty());
     true
+}
+
+/// Drop empty entries, union repeated paths and keep every scope list in the
+/// order the UI renders. Runs on every load (not only on a schema bump) so a
+/// hand-edited or partially-written file still resolves to one shape, and
+/// reports whether the file on disk should be rewritten.
+/// True when `exclude_paths` in the raw file still uses the pre-scope shape
+/// (an array of bare strings). Such a file must be rewritten so the next read
+/// stores explicit scopes, without a schema-version bump.
+fn excludes_use_legacy_shape(contents: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(contents)
+        .ok()
+        .and_then(|value| value.get("exclude_paths").cloned())
+        .and_then(|value| value.as_array().cloned())
+        .is_some_and(|items| items.iter().any(serde_json::Value::is_string))
+}
+
+fn normalize_settings(settings: &mut AppSettings) -> bool {
+    let before = settings.exclude_paths.clone();
+    settings.exclude_paths = normalize_excludes(std::mem::take(&mut settings.exclude_paths));
+    settings.exclude_paths != before
 }
 
 pub fn load_ui_session() -> UiSession {
@@ -338,11 +394,11 @@ pub fn parse_scan_paths(text: &str) -> Vec<PathBuf> {
 /// Stored exclusions that are not absolute: they were saved before relative
 /// entries were rejected, and `is_under` can never match them against absolute
 /// scan items. Returned as display text so the UI can name them.
-pub fn non_absolute_excludes(paths: &[PathBuf]) -> Vec<String> {
+pub fn non_absolute_excludes(paths: &[ExcludePath]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| !path.is_absolute())
-        .map(|path| path.display().to_string())
+        .filter(|entry| !entry.path.is_absolute())
+        .map(|entry| entry.path.display().to_string())
         .collect()
 }
 
@@ -381,47 +437,30 @@ fn protected_subpaths_from(roots: &[(&CleanupRule, PathBuf)], item_path: &Path) 
         .collect()
 }
 
-/// Splits the exclusion-list text into paths that can actually protect
-/// something and the entries that were rejected.
-///
-/// `is_under` compares path components, so a relative exclusion can never match
-/// an absolute scan item: it would sit in settings looking like protection and
-/// do nothing. Reject those instead of storing them, and hand the raw text back
-/// so the UI can name what was dropped.
-pub fn parse_exclude_paths(text: &str) -> (Vec<PathBuf>, Vec<String>) {
-    let mut keep = Vec::new();
-    let mut rejected = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path = expand_scan_path(trimmed);
-        if path.is_absolute() {
-            keep.push(path);
-        } else {
-            rejected.push(trimmed.to_string());
-        }
-    }
-    (keep, rejected)
+/// Path the settings UI hands to the exclusion list: only an absolute path can
+/// ever match a scan item, because `is_under` compares components.
+pub fn exclude_path_is_usable(path: &Path) -> bool {
+    path.is_absolute()
 }
 
 pub fn save_settings(settings: &AppSettings) -> anyhow::Result<()> {
     let Some(path) = settings_path() else {
         anyhow::bail!("cannot resolve settings path");
     };
-    let json = serde_json::to_string_pretty(settings)?;
+    // One shape on disk: repeated paths merged and empty scope lists dropped
+    // even when a caller assembled the list by hand.
+    let mut settings = settings.clone();
+    settings.exclude_paths = normalize_excludes(settings.exclude_paths);
+    let json = serde_json::to_string_pretty(&settings)?;
     crate::cleanup::atomic_write(&path, &json)
 }
 
 pub fn trash_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.data_local_dir().join("trash"))
+    crate::paths::app_data_dir().map(|dir| dir.join("trash"))
 }
 
 fn last_scan_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.config_dir().join("last_scan.json"))
+    crate::paths::app_config_dir().map(|dir| dir.join("last_scan.json"))
 }
 
 pub fn load_last_scan() -> Option<crate::models::ScanReport> {
@@ -439,8 +478,7 @@ pub fn save_last_scan(report: &crate::models::ScanReport) -> anyhow::Result<()> 
 }
 
 fn last_app_scan_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.config_dir().join("last_app_scan.json"))
+    crate::paths::app_config_dir().map(|dir| dir.join("last_app_scan.json"))
 }
 
 pub fn load_last_app_scan() -> Option<crate::apps::AppScanReport> {
@@ -629,39 +667,55 @@ mod tests {
     }
 
     #[test]
-    fn exclude_paths_reject_relative_entries() {
+    fn exclude_paths_must_be_absolute_to_protect_anything() {
         // A relative exclusion compares against absolute scan items and can
-        // never match, so it must never be stored as if it protected anything.
-        let (keep, rejected) = parse_exclude_paths("  \n./cache\ncache\n~/models\n");
-        assert_eq!(
-            keep,
-            vec![crate::paths::user_home_dir().unwrap().join("models")]
+        // never match, so the add action must refuse it.
+        assert!(!exclude_path_is_usable(Path::new("cache")));
+        #[cfg(target_os = "windows")]
+        assert!(exclude_path_is_usable(Path::new("C:\\Users\\me\\cache")));
+        #[cfg(not(target_os = "windows"))]
+        assert!(exclude_path_is_usable(Path::new("/home/me/cache")));
+    }
+
+    #[test]
+    fn legacy_settings_files_keep_their_exclusions_across_scope_introduction() {
+        // Pre-scope files stored bare strings. They must keep protecting every
+        // consumer, not silently become "no scopes" (which would un-protect a
+        // tree the user explicitly excluded).
+        let legacy = serde_json::json!({
+            "scan_paths": [],
+            "expert_mode": false,
+            "soft_delete_days": 7,
+            "include_agent_heuristics": true,
+            "auto_scan_weekly": false,
+            "onboarding_done": false,
+            "exclude_paths": ["/home/me/cache"],
+        });
+        let text = serde_json::to_string(&legacy).unwrap();
+        // The raw shape is what marks the file for a rewrite; the in-memory
+        // value is already "all scopes" the moment it is parsed.
+        assert!(excludes_use_legacy_shape(&text));
+        let mut settings: AppSettings = serde_json::from_str(&text).unwrap();
+        assert_eq!(settings.exclude_paths.len(), 1);
+        assert!(settings.exclude_paths[0].covers_all());
+        assert!(!normalize_settings(&mut settings));
+        assert!(settings.exclude_paths[0].covers_all());
+        // Writing it back stores objects, so the next load is canonical.
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(
+            saved.contains(
+                r#""path":"/home/me/cache","scopes":["cleanup","large_files","analysis"]"#
+            )
         );
-        assert_eq!(rejected, vec!["./cache".to_string(), "cache".to_string()]);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn exclude_paths_accept_windows_absolute_entries() {
-        let (keep, rejected) = parse_exclude_paths("C:\\Users\\me\\cache\nmodels\n");
-        assert_eq!(keep, vec![PathBuf::from("C:\\Users\\me\\cache")]);
-        assert_eq!(rejected, vec!["models".to_string()]);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn exclude_paths_accept_unix_absolute_entries() {
-        let (keep, rejected) = parse_exclude_paths("/home/me/cache\nmodels\n");
-        assert_eq!(keep, vec![PathBuf::from("/home/me/cache")]);
-        assert_eq!(rejected, vec!["models".to_string()]);
+        assert!(!excludes_use_legacy_shape(&saved));
     }
 
     #[test]
     fn non_absolute_stored_excludes_are_reported() {
         let stored = vec![
-            PathBuf::from("cache"),
-            PathBuf::from("/home/me/models"),
-            PathBuf::from(".\\tmp"),
+            ExcludePath::all(PathBuf::from("cache")),
+            ExcludePath::all(PathBuf::from("/home/me/models")),
+            ExcludePath::all(PathBuf::from(".\\tmp")),
         ];
         #[cfg(target_os = "windows")]
         assert_eq!(
@@ -675,11 +729,7 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         assert_eq!(
             non_absolute_excludes(&stored),
-            vec![
-                "cache".to_string(),
-                "/home/me/models".to_string(),
-                ".\\tmp".to_string()
-            ]
+            vec!["cache".to_string(), ".\\tmp".to_string()]
         );
     }
 
@@ -752,5 +802,79 @@ mod tests {
         assert!(settings.exclude_paths.is_empty());
         assert!(settings.custom_rules.is_empty());
         assert_eq!(settings.scan_budget_ms, default_scan_budget_ms());
+    }
+
+    /// The dry-run switch is gone. An old settings.json may still carry
+    /// `"dry_run": true`; it must load without error and the field is simply
+    /// ignored, so cleanup always runs for real. Round-tripping the parsed
+    /// settings proves nothing reads it back.
+    #[test]
+    fn legacy_dry_run_field_is_ignored() {
+        let json = r#"{
+            "scan_paths": ["/tmp/projects"],
+            "expert_mode": false,
+            "soft_delete": true,
+            "soft_delete_days": 7,
+            "include_agent_heuristics": true,
+            "auto_scan_weekly": false,
+            "onboarding_done": false,
+            "dry_run": true
+        }"#;
+        let settings: AppSettings = serde_json::from_str(json).unwrap();
+        assert!(settings.soft_delete);
+        let reserialized = serde_json::to_string(&settings).unwrap();
+        assert!(
+            !reserialized.contains("dry_run"),
+            "the field is gone, so it must not be written back"
+        );
+    }
+
+    #[test]
+    fn ui_session_without_the_analysis_view_defaults_to_the_graphic() {
+        let old = r#"{"scope_index":0,"safe_only":false,"search_query":"","page_index":9}"#;
+        let session: UiSession = serde_json::from_str(old).unwrap();
+        assert!(!session.analysis_view_chosen);
+        assert_eq!(session.effective_analysis_view(), AnalysisViewMode::Graphic);
+    }
+
+    #[test]
+    fn a_stored_list_without_a_choice_does_not_beat_the_default() {
+        // Whole-session snapshots always wrote `analysis_view`, so a `list`
+        // without `analysis_view_chosen` is a default value, not a decision.
+        let old = r#"{"analysis_view":"list"}"#;
+        let session: UiSession = serde_json::from_str(old).unwrap();
+        assert!(!session.analysis_view_chosen);
+        assert_eq!(session.effective_analysis_view(), AnalysisViewMode::Graphic);
+    }
+
+    #[test]
+    fn ui_session_keeps_an_explicit_list_choice() {
+        let json = r#"{"analysis_view":"list","analysis_view_chosen":true}"#;
+        let session: UiSession = serde_json::from_str(json).unwrap();
+        assert_eq!(session.effective_analysis_view(), AnalysisViewMode::List);
+    }
+
+    #[test]
+    fn ui_session_round_trips_the_graphic_view() {
+        let json = r#"{"analysis_view":"graphic","analysis_view_chosen":true}"#;
+        let session: UiSession = serde_json::from_str(json).unwrap();
+        assert_eq!(session.effective_analysis_view(), AnalysisViewMode::Graphic);
+        let text = serde_json::to_string(&session).unwrap();
+        assert!(text.contains(r#""analysis_view":"graphic""#));
+        assert!(text.contains(r#""analysis_view_chosen":true"#));
+    }
+
+    #[test]
+    fn ui_session_round_trips_both_view_fields() {
+        let session = UiSession {
+            analysis_view: AnalysisViewMode::List,
+            analysis_view_chosen: true,
+            ..UiSession::default()
+        };
+        let text = serde_json::to_string(&session).unwrap();
+        let back: UiSession = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.analysis_view, AnalysisViewMode::List);
+        assert!(back.analysis_view_chosen);
+        assert_eq!(back.effective_analysis_view(), AnalysisViewMode::List);
     }
 }

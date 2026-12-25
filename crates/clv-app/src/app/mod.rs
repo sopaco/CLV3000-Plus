@@ -5,22 +5,23 @@ pub mod state;
 use crate::i18n::I18n;
 use crate::prelude::*;
 use crate::theme::apply_theme;
-use crate::theme::colors;
+use crate::theme::{colors, space};
 use crate::tray::take_scan_request;
 use crate::views::{
-    agent::AgentView, apps::AppsView, cleanup::CleanupView, dashboard::DashboardView,
-    large_files::LargeFilesView, onboarding::OnboardingView, process::ProcessView,
-    settings::SettingsView, startup::StartupView,
+    agent::AgentView, analysis::AnalysisView, apps::AppsView, cleanup::CleanupView,
+    dashboard::DashboardView, large_files::LargeFilesView, onboarding::OnboardingView,
+    privacy::PrivacyView, process::ProcessView, settings::SettingsView, startup::StartupView,
 };
-use clv_core::{ThemePreference, format_bytes, load_settings};
+use clv_core::{OperationOutcome, ThemePreference, format_bytes, load_settings};
 use gpui_kit::Subscription;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{WindowExt, notification::Notification};
 use hud::ProgressHud;
 use state::{AppPage, AppStore};
 
 /// Opens from the sidebar brand mark. Kept as a constant so the click handler
 /// stays a one-liner and the target is easy to audit.
-const PRODUCT_SITE_URL: &str = "https://clv3000-plus.netlify.app/";
+pub(crate) const PRODUCT_SITE_URL: &str = "https://clv3000-plus.netlify.app/";
 
 pub struct ClvApp {
     store: Entity<AppStore>,
@@ -31,7 +32,9 @@ pub struct ClvApp {
     startup: Option<Entity<StartupView>>,
     process: Option<Entity<ProcessView>>,
     large_files: Option<Entity<LargeFilesView>>,
+    analysis: Option<Entity<AnalysisView>>,
     apps: Option<Entity<AppsView>>,
+    privacy: Option<Entity<PrivacyView>>,
     settings: Option<Entity<SettingsView>>,
     onboarding: Option<Entity<OnboardingView>>,
     /// Keeps the OS appearance watcher alive for the app's lifetime.
@@ -105,7 +108,9 @@ impl ClvApp {
             startup: None,
             process: None,
             large_files: None,
+            analysis: None,
             apps: None,
+            privacy: None,
             settings: None,
             onboarding: None,
             _theme_subscription: theme_subscription,
@@ -166,12 +171,30 @@ impl ClvApp {
         view
     }
 
+    fn analysis(&mut self, cx: &mut Context<Self>) -> Entity<AnalysisView> {
+        if let Some(view) = &self.analysis {
+            return view.clone();
+        }
+        let view = cx.new(|cx| AnalysisView::new(self.store.clone(), cx));
+        self.analysis = Some(view.clone());
+        view
+    }
+
     fn apps(&mut self, cx: &mut Context<Self>) -> Entity<AppsView> {
         if let Some(view) = &self.apps {
             return view.clone();
         }
         let view = cx.new(|cx| AppsView::new(self.store.clone(), cx));
         self.apps = Some(view.clone());
+        view
+    }
+
+    fn privacy(&mut self, cx: &mut Context<Self>) -> Entity<PrivacyView> {
+        if let Some(view) = &self.privacy {
+            return view.clone();
+        }
+        let view = cx.new(|cx| PrivacyView::new(self.store.clone(), cx));
+        self.privacy = Some(view.clone());
         view
     }
 
@@ -233,6 +256,8 @@ impl ClvApp {
             AppPage::Startup => self.startup(cx).into_any_element(),
             AppPage::Process => self.process(cx).into_any_element(),
             AppPage::LargeFiles => self.large_files(cx).into_any_element(),
+            AppPage::Analysis => self.analysis(cx).into_any_element(),
+            AppPage::Privacy => self.privacy(cx).into_any_element(),
             AppPage::Apps => self.apps(cx).into_any_element(),
             AppPage::Settings => self.settings_view(cx).into_any_element(),
             AppPage::Onboarding => self.onboarding(cx).into_any_element(),
@@ -244,15 +269,45 @@ impl Render for ClvApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Push pending cleanup completion notification before any store borrow.
         if let Some(msg) = self.store.read(cx).pending_cleanup_notification.clone() {
-            let title = self.store.read(cx).i18n().cleanup_complete_title();
+            let outcome = self.store.read(cx).pending_cleanup_outcome;
+            let title = self.store.read(cx).i18n().cleanup_toast_title(outcome);
             self.store.update(cx, |store, _| {
                 store.pending_cleanup_notification = None;
+                store.pending_cleanup_outcome = OperationOutcome::Completed;
             });
-            window.push_notification(Notification::success(msg).title(title), cx);
+            // The title and the colour both follow the run's verdict, so a
+            // failed or stopped run can never wear the green "complete" toast.
+            let toast = match outcome {
+                OperationOutcome::Failed => Notification::error(msg),
+                OperationOutcome::Cancelled
+                | OperationOutcome::Partial
+                | OperationOutcome::Skipped => Notification::warning(msg),
+                _ => Notification::success(msg),
+            };
+            window.push_notification(toast.title(title), cx);
         }
 
         let page = self.store.read(cx).page;
         let i18n = self.store.read(cx).i18n();
+
+        // Privacy runs persist their own history record and report back through
+        // the store; the toast wording is privacy's, never "cleanup complete".
+        if let Some(msg) = self.store.read(cx).pending_privacy_notification.clone() {
+            let outcome = self.store.read(cx).pending_privacy_outcome;
+            let title = self.store.read(cx).i18n().privacy_toast_title(outcome);
+            self.store.update(cx, |store, _| {
+                store.pending_privacy_notification = None;
+                store.pending_privacy_outcome = OperationOutcome::Completed;
+            });
+            let toast = match outcome {
+                OperationOutcome::Failed => Notification::error(msg),
+                OperationOutcome::Cancelled
+                | OperationOutcome::Partial
+                | OperationOutcome::Skipped => Notification::warning(msg),
+                _ => Notification::success(msg),
+            };
+            window.push_notification(toast.title(title), cx);
+        }
 
         if page == AppPage::Onboarding {
             return div()
@@ -293,8 +348,8 @@ impl Render for ClvApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(2.))
-                            .pt_1()
+                            .gap(space::hairline())
+                            .pt(space::x1())
                             .child(self.nav_icon(
                                 "nav-home",
                                 ui::NAV_HOME,
@@ -324,6 +379,22 @@ impl Render for ClvApp {
                                 ui::NAV_LARGE_FILES,
                                 i18n.nav_large_files(),
                                 AppPage::LargeFiles,
+                                window,
+                                cx,
+                            ))
+                            .child(self.nav_icon(
+                                "nav-analysis",
+                                ui::NAV_ANALYSIS,
+                                i18n.nav_analysis(),
+                                AppPage::Analysis,
+                                window,
+                                cx,
+                            ))
+                            .child(self.nav_icon(
+                                "nav-privacy",
+                                ui::NAV_PRIVACY,
+                                i18n.nav_privacy(),
+                                AppPage::Privacy,
                                 window,
                                 cx,
                             ))
@@ -362,7 +433,7 @@ impl Render for ClvApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .pb_2()
+                            .pb(space::x2())
                             .child(self.nav_icon(
                                 "nav-settings",
                                 ui::NAV_SETTINGS,
@@ -387,7 +458,7 @@ impl Render for ClvApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .p_6()
+                            .p(space::page())
                             .child(self.progress_hud.clone())
                             .child(ui::page_transition(
                                 page.transition_key(),
@@ -424,19 +495,30 @@ impl ClvApp {
 
         h_flex()
             .w_full()
-            .min_h(px(40.))
-            .px_5()
-            .py_2()
+            .min_h(px(32.))
+            .px(space::x4())
+            .py(space::x2())
             .items_center()
-            .gap_2()
+            .gap(space::x2())
+            .flex_shrink_0()
             .border_t_1()
-            .border_color(colors::panel_divider())
-            .bg(colors::status_bar_bg().opacity(0.6))
-            .child(
-                div()
-                    .text_sm()
+            .border_color(colors::border())
+            .bg(colors::status_bar_bg())
+            .child({
+                let text = div()
+                    .id("status-text")
+                    .text_size(crate::theme::font_meta())
                     .text_color(colors::text_muted())
-                    .child(status),
-            )
+                    .child(status);
+                // A stalled macOS scan is almost always a missing Full Disk
+                // Access grant. The sentence is long and only matters in that
+                // case, so it lives in a tooltip instead of the status line.
+                match (scanning, i18n.scan_permission_hint()) {
+                    (true, Some(hint)) => {
+                        text.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    }
+                    _ => text,
+                }
+            })
     }
 }

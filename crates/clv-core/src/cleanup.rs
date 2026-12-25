@@ -1,7 +1,11 @@
 use crate::category::CleanupCategory;
+use crate::history::{OperationHistory, OperationRecord};
 use crate::models::{RiskLevel, ScanItem};
-use crate::paths::{is_destructive_system_path, is_under, path_has_trash_component, user_home_dir};
-use crate::settings::{AppSettings, trash_dir};
+use crate::paths::{
+    app_owned_roots, is_destructive_system_path, is_under, path_has_trash_component, paths_overlap,
+    user_home_dir,
+};
+use crate::settings::{AppSettings, ExcludeScope, covered, trash_dir};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -47,7 +51,7 @@ pub enum TrashUnavailableReason {
     NetworkShare,
     /// No local volume was found for the path.
     UnknownVolume,
-    /// The area could not be created (read-only media, root ACL, …).
+    /// The area could not be created (read-only media, root ACL, —.
     CreateFailed(String),
 }
 
@@ -80,7 +84,7 @@ impl std::fmt::Display for TrashUnavailable {
 pub trait TrashLocator: Send + Sync {
     /// Recovery area for `path`'s volume. With `create`, the area is created
     /// (and creation failure is reported); without it nothing touches disk, so
-    /// a dry run can ask the same question.
+    /// a caller can probe the destination before committing.
     fn root_for(&self, path: &Path, create: bool) -> Result<TrashRoot, TrashUnavailable>;
 
     /// Recovery areas that already exist on mounted volumes, system area first.
@@ -115,12 +119,12 @@ pub struct CleanupReport {
     pub success_count: usize,
     pub successful_paths: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,
-    /// Items the OS refuses to remove even though the user owns them. Today
-    /// this is macOS 26's sandbox containers (`~/Library/Containers/<bundle>`),
-    /// which `containermanagerd` protects against unlink/rename by unprivileged
-    /// processes. Reported separately from `failed` because the app cannot fix
-    /// it: the user must delete them in Finder or with admin rights.
-    pub protected: Vec<(PathBuf, String)>,
+    /// Items that were not removed because a policy refused them before any
+    /// write, or because the OS itself protects them (macOS sandbox
+    /// containers). Reported separately from `failed` because retrying cannot
+    /// help: the cause is structural, not a transient error. The typed cause
+    /// keeps the UI from describing every refusal as a macOS container.
+    pub protected: Vec<ProtectedItem>,
     /// True when at least one item failed only because the process lacks the
     /// elevated token needed to remove it. The UI turns this into a concrete
     /// "restart as administrator" action instead of a dead-end error.
@@ -132,11 +136,14 @@ pub struct CleanupReport {
     /// and nothing was copied elsewhere; the second element is the volume
     /// label for the summary.
     pub trash_unavailable: Vec<(PathBuf, String)>,
-    /// True when the executor only reported what it would remove. In that
-    /// case `success_count` is 0 and `successful_paths` is empty, so the UI
-    /// keeps the report intact; `preview` carries the would-be removals.
-    pub dry_run: bool,
-    pub preview: Vec<(PathBuf, u64)>,
+    /// The user asked to stop and the executor stopped before the end.
+    ///
+    /// Without this a cancelled run is indistinguishable from a finished one:
+    /// it can end with zero successes and zero failures (everything still
+    /// pending), which the history used to record as "Completed". Anything
+    /// already moved to the recovery area is still listed in `trashed_entries`
+    /// and stays restorable.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,26 +170,202 @@ pub enum TrashedEntryKind {
     RegistryKey,
 }
 
+/// Structured cause of a cleanup failure.
+///
+/// The raw OS message is still stored next to it (`reason`) for diagnosis, but
+/// the enum lets the UI group failures and offer one actionable hint per group
+/// instead of a wall of "access denied" lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    /// Another process holds a handle open (Windows 32 / 33).
+    Busy,
+    /// The process lacks the rights to unlink it; retrying elevated can help.
+    PermissionDenied,
+    /// The OS itself protects the path (macOS sandbox containers).
+    Protected,
+    /// The item disappeared between the scan and the click.
+    NotFound,
+    /// Its contents changed while it was being removed (e.g. not empty).
+    Changed,
+    /// The path is (or contains) this app's own config / data directory.
+    AppOwned,
+    /// The path is inside a recovery area, or contains one.
+    RecoveryArea,
+    /// The path is excluded by the user for cleanup.
+    UserExcluded,
+    /// The path is a system location, the home directory, a link, or contains
+    /// data a cleanup rule protects.
+    ProtectedLocation,
+    #[default]
+    Other,
+}
+
+/// One item the executor did not remove for a structural reason.
+///
+/// `reason` is the diagnostic text (a refusal or the raw OS message); `kind`
+/// is the structured cause the UI groups and translates. Neither the path nor
+/// the cause may be dropped when the record is persisted, because a bare count
+/// cannot tell an app-owned folder from a macOS sandbox container.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CleanupHistoryRecord {
-    pub timestamp: DateTime<Utc>,
-    pub freed_bytes: u64,
-    pub success_count: usize,
-    pub failed_count: usize,
+pub struct ProtectedItem {
+    pub path: PathBuf,
+    pub reason: String,
     #[serde(default)]
-    pub trashed: Vec<TrashedEntry>,
-    /// Path + reason for every item that could not be removed. Persisted so a
-    /// "1 failed" summary can be diagnosed after the fact (older records
-    /// deserialize to an empty list).
-    #[serde(default)]
-    pub failed: Vec<FailedCleanupItem>,
-    /// Items skipped because the OS protects them (macOS sandbox containers).
-    #[serde(default)]
-    pub protected_count: usize,
-    /// The cleanup failed for at least one item solely because the process
-    /// was not elevated. Older records deserialize to `false`.
-    #[serde(default)]
-    pub elevation_required: bool,
+    pub kind: FailureReason,
+}
+
+impl FailureReason {
+    /// Structured cause of a pre-delete refusal. `path` is only needed for the
+    /// unreadable case, where the OS message decides between permission,
+    /// missing and other.
+    pub fn from_refusal(path: &Path, refusal: &Refusal) -> Self {
+        match refusal {
+            Refusal::AppOwned => Self::AppOwned,
+            Refusal::RecoveryArea => Self::RecoveryArea,
+            Refusal::UserExcluded | Refusal::ContainsExcluded => Self::UserExcluded,
+            Refusal::TooCloseToRoot
+            | Refusal::SystemAdvisor
+            | Refusal::SystemPath
+            | Refusal::HomeDirectory
+            | Refusal::LinkOrReparse
+            | Refusal::NotRegularFile
+            | Refusal::ContainsProtected => Self::ProtectedLocation,
+            Refusal::Unreadable(message) => Self::classify(path, message),
+            Refusal::RelativePath
+            | Refusal::TraversalComponent
+            | Refusal::NoStableId
+            | Refusal::OutsideAllowedRoots => Self::Other,
+        }
+    }
+
+    /// Classify a failed cleanup from its path and the raw OS message.
+    ///
+    /// `ERROR_ACCESS_DENIED` (5) is treated as a permission denial rather than
+    /// "busy": Windows returns it for both, but the existing elevation flow
+    /// already keys off it, and a locked-file hint would be wrong for the
+    /// machine-wide items that actually need administrator rights.
+    pub fn classify(path: &Path, message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let has = |needle: &str| lower.contains(needle);
+        // Match the full `(os error N)` token: a bare substring check for
+        // "os error 5" would also hit "os error 145".
+        let os_error = |code: u32| has(&format!("os error {code})"));
+
+        if path.to_string_lossy().contains("/Library/Containers/")
+            || has("os-protected")
+            || has("protected by the os")
+        {
+            return Self::Protected;
+        }
+        if os_error(32)
+            || os_error(33)
+            || has("sharing violation")
+            || has("lock violation")
+            || has("being used by another process")
+            || has("another program is using")
+            || has("in use")
+            || has("busy")
+        {
+            return Self::Busy;
+        }
+        if os_error(5)
+            || os_error(13)
+            || os_error(1)
+            || has("access denied")
+            || has("permission denied")
+        {
+            return Self::PermissionDenied;
+        }
+        if os_error(2) || os_error(3) || has("not found") || has("cannot find") {
+            return Self::NotFound;
+        }
+        if os_error(18) || os_error(145) || has("not empty") || has("changed") || has("no longer") {
+            return Self::Changed;
+        }
+        Self::Other
+    }
+}
+
+/// Why the executor refused an item **before** touching it.
+///
+/// Typed, not free text: a refusal ends up in the report next to OS failures,
+/// and the UI must be able to group and translate it instead of printing an
+/// English sentence written at the call site. `Display` keeps the diagnostic
+/// string in logs and in `report.protected`, exactly as before.
+#[derive(Debug, Clone)]
+pub enum Refusal {
+    RelativePath,
+    TooCloseToRoot,
+    TraversalComponent,
+    NoStableId,
+    SystemAdvisor,
+    SystemPath,
+    HomeDirectory,
+    /// Inside a recovery area, or an ancestor that contains one. Either
+    /// direction destroys undo data.
+    RecoveryArea,
+    /// CLV's own config / data tree, in either direction. Deleting one takes
+    /// the settings, the history and the recovery index with it — including the
+    /// record that would have made the operation undoable.
+    AppOwned,
+    OutsideAllowedRoots,
+    UserExcluded,
+    LinkOrReparse,
+    /// A privacy trace claimed to be a file but the path is a directory (or
+    /// something else). Privacy deletes files only; it never recurses.
+    NotRegularFile,
+    ContainsExcluded,
+    ContainsProtected,
+    /// symlink_metadata failed. The message is the OS text.
+    Unreadable(String),
+}
+
+impl Refusal {
+    /// Diagnostic text. Kept identical to the previous `&str` messages so
+    /// existing logs and `report.protected` entries do not change shape.
+    pub fn text(&self) -> String {
+        match self {
+            Self::RelativePath => "relative paths are refused".into(),
+            Self::TooCloseToRoot => "path is too close to a filesystem root".into(),
+            Self::TraversalComponent => "path contains traversal components".into(),
+            Self::NoStableId => "scan item has no stable id".into(),
+            Self::SystemAdvisor => {
+                "system advisor items are never deleted; use the OS tool named in the description"
+                    .into()
+            }
+            Self::SystemPath => "path belongs to the operating system".into(),
+            Self::HomeDirectory => "refusing to delete the home directory".into(),
+            Self::RecoveryArea => "path is inside a recovery area".into(),
+            Self::AppOwned => "path overlaps this app's config or data directory".into(),
+            Self::OutsideAllowedRoots => "path is outside the configured scan roots".into(),
+            Self::UserExcluded => "path is under a directory the user excluded".into(),
+            Self::LinkOrReparse => "links and reparse points are never deleted".into(),
+            Self::NotRegularFile => "path is not a regular file".into(),
+            Self::ContainsExcluded => "directory contains a path the user excluded".into(),
+            Self::ContainsProtected => "directory contains data a cleanup rule protects".into(),
+            Self::Unreadable(message) => format!("cannot stat path: {message}"),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+/// Refuse a path that overlaps one of CLV's own directories, in either
+/// direction.
+///
+/// Pure (the list is a parameter) so it can be unit-tested without mutating the
+/// process-wide `CLV_CONFIG_DIR` / `CLV_DATA_DIR` overrides that
+/// [`app_owned_roots`] reads.
+fn app_owned_refusal(path: &Path, owned: &[PathBuf]) -> Option<Refusal> {
+    owned
+        .iter()
+        .any(|dir| paths_overlap(path, dir))
+        .then_some(Refusal::AppOwned)
 }
 
 /// One failed cleanup item, persisted in the cleanup history.
@@ -190,140 +373,10 @@ pub struct CleanupHistoryRecord {
 pub struct FailedCleanupItem {
     pub path: PathBuf,
     pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CleanupHistory {
-    pub records: Vec<CleanupHistoryRecord>,
-}
-
-impl CleanupHistory {
-    pub fn new() -> Self {
-        Self {
-            records: Vec::new(),
-        }
-    }
-
-    pub fn load() -> Self {
-        let Some(path) = cleanup_history_path() else {
-            return Self::new();
-        };
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(Self::new)
-    }
-
-    pub fn save(&self) -> anyhow::Result<()> {
-        let Some(path) = cleanup_history_path() else {
-            return Ok(());
-        };
-        let json = serde_json::to_string_pretty(self)?;
-        atomic_write(&path, &json)
-    }
-
-    pub fn append(&mut self, record: CleanupHistoryRecord, locator: &dyn TrashLocator) {
-        self.records.push(record);
-        self.prune_old(locator);
-    }
-
-    fn prune_old(&mut self, locator: &dyn TrashLocator) {
-        let cutoff = Utc::now() - Duration::days(90);
-        // A record is the only provenance for its trashed files. Dropping it
-        // while those files still exist — or while the volume that holds them
-        // is merely unplugged — would orphan them and make an age-based purge
-        // unable to tell how old they are. The unmounted case must be answered
-        // by the platform: a mount-point directory survives unmounting.
-        self.records.retain(|r| {
-            r.timestamp >= cutoff
-                || r.trashed
-                    .iter()
-                    .any(|e| e.trash_path.exists() || !trashed_volume_present(e, locator))
-        });
-    }
-
-    pub fn freed_in_days(&self, days: i64) -> u64 {
-        let cutoff = Utc::now() - Duration::days(days);
-        self.records
-            .iter()
-            .filter(|r| r.timestamp >= cutoff)
-            .map(|r| r.freed_bytes)
-            .sum()
-    }
-
-    pub fn success_count_in_days(&self, days: i64) -> usize {
-        let cutoff = Utc::now() - Duration::days(days);
-        self.records
-            .iter()
-            .filter(|r| r.timestamp >= cutoff)
-            .map(|r| r.success_count)
-            .sum()
-    }
-
-    pub fn failed_count_in_days(&self, days: i64) -> usize {
-        let cutoff = Utc::now() - Duration::days(days);
-        self.records
-            .iter()
-            .filter(|r| r.timestamp >= cutoff)
-            .map(|r| r.failed_count)
-            .sum()
-    }
-
-    pub fn cleanup_count_in_days(&self, days: i64) -> usize {
-        let cutoff = Utc::now() - Duration::days(days);
-        self.records
-            .iter()
-            .filter(|r| r.timestamp >= cutoff)
-            .count()
-    }
-
-    /// Entries that can be shown in the restore list.
-    ///
-    /// Deliberately does not filter on `trash_path.exists()`: an entry on an
-    /// unplugged volume still exists, and hiding it would look like data loss.
-    /// Callers ask [`trashed_entry_available`] / [`trashed_entry_volume_present`]
-    /// to render the unavailable state.
-    pub fn restorable_entries(&self) -> Vec<TrashedEntry> {
-        let mut entries: Vec<TrashedEntry> = self
-            .records
-            .iter()
-            .rev()
-            .flat_map(|r| r.trashed.iter().cloned())
-            .collect();
-        entries.dedup_by(|a, b| a.trash_path == b.trash_path);
-        entries
-    }
-
-    pub fn remove_trashed(&mut self, trash_path: &Path) {
-        for record in &mut self.records {
-            record.trashed.retain(|e| e.trash_path != trash_path);
-        }
-    }
-
-    /// Forget recycle-area records whose files are gone (purged by hand, by
-    /// age, or by a failed purge that left a remainder).
-    ///
-    /// An entry whose volume is not mounted is kept: the file is not gone, we
-    /// just cannot see it. Pruning it here would destroy the only provenance
-    /// and make the file permanently un-purgeable.
-    pub fn prune_missing_trash(&mut self, locator: &dyn TrashLocator) {
-        for record in &mut self.records {
-            record
-                .trashed
-                .retain(|e| e.trash_path.exists() || !trashed_volume_present(e, locator));
-        }
-    }
-}
-
-impl Default for CleanupHistory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn cleanup_history_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "clv3000", "plus")
-        .map(|d| d.config_dir().join("cleanup_history.json"))
+    /// Structured cause for grouping. Older records deserialize as
+    /// [`FailureReason::Other`]; the UI re-classifies those from the message.
+    #[serde(default)]
+    pub reason_kind: FailureReason,
 }
 
 /// Recovery area that holds `trash_path`, derived from the path itself.
@@ -401,7 +454,7 @@ pub fn trashed_entry_volume_label(entry: &TrashedEntry) -> String {
 /// Provenance for recycle-area entries. Kept OUTSIDE the recycle area so it
 /// is never counted as a trashed item and never swept up by a purge.
 ///
-/// The age of an entry must come from here (or from [`CleanupHistory`]), never
+/// The age of an entry must come from here (or from [`OperationHistory`]), never
 /// from the file mtime: `fs::rename` preserves the source mtime, so a
 /// two-year-old `target/` moved into the recycle area today would otherwise
 /// look instantly expired and be permanently deleted on the next launch.
@@ -564,29 +617,98 @@ pub fn persist_cleanup_history(
     report: &CleanupReport,
     locator: &dyn TrashLocator,
 ) -> anyhow::Result<()> {
-    if report.dry_run {
-        return Ok(());
-    }
-    let record = CleanupHistoryRecord {
-        timestamp: Utc::now(),
-        freed_bytes: report.freed_bytes,
-        success_count: report.success_count,
-        failed_count: report.failed.len(),
-        trashed: report.trashed_entries.clone(),
-        failed: report
-            .failed
-            .iter()
-            .map(|(path, reason)| FailedCleanupItem {
-                path: path.clone(),
-                reason: reason.clone(),
-            })
-            .collect(),
-        protected_count: report.protected.len(),
-        elevation_required: report.elevation_required,
-    };
-    let mut history = CleanupHistory::load();
-    history.append(record, locator);
+    let mut history = OperationHistory::load();
+    history.append(OperationRecord::cleanup(report), locator);
     history.save()
+}
+
+/// Path-safety inputs shared by cleanup and privacy deletion.
+///
+/// The two pipelines differ in what happens *after* the check (a recovery area
+/// versus a direct unlink), but never in what counts as a safe path. Keeping
+/// this struct here means a new caller cannot quietly weaken the gate.
+pub struct DeletionGuard<'a> {
+    /// When non-empty, the path must live under one of these roots.
+    pub allowed_roots: &'a [PathBuf],
+    /// The user's exclusion list. Only the cleanup scope is consulted, so an
+    /// exclusion added to hide large files does not block a delete the user
+    /// explicitly asked for.
+    pub exclude_paths: &'a [crate::settings::ExcludePath],
+    /// Recovery areas this process knows about besides the system one.
+    pub recovery_roots: &'a [PathBuf],
+}
+
+/// Shared last line of defence before any destructive operation.
+///
+/// Pure path policy: absolute, deep enough, no traversal, not a system path,
+/// not the home directory, not a recovery area in either direction, not this
+/// app's own tree, inside the allow-list, not excluded by the user, and not a
+/// symbolic link or reparse point. Both the cleanup executor and the privacy
+/// executor call it, so their definitions of "safe to delete" cannot drift.
+pub fn validate_deletion_path(path: &Path, guard: &DeletionGuard<'_>) -> Result<(), Refusal> {
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err(Refusal::RelativePath);
+    }
+    if path.components().count() < 3 {
+        return Err(Refusal::TooCloseToRoot);
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(Refusal::TraversalComponent);
+    }
+    if is_destructive_system_path(path) {
+        return Err(Refusal::SystemPath);
+    }
+    if let Some(home) = user_home_dir()
+        && path == home
+    {
+        return Err(Refusal::HomeDirectory);
+    }
+    // Recovery areas can live on any volume, and the volume may be
+    // unenumerable (permissions, an unplugged drive). Refuse by name first,
+    // then by the roots this process knows about.
+    //
+    // Both directions matter: `AppData/Local` is not *inside* the recovery
+    // area, it *contains* it. Deleting it would move the recovery area — and
+    // the record that makes the delete undoable — into itself.
+    if path_has_trash_component(path) {
+        return Err(Refusal::RecoveryArea);
+    }
+    for trash in guard.recovery_roots {
+        if paths_overlap(path, trash) {
+            return Err(Refusal::RecoveryArea);
+        }
+    }
+    if trash_dir().is_some_and(|trash| paths_overlap(path, &trash)) {
+        return Err(Refusal::RecoveryArea);
+    }
+    if app_owned_refusal(path, &app_owned_roots()).is_some() {
+        return Err(Refusal::AppOwned);
+    }
+    if !guard.allowed_roots.is_empty()
+        && !guard.allowed_roots.iter().any(|root| is_under(path, root))
+    {
+        return Err(Refusal::OutsideAllowedRoots);
+    }
+    // The user's exclusion list is a promise, not a hint: a cached report
+    // (last_scan.json and selected item ids survive restarts) or a rule hit
+    // produced before the exclusion was added must not delete the path anyway.
+    // The scanner applies the same predicate while walking.
+    if covered(path, guard.exclude_paths, ExcludeScope::Cleanup) {
+        return Err(Refusal::UserExcluded);
+    }
+    let meta =
+        fs::symlink_metadata(path).map_err(|error| Refusal::Unreadable(error.to_string()))?;
+    // Junctions are reparse points on Windows and `is_symlink` does not see
+    // them. Deleting through one would leave the scanned scope.
+    if is_link_or_reparse(&meta) {
+        return Err(Refusal::LinkOrReparse);
+    }
+    Ok(())
 }
 
 pub struct CleanupExecutor {
@@ -694,93 +816,45 @@ impl CleanupExecutor {
     /// Last line of defence before any destructive operation. A stale cached
     /// report, a swapped symlink or a cross-view selection must not be able to
     /// turn a "delete build cache" action into deleting an arbitrary path.
-    fn validate_item(&self, item: &ScanItem) -> Result<(), String> {
-        use std::path::Component;
-
-        let path = &item.path;
-        if !path.is_absolute() {
-            return Err("relative paths are refused".into());
-        }
-        if path.components().count() < 3 {
-            return Err("path is too close to a filesystem root".into());
-        }
-        if path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        {
-            return Err("path contains traversal components".into());
-        }
+    fn validate_item(&self, item: &ScanItem) -> Result<(), Refusal> {
         if item.id.trim().is_empty() {
-            return Err("scan item has no stable id".into());
+            return Err(Refusal::NoStableId);
         }
         // Advisory system items are diagnostic hints only. They stay visible
         // in the scan report but can never be removed, including in Expert
         // Mode: freeing them requires an OS-level tool (DISM, powercfg,
         // System Properties), not a file deletion.
         if item.category == CleanupCategory::SystemAdvisor {
-            return Err(
-                "system advisor items are never deleted; use the OS tool named in the description"
-                    .into(),
-            );
+            return Err(Refusal::SystemAdvisor);
         }
-        if is_destructive_system_path(path) {
-            return Err("path belongs to the operating system".into());
-        }
-        if let Some(home) = user_home_dir()
-            && *path == home
-        {
-            return Err("refusing to delete the home directory".into());
-        }
-        if let Some(trash) = self.trash_root.as_ref()
-            && path.starts_with(trash)
-        {
-            return Err("path is inside the recycle area".into());
-        }
-        // Recovery areas can live on any volume, and the volume may be
-        // unenumerable (permissions, an unplugged drive). Refuse by name first,
-        // then by the two roots this process knows about.
-        if path_has_trash_component(path) {
-            return Err("path is inside a recovery area".into());
-        }
-        if trash_dir().is_some_and(|trash| path.starts_with(&trash)) {
-            return Err("path is inside the recycle area".into());
-        }
-        if !self.allowed_roots.is_empty()
-            && !self.allowed_roots.iter().any(|root| path.starts_with(root))
-        {
-            return Err("path is outside the configured scan roots".into());
-        }
-        // The user's exclusion list is a promise, not a hint: a cached report
-        // (last_scan.json and selected_item_ids survive restarts) or a rule
-        // hit produced before the exclusion was added must not delete the
-        // path anyway. The scanner applies the same predicate while walking.
-        if self
-            .settings
-            .exclude_paths
-            .iter()
-            .any(|exclude| is_under(path, exclude))
-        {
-            return Err("path is under a directory the user excluded".into());
-        }
-        let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot stat path: {e}"))?;
-        // Junctions are reparse points on Windows and `is_symlink` does not see
-        // them. Deleting through one would leave the scanned scope.
-        if is_link_or_reparse(&meta) {
-            return Err("links and reparse points are never deleted".into());
-        }
+
+        // Shared path-safety gate. Privacy cleanup runs the exact same check;
+        // only the recovery-area override (tests, single-area callers) is
+        // passed in, because every other answer must be identical.
+        let recovery_roots: Vec<PathBuf> = self.trash_root.iter().cloned().collect();
+        validate_deletion_path(
+            &item.path,
+            &DeletionGuard {
+                allowed_roots: &self.allowed_roots,
+                exclude_paths: &self.settings.exclude_paths,
+                recovery_roots: &recovery_roots,
+            },
+        )?;
+
         // Whole-directory rules remove the entire subtree, so an exclusion
         // nested inside the item matters as much as one that contains it:
         // deleting `~/.cache` must not take the excluded
         // `~/.cache/huggingface` with it. Refusing the directory is the
-        // fail-closed reading of an exclusion.
+        // fail-closed reading of an exclusion. (The file-level check lives in
+        // `validate_deletion_path`; this one only applies to directories.)
+        let meta = fs::symlink_metadata(&item.path)
+            .map_err(|error| Refusal::Unreadable(error.to_string()))?;
         if meta.is_dir()
-            && self
-                .settings
-                .exclude_paths
-                .iter()
-                .any(|exclude| is_under(exclude, path))
+            && self.settings.exclude_paths.iter().any(|exclude| {
+                exclude.covers(ExcludeScope::Cleanup) && is_under(&exclude.path, &item.path)
+            })
         {
-            return Err("directory contains a path the user excluded".into());
+            return Err(Refusal::ContainsExcluded);
         }
         // The rule table carries the same promise: a broad cache rule such as
         // `~/.cache` must not take huggingface / torch with it. The scanner
@@ -789,9 +863,9 @@ impl CleanupExecutor {
         if meta.is_dir()
             && crate::settings::policy_protected_subpaths(item)
                 .iter()
-                .any(|protect| is_under(protect, path))
+                .any(|protect| is_under(protect, &item.path))
         {
-            return Err("directory contains data a cleanup rule protects".into());
+            return Err(Refusal::ContainsProtected);
         }
         Ok(())
     }
@@ -854,8 +928,9 @@ impl CleanupExecutor {
             trashed: Vec::new(),
             trashed_entries: Vec::new(),
             trash_unavailable: Vec::new(),
-            dry_run: self.settings.dry_run,
-            preview: Vec::new(),
+            // Cancel pressed before the first item: nothing runs, and the run
+            // must say "cancelled" instead of "nothing to do".
+            cancelled: cancel.load(Ordering::Relaxed),
         };
 
         let runnable: Vec<&ScanItem> = items
@@ -866,6 +941,7 @@ impl CleanupExecutor {
 
         for (index, item) in runnable.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
+                report.cancelled = true;
                 break;
             }
             on_progress(CleanupProgress {
@@ -879,12 +955,7 @@ impl CleanupExecutor {
             // bundle, deleted in an earlier pass). Counting its stale size as
             // "freed" would overstate the result, so only drop it from the UI.
             if !item.path.exists() {
-                // A dry run must not mutate anything, including the caller's
-                // report: the documented invariant is `successful_paths` is
-                // empty and the UI keeps the scan result intact.
-                if !self.settings.dry_run {
-                    report.successful_paths.push(item.path.clone());
-                }
+                report.successful_paths.push(item.path.clone());
                 on_progress(CleanupProgress {
                     completed: index + 1,
                     total,
@@ -896,13 +967,15 @@ impl CleanupExecutor {
 
             if let Err(reason) = self.validate_item(item) {
                 tracing::warn!("cleanup: refused {} ({reason})", item.path.display());
-                if !self.elevated && text_needs_elevation(&reason) {
+                let kind = FailureReason::from_refusal(&item.path, &reason);
+                if refusal_needs_elevation(self.elevated, kind) {
                     report.elevation_required = true;
                 }
-                report.protected.push((
-                    item.path.clone(),
-                    format!("pre-delete validation: {reason}"),
-                ));
+                report.protected.push(ProtectedItem {
+                    path: item.path.clone(),
+                    reason: format!("pre-delete validation: {reason}"),
+                    kind,
+                });
                 on_progress(CleanupProgress {
                     completed: index + 1,
                     total,
@@ -924,9 +997,11 @@ impl CleanupExecutor {
                 if needs_elevation(self.elevated, &e) {
                     report.elevation_required = true;
                 }
-                report
-                    .protected
-                    .push((item.path.clone(), format!("pre-delete revalidation: {e}")));
+                report.protected.push(ProtectedItem {
+                    path: item.path.clone(),
+                    kind: FailureReason::classify(&item.path, &e.to_string()),
+                    reason: format!("pre-delete revalidation: {e}"),
+                });
                 on_progress(CleanupProgress {
                     completed: index + 1,
                     total,
@@ -949,9 +1024,11 @@ impl CleanupExecutor {
                 if !self.elevated && text_needs_elevation(&reason) {
                     report.elevation_required = true;
                 }
-                report
-                    .protected
-                    .push((item.path.clone(), format!("installer re-check: {reason}")));
+                report.protected.push(ProtectedItem {
+                    path: item.path.clone(),
+                    kind: FailureReason::classify(&item.path, &reason),
+                    reason: format!("installer re-check: {reason}"),
+                });
                 on_progress(CleanupProgress {
                     completed: index + 1,
                     total,
@@ -963,11 +1040,10 @@ impl CleanupExecutor {
 
             // Soft delete needs a recovery area on the item's own volume. If the
             // volume cannot host one (read-only media, root ACL, network share)
-            // the item is refused and left untouched — never copied onto the
-            // system volume, which is what this design removes. A dry run asks
-            // the same question without creating anything.
+            // the item is refused and left untouched —never copied onto the
+            // system volume, which is what this design removes.
             let trash_root = if self.settings.soft_delete {
-                match self.trash_root_for(&item.path, !self.settings.dry_run) {
+                match self.trash_root_for(&item.path, true) {
                     Ok(root) => Some(root),
                     Err(unavailable) => {
                         tracing::warn!(
@@ -990,20 +1066,6 @@ impl CleanupExecutor {
                 None
             };
 
-            // Dry run still runs every safety check, but never touches the
-            // filesystem or writes cleanup history.
-            if self.settings.dry_run {
-                report.preview.push((item.path.clone(), size));
-                report.freed_bytes += size;
-                on_progress(CleanupProgress {
-                    completed: index + 1,
-                    total,
-                    current_path: item.path.clone(),
-                    freed_bytes: report.freed_bytes,
-                });
-                continue;
-            }
-
             match self.remove_path(&item.path, size, trash_root.as_ref()) {
                 Ok(trash_path) => {
                     report.freed_bytes += size;
@@ -1022,7 +1084,7 @@ impl CleanupExecutor {
                 }
                 // Windows refuses to move or delete a directory while another
                 // process holds a handle inside it (`ERROR_ACCESS_DENIED`), and
-                // the live TEMP folder is permanently in use — by the browser,
+                // the live TEMP folder is permanently in use —by the browser,
                 // by installers, often by the app itself. Removing what is not
                 // locked is exactly what the user asked for, so degrade to a
                 // per-entry sweep instead of failing the whole item.
@@ -1131,7 +1193,7 @@ impl CleanupExecutor {
         let dest = root.path.join(format!("{stamp}-{name}-{}", Uuid::new_v4()));
         move_entry(path, &dest)?;
         // Provenance is written by the caller after a successful move. If it
-        // fails, the entry is still restorable through CleanupHistory, and the
+        // fails, the entry is still restorable through OperationHistory, and the
         // age-based purge will keep it rather than guessing from mtime.
         Ok(dest)
     }
@@ -1178,7 +1240,11 @@ impl CleanupExecutor {
                 "cleanup: OS-protected item kept {}: {message}",
                 item.path.display()
             );
-            report.protected.push((item.path.clone(), message));
+            report.protected.push(ProtectedItem {
+                path: item.path.clone(),
+                reason: message,
+                kind: FailureReason::Protected,
+            });
         } else {
             tracing::warn!(
                 "cleanup: failed to remove {}: {message}",
@@ -1193,7 +1259,7 @@ impl CleanupExecutor {
     ///
     /// Windows refuses to rename or delete a directory while a handle inside
     /// it is open (`ERROR_ACCESS_DENIED`), and the live TEMP folder is always
-    /// in use — by the browser, by installers, often by this very process.
+    /// in use —by the browser, by installers, often by this very process.
     /// Sweeping the contents is what a "clean TEMP" user actually wants, and a
     /// locked sub-directory is swept in turn instead of blocking its siblings.
     fn sweep_dir(&self, dir: &Path, root: Option<&TrashRoot>, sweep: &mut Sweep) {
@@ -1362,7 +1428,7 @@ fn tree_size(path: &Path) -> u64 {
 /// Symbolic links and Windows reparse points (junctions, mount points).
 /// Deleting what they point at would escape the scanned item's scope.
 #[cfg(windows)]
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -1370,8 +1436,19 @@ fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+/// Whether a pre-delete refusal should set `report.elevation_required`.
+///
+/// Only a permission denial can be cured by elevation. The other refusals
+/// (app-owned directories, recovery areas, user exclusions, protected
+/// locations) are policy decisions: offering "restart as administrator" for
+/// them would be advice that can never work, and on Windows it would also
+/// mislabel a refusal as a macOS sandbox problem.
+fn refusal_needs_elevation(elevated: bool, kind: FailureReason) -> bool {
+    !elevated && kind == FailureReason::PermissionDenied
 }
 
 /// The string-carrying check paths (`validate_item`, installer re-check) lose
@@ -1494,7 +1571,7 @@ pub struct TrashUsage {
 /// Every recovery area this process knows about: the ones enumerated on
 /// mounted volumes, plus the ones cleanup history still references (a volume
 /// that is currently unplugged has no enumerable area, but its records remain).
-pub fn known_trash_roots(locator: &dyn TrashLocator, history: &CleanupHistory) -> Vec<TrashRoot> {
+pub fn known_trash_roots(locator: &dyn TrashLocator, history: &OperationHistory) -> Vec<TrashRoot> {
     let mut roots = locator.roots();
     let mut seen: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
     for entry in history.restorable_entries() {
@@ -1537,7 +1614,7 @@ fn root_label(root: &TrashRoot) -> String {
 
 /// Bytes and entry count a recovery area accounts for in history. Used for an
 /// unmounted volume, where walking is impossible.
-fn history_usage_for(root: &Path, history: &CleanupHistory) -> (u64, usize) {
+fn history_usage_for(root: &Path, history: &OperationHistory) -> (u64, usize) {
     history
         .restorable_entries()
         .iter()
@@ -1556,7 +1633,7 @@ fn history_usage_for(root: &Path, history: &CleanupHistory) -> (u64, usize) {
 /// scan-time snapshots and can differ from what is on disk, while orphaned
 /// entries have no record at all. An unmounted volume is reported separately
 /// with its history figures rather than dropped or presented as empty.
-pub fn trash_usage(locator: &dyn TrashLocator, history: &CleanupHistory) -> TrashUsage {
+pub fn trash_usage(locator: &dyn TrashLocator, history: &OperationHistory) -> TrashUsage {
     let mut usage = TrashUsage::default();
     for root in known_trash_roots(locator, history) {
         let available = locator.volume_available(&root.path);
@@ -1607,7 +1684,7 @@ fn trash_usage_at(trash: &Path) -> (u64, usize) {
 /// Age-based purge across every mounted recovery area. Unmounted volumes are
 /// skipped untouched so their entries keep their real age.
 pub fn purge_old_trash(locator: &dyn TrashLocator, days: u32) -> anyhow::Result<u64> {
-    let history = CleanupHistory::load();
+    let history = OperationHistory::load();
     let now = Utc::now();
     let mut freed = 0;
     for root in locator.roots() {
@@ -1621,9 +1698,9 @@ pub fn purge_old_trash(locator: &dyn TrashLocator, days: u32) -> anyhow::Result<
 
 /// Age-based purge.
 ///
-/// An entry's age comes ONLY from provenance: its [`CleanupHistory`] record or
+/// An entry's age comes ONLY from provenance: its [`OperationHistory`] record or
 /// the trash index written when the entry was moved. File mtime is never used
-/// as a fallback — `fs::rename` preserves the source mtime, so a two-year-old
+/// as a fallback —`fs::rename` preserves the source mtime, so a two-year-old
 /// build directory moved into the recycle area today would otherwise be
 /// permanently deleted on the next launch. Entries with no provenance are
 /// kept and logged instead of being guessed at.
@@ -1631,7 +1708,7 @@ fn purge_old_trash_in(
     trash: &Path,
     days: u32,
     now: DateTime<Utc>,
-    history: &CleanupHistory,
+    history: &OperationHistory,
 ) -> anyhow::Result<u64> {
     if !trash.exists() {
         return Ok(0);
@@ -1685,7 +1762,7 @@ fn purge_old_trash_in(
             } else {
                 on_disk_size(&meta)
             };
-            // One unreadable entry must not abort the whole purge — the same
+            // One unreadable entry must not abort the whole purge —the same
             // policy as `purge_trash_dir`. Skipped entries stay in the recycle
             // area and remain counted/purgeable.
             match force_remove(&path) {
@@ -1722,7 +1799,7 @@ pub struct PurgeSummary {
 /// [`trash_usage`] to refresh the pending figure.
 pub fn purge_all_trash(
     locator: &dyn TrashLocator,
-    history: &CleanupHistory,
+    history: &OperationHistory,
 ) -> anyhow::Result<PurgeSummary> {
     let mut summary = PurgeSummary::default();
     for root in known_trash_roots(locator, history) {
@@ -1854,6 +1931,7 @@ fn actual_on_disk_size(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::category::CleanupCategory;
+    use crate::history::{OperationKind, OperationOutcome, OperationRecord};
     use crate::messages::RuleDescription;
     use crate::models::{RiskLevel, ScanItem, TechStack};
     use crate::paths::TRASH_DIR_NAME;
@@ -1896,6 +1974,52 @@ mod tests {
         assert_eq!(report.successful_paths, vec![src]);
         assert_eq!(report.trashed.len(), 1);
         assert!(report.trashed[0].exists());
+    }
+
+    /// The user stops a long run halfway. The report must say so — a run with
+    /// zero failures otherwise looked like a finished one — and everything
+    /// already in the recovery area has to stay restorable.
+    #[test]
+    fn cancelling_a_run_is_reported_and_keeps_what_was_moved() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("artifact"), "x".repeat(1024)).unwrap();
+        }
+
+        let settings = AppSettings {
+            soft_delete: true,
+            ..Default::default()
+        };
+        let executor = CleanupExecutor::new(settings).with_trash_root(temp.path().join("trash"));
+        let cancel = AtomicBool::new(false);
+        // The flag is polled at the top of each item, so flipping it from the
+        // callback that runs before the first item means "one item, then stop".
+        let report = executor.execute_cancellable(
+            &[scan_item(first.clone()), scan_item(second.clone())],
+            &cancel,
+            |progress| {
+                if progress.completed == 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+
+        assert!(report.cancelled, "the report must not look like a full run");
+        assert_eq!(report.success_count, 1);
+        assert!(second.exists(), "the item after the cancel is untouched");
+        assert!(!first.exists());
+        assert_eq!(report.trashed_entries.len(), 1);
+
+        let record = OperationRecord::cleanup(&report);
+        assert_eq!(record.outcome(), OperationOutcome::Cancelled);
+        assert_eq!(
+            record.trashed.len(),
+            1,
+            "the undo entry survives the cancel"
+        );
     }
 
     #[test]
@@ -1952,47 +2076,6 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_previews_without_touching_files_or_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let src = temp.path().join("target");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("artifact"), "x".repeat(1024)).unwrap();
-
-        let settings = AppSettings {
-            soft_delete: false,
-            dry_run: true,
-            ..Default::default()
-        };
-        let report = CleanupExecutor::new(settings).execute(&[scan_item(src.clone())], |_| {});
-
-        assert!(report.dry_run);
-        assert!(src.exists(), "dry run must not remove anything");
-        assert_eq!(report.success_count, 0);
-        // The UI keys "which rows to drop" off `successful_paths`; a dry run
-        // must leave it empty or the report would silently lose items.
-        assert!(report.successful_paths.is_empty());
-        assert_eq!(report.preview.len(), 1);
-        assert_eq!(report.preview[0].0, src);
-        assert!(report.freed_bytes > 0);
-    }
-
-    #[test]
-    fn dry_run_keeps_vanished_entries_out_of_successful_paths() {
-        let missing = PathBuf::from("/definitely/missing/path/for/clv-test");
-        let settings = AppSettings {
-            soft_delete: false,
-            dry_run: true,
-            ..Default::default()
-        };
-
-        let report = CleanupExecutor::new(settings).execute(&[scan_item(missing)], |_| {});
-
-        assert!(report.dry_run);
-        assert!(report.successful_paths.is_empty());
-        assert_eq!(report.freed_bytes, 0);
-    }
-
-    #[test]
     fn sandbox_container_denials_are_classified_as_protected() {
         // macOS 26 protects every `~/Library/Containers/<bundle>` entry; the
         // OS refuses unlink/rename with EPERM even for the owner.
@@ -2012,6 +2095,51 @@ mod tests {
     }
 
     #[test]
+    fn failure_reason_classifies_common_os_errors() {
+        let path = Path::new("C:\\tmp\\item");
+        assert_eq!(
+            FailureReason::classify(path, "Access is denied. (os error 5)"),
+            FailureReason::PermissionDenied
+        );
+        assert_eq!(
+            FailureReason::classify(
+                path,
+                "The process cannot access the file because it is being used by another process. (os error 32)"
+            ),
+            FailureReason::Busy
+        );
+        assert_eq!(
+            FailureReason::classify(
+                path,
+                "The system cannot find the file specified. (os error 2)"
+            ),
+            FailureReason::NotFound
+        );
+        assert_eq!(
+            FailureReason::classify(path, "The directory is not empty. (os error 145)"),
+            FailureReason::Changed
+        );
+        assert_eq!(
+            FailureReason::classify(
+                Path::new("/Users/x/Library/Containers/com.example.app"),
+                "Operation not permitted"
+            ),
+            FailureReason::Protected
+        );
+        assert_eq!(
+            FailureReason::classify(path, "something unexpected"),
+            FailureReason::Other
+        );
+    }
+
+    #[test]
+    fn failure_reason_defaults_to_other_for_old_records() {
+        let json = r#"{"path":"C:\\tmp\\x","reason":"boom"}"#;
+        let item: FailedCleanupItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.reason_kind, FailureReason::Other);
+    }
+
+    #[test]
     fn history_records_without_failure_details_still_load() {
         // Older `cleanup_history.json` files predate `failed` /
         // `protected_count`; they must keep deserializing.
@@ -2021,7 +2149,7 @@ mod tests {
             "success_count": 1,
             "failed_count": 0
         }"#;
-        let record: CleanupHistoryRecord = serde_json::from_str(json).unwrap();
+        let record: OperationRecord = serde_json::from_str(json).unwrap();
         assert!(record.failed.is_empty());
         assert_eq!(record.protected_count, 0);
         assert!(!record.elevation_required);
@@ -2213,7 +2341,7 @@ mod tests {
             "failed": [{"path": "HKLM\\Software\\Demo", "reason": "denied"}],
             "elevation_required": true
         }"#;
-        let record: CleanupHistoryRecord = serde_json::from_str(json).unwrap();
+        let record: OperationRecord = serde_json::from_str(json).unwrap();
         assert!(record.elevation_required);
         assert_eq!(record.failed.len(), 1);
     }
@@ -2278,12 +2406,15 @@ mod tests {
         assert!(outside.join("user-document.txt").exists());
     }
 
-    fn history_with_trashed_at(path: &Path, timestamp: DateTime<Utc>) -> CleanupHistory {
-        let mut history = CleanupHistory::new();
+    fn history_with_trashed_at(path: &Path, timestamp: DateTime<Utc>) -> OperationHistory {
+        let mut history = OperationHistory::new();
         history.append(
-            CleanupHistoryRecord {
+            OperationRecord {
                 timestamp,
+                kind: OperationKind::Cleanup,
+                outcome: None,
                 freed_bytes: 1024,
+                item_count: 1,
                 success_count: 1,
                 failed_count: 0,
                 trashed: vec![TrashedEntry {
@@ -2294,8 +2425,10 @@ mod tests {
                     kind: crate::cleanup::TrashedEntryKind::File,
                 }],
                 failed: Vec::new(),
+                protected: Vec::new(),
                 protected_count: 0,
                 elevation_required: false,
+                detail: None,
             },
             &TestLocator::new(Vec::new(), Vec::new()),
         );
@@ -2368,7 +2501,7 @@ mod tests {
         // the entry is kept and logged instead.
         let now = Utc::now();
         assert_eq!(
-            purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap(),
+            purge_old_trash_in(&trash, 7, now, &OperationHistory::new()).unwrap(),
             0
         );
         assert!(path.exists());
@@ -2401,7 +2534,7 @@ mod tests {
         );
         save_trash_index_at(&legacy_trash_index_path(&trash), &index).unwrap();
 
-        let freed = purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap();
+        let freed = purge_old_trash_in(&trash, 7, now, &OperationHistory::new()).unwrap();
         assert!(freed > 0);
         assert!(!path.exists(), "legacy-only provenance must still expire");
     }
@@ -2425,7 +2558,7 @@ mod tests {
         );
         save_trash_index(&trash, &index).unwrap();
 
-        let freed = purge_old_trash_in(&trash, 7, now, &CleanupHistory::new()).unwrap();
+        let freed = purge_old_trash_in(&trash, 7, now, &OperationHistory::new()).unwrap();
         assert!(freed > 0);
         assert!(!path.exists());
     }
@@ -2477,7 +2610,7 @@ mod tests {
 
         let settings = AppSettings {
             soft_delete: false,
-            exclude_paths: vec![excluded.clone()],
+            exclude_paths: vec![crate::settings::ExcludePath::all(excluded.clone())],
             ..Default::default()
         };
         let report = CleanupExecutor::new(settings).execute(&[scan_item(src.clone())], |_| {});
@@ -2485,6 +2618,51 @@ mod tests {
         assert_eq!(report.success_count, 0);
         assert_eq!(report.protected.len(), 1);
         assert!(src.exists());
+    }
+
+    #[test]
+    fn a_large_files_only_exclusion_does_not_block_a_cleanup_delete() {
+        // The row protects the large-files list; the user still asked to clean
+        // this path, so the executor's recheck must not read it as "excluded".
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact"), "x".repeat(1024)).unwrap();
+
+        let settings = AppSettings {
+            soft_delete: false,
+            exclude_paths: vec![crate::settings::ExcludePath {
+                path: temp.path().to_path_buf(),
+                scopes: vec![ExcludeScope::LargeFiles, ExcludeScope::Analysis],
+            }],
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(dir.clone())], |_| {});
+        assert_eq!(report.success_count, 1, "{:?}", report.protected);
+        assert!(report.protected.is_empty());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_cleanup_scope_exclusion_still_refuses_the_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("artifact"), "x".repeat(1024)).unwrap();
+
+        let settings = AppSettings {
+            soft_delete: false,
+            exclude_paths: vec![crate::settings::ExcludePath {
+                path: temp.path().to_path_buf(),
+                scopes: vec![ExcludeScope::Cleanup],
+            }],
+            ..Default::default()
+        };
+        let report = CleanupExecutor::new(settings).execute(&[scan_item(dir.clone())], |_| {});
+        assert_eq!(report.success_count, 0);
+        assert_eq!(report.protected.len(), 1);
+        assert_eq!(report.protected[0].kind, FailureReason::UserExcluded);
+        assert!(dir.exists());
     }
 
     #[test]
@@ -2498,7 +2676,7 @@ mod tests {
 
         let settings = AppSettings {
             soft_delete: false,
-            exclude_paths: vec![excluded.clone()],
+            exclude_paths: vec![crate::settings::ExcludePath::all(excluded.clone())],
             ..Default::default()
         };
         let report = CleanupExecutor::new(settings).execute(&[scan_item(cache.clone())], |_| {});
@@ -2662,7 +2840,7 @@ mod tests {
         assert!(!src.exists());
     }
 
-    // ── per-volume recovery areas ─────────────────────────────────────────
+    // 鈹€鈹€ per-volume recovery areas 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
     /// Deterministic locator: each prefix maps to one area. `root_for` mirrors
     /// production by creating the area only when asked. `offline` simulates a
@@ -2729,10 +2907,13 @@ mod tests {
         }
     }
 
-    fn history_entry(path: &Path) -> CleanupHistoryRecord {
-        CleanupHistoryRecord {
+    fn history_entry(path: &Path) -> OperationRecord {
+        OperationRecord {
             timestamp: Utc::now(),
+            kind: OperationKind::Cleanup,
+            outcome: None,
             freed_bytes: 1024,
+            item_count: 1,
             success_count: 1,
             failed_count: 0,
             trashed: vec![TrashedEntry {
@@ -2743,8 +2924,10 @@ mod tests {
                 kind: TrashedEntryKind::File,
             }],
             failed: Vec::new(),
+            protected: Vec::new(),
             protected_count: 0,
             elevation_required: false,
+            detail: None,
         }
     }
 
@@ -2753,7 +2936,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let volume = temp.path().join("Ext");
         let entry_path = volume.join(TRASH_DIR_NAME).join("20260101-item");
-        let mut history = CleanupHistory::new();
+        let mut history = OperationHistory::new();
         history.records.push(history_entry(&entry_path));
         let locator = TestLocator::new(Vec::new(), Vec::new());
 
@@ -2783,7 +2966,7 @@ mod tests {
         fs::create_dir_all(&mount_point).unwrap();
         let entry_path = mount_point.join(TRASH_DIR_NAME).join("20260101-item");
         let area = mount_point.join(TRASH_DIR_NAME);
-        let mut history = CleanupHistory::new();
+        let mut history = OperationHistory::new();
         history.records.push(history_entry(&entry_path));
 
         let locator = TestLocator::offline(
@@ -2814,7 +2997,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let volume = temp.path().join("Ext");
         let entry_path = volume.join(TRASH_DIR_NAME).join("20200101-item");
-        let mut history = CleanupHistory::new();
+        let mut history = OperationHistory::new();
         let mut record = history_entry(&entry_path);
         record.timestamp = Utc::now() - Duration::days(100);
         history.records.push(record);
@@ -2822,12 +3005,12 @@ mod tests {
         // Older than the 90-day cap, but its volume is unplugged: dropping the
         // record would make the entry un-purgeable forever.
         let locator = TestLocator::new(Vec::new(), Vec::new());
-        history.prune_old(&locator);
+        history.prune(&locator);
         assert_eq!(history.records.len(), 1);
 
         // Volume present, file gone -> the stale record is dropped.
         fs::create_dir_all(volume.join(TRASH_DIR_NAME)).unwrap();
-        history.prune_old(&locator);
+        history.prune(&locator);
         assert!(history.records.is_empty());
     }
 
@@ -2841,8 +3024,114 @@ mod tests {
                 .validate_item(&item)
                 .expect_err("a recovery-area path must be refused");
             assert!(
-                err.contains("recovery area"),
+                matches!(err, Refusal::RecoveryArea),
                 "unexpected reason for {name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_item_refuses_an_ancestor_of_the_recovery_area() {
+        // The dangerous direction is the other one: `AppData/Local` is not
+        // inside the recovery area, it contains it. Deleting the ancestor
+        // moves the area — and the undo record written into it — into itself.
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("Volume");
+        fs::create_dir_all(&volume).unwrap();
+        let area = volume.join(TRASH_DIR_NAME);
+        fs::create_dir_all(&area).unwrap();
+
+        let executor = CleanupExecutor::new(AppSettings::default()).with_trash_root(area.clone());
+        let err = executor
+            .validate_item(&scan_item(volume.clone()))
+            .expect_err("an ancestor of the recovery area must be refused");
+        assert!(matches!(err, Refusal::RecoveryArea), "got {err}");
+
+        // A sibling is unaffected: the check is about containment, not the
+        // volume the area happens to sit on.
+        let sibling = temp.path().join("Projects");
+        fs::create_dir_all(&sibling).unwrap();
+        executor
+            .validate_item(&scan_item(sibling))
+            .expect("a sibling of the recovery area is fine");
+    }
+
+    #[test]
+    fn app_owned_paths_are_refused_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("clv-config");
+        let data = temp.path().join("clv-data");
+        let owned = vec![config.clone(), data.clone()];
+
+        for path in [
+            config.clone(),
+            config.join("settings.json"),
+            data.join("trash").join("20260101-x"),
+        ] {
+            assert!(
+                matches!(app_owned_refusal(&path, &owned), Some(Refusal::AppOwned)),
+                "{path:?} must be refused"
+            );
+        }
+        // An ancestor contains the config, so deleting it removes the config.
+        assert!(matches!(
+            app_owned_refusal(temp.path(), &owned),
+            Some(Refusal::AppOwned)
+        ));
+        assert!(
+            app_owned_refusal(&temp.path().join("projects"), &owned).is_none(),
+            "an unrelated directory must stay eligible"
+        );
+    }
+
+    /// A refusal is a policy decision, not a missing privilege. Only a real
+    /// permission denial may set the elevation flag; in particular an
+    /// app-owned directory must never be reported as "restart as
+    /// administrator", which was the macOS-sandbox mislabelling bug.
+    #[test]
+    fn only_permission_denials_ask_for_elevation() {
+        assert!(refusal_needs_elevation(
+            false,
+            FailureReason::PermissionDenied
+        ));
+        assert!(!refusal_needs_elevation(
+            true,
+            FailureReason::PermissionDenied
+        ));
+        for kind in [
+            FailureReason::AppOwned,
+            FailureReason::RecoveryArea,
+            FailureReason::UserExcluded,
+            FailureReason::ProtectedLocation,
+            FailureReason::Protected,
+            FailureReason::Other,
+        ] {
+            assert!(
+                !refusal_needs_elevation(false, kind),
+                "{kind:?} must not ask for elevation"
+            );
+        }
+    }
+
+    #[test]
+    fn refusals_map_to_the_cause_the_ui_names() {
+        let path = Path::new("/tmp/item");
+        for (refusal, kind) in [
+            (Refusal::AppOwned, FailureReason::AppOwned),
+            (Refusal::RecoveryArea, FailureReason::RecoveryArea),
+            (Refusal::UserExcluded, FailureReason::UserExcluded),
+            (Refusal::ContainsExcluded, FailureReason::UserExcluded),
+            (Refusal::TooCloseToRoot, FailureReason::ProtectedLocation),
+            (Refusal::SystemAdvisor, FailureReason::ProtectedLocation),
+            (Refusal::SystemPath, FailureReason::ProtectedLocation),
+            (Refusal::HomeDirectory, FailureReason::ProtectedLocation),
+            (Refusal::LinkOrReparse, FailureReason::ProtectedLocation),
+            (Refusal::ContainsProtected, FailureReason::ProtectedLocation),
+        ] {
+            assert_eq!(
+                FailureReason::from_refusal(path, &refusal),
+                kind,
+                "{refusal:?} must map to {kind:?}"
             );
         }
     }
@@ -2896,7 +3185,7 @@ mod tests {
         // One mounted area (system) and one entry on an unplugged volume.
         let missing_volume = temp.path().join("Ext");
         let missing_entry = missing_volume.join(TRASH_DIR_NAME).join("20260101-gone");
-        let mut history = CleanupHistory::new();
+        let mut history = OperationHistory::new();
         history.records.push(history_entry(&missing_entry));
 
         let locator = TestLocator::new(
@@ -2946,7 +3235,7 @@ mod tests {
 
         let missing_volume = temp.path().join("Unplugged");
         let missing_entry = missing_volume.join(TRASH_DIR_NAME).join("20260101-gone");
-        let mut history = CleanupHistory::new();
+        let mut history = OperationHistory::new();
         history.records.push(history_entry(&missing_entry));
 
         let locator = TestLocator::new(

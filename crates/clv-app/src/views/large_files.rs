@@ -1,17 +1,35 @@
 use crate::app::state::AppStore;
 use crate::i18n::I18n;
 use crate::prelude::*;
-use crate::theme::{colors, corner};
+use crate::theme::{colors, space};
 use clv_core::{
-    CleanupCategory, LARGE_FILE_THRESHOLD_BYTES, LargeFileEntry, RiskLevel, RuleDescription,
-    ScanItem, TechStack, format_bytes,
+    CleanupCategory, LargeFileEntry, RiskLevel, RuleDescription, ScanItem, TechStack, format_bytes,
 };
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 use std::collections::HashSet;
 
 /// Stable selection key for a large-file row (its absolute path).
 fn file_key(path: &std::path::Path) -> String {
     path.display().to_string()
+}
+
+/// Label for the threshold chip and the empty hint. Taken from the report that
+/// produced the list, so a stored 1 MB scan is not labelled with the 100 MB
+/// setting the user has since changed.
+fn threshold_label(report_mb: Option<u64>, setting_mb: u64) -> String {
+    format_bytes(report_mb.unwrap_or(setting_mb).saturating_mul(1024 * 1024))
+}
+
+/// The one place both this page and the dashboard tile read the threshold
+/// from. The tile used to print the *current setting* next to a count from the
+/// old report, which is the same mismatch the page chip had: two numbers, one
+/// of them wrong.
+pub(crate) fn large_file_threshold_label(
+    report: Option<&clv_core::ScanReport>,
+    setting_mb: u64,
+) -> String {
+    threshold_label(report.and_then(|r| r.large_file_threshold_mb), setting_mb)
 }
 
 pub struct LargeFilesView {
@@ -39,7 +57,14 @@ impl Render for LargeFilesView {
             .as_ref()
             .map(|r| r.large_files.clone())
             .unwrap_or_default();
-        let threshold = format_bytes(LARGE_FILE_THRESHOLD_BYTES);
+        // The number that matters is the one that produced this list, not the
+        // current setting: after raising or lowering the threshold the stored
+        // report still holds the old items. Reports written before the field
+        // existed fall back to the setting.
+        let threshold = large_file_threshold_label(
+            store.last_report.as_ref(),
+            store.settings.large_file_threshold_mb,
+        );
         let store_entity = self.store.clone();
         let view_entity = cx.entity();
         let selected = self.selected.clone();
@@ -78,17 +103,23 @@ impl Render for LargeFilesView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .child(ui::page_header(
-                        i18n.large_files_title(),
-                        i18n.large_files_subtitle(&threshold),
-                    ))
+                    .gap(space::x5())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(space::x3())
+                            .child(ui::page_header(
+                                i18n.large_files_title(),
+                                None::<SharedString>,
+                            ))
+                            .child(ui::chip(i18n.large_files_threshold_chip(&threshold))),
+                    )
                     .child(if files.is_empty() {
                         let has_report = store.last_report.is_some();
                         let (title, hint) = if has_report {
                             (
                                 i18n.large_files_empty_after_scan_title(),
-                                i18n.large_files_empty_after_scan_hint(&threshold),
+                                i18n.large_files_empty_after_scan_hint(),
                             )
                         } else {
                             (
@@ -96,7 +127,7 @@ impl Render for LargeFilesView {
                                 i18n.large_files_empty_hint().to_string(),
                             )
                         };
-                        ui::empty_state(IconName::Inbox, title, hint)
+                        ui::empty_state_hint(IconName::Inbox, title, hint)
                             // The empty state used to be a dead end: it explained
                             // why the list was empty but offered no way to fill it.
                             .child(
@@ -117,13 +148,13 @@ impl Render for LargeFilesView {
                             .into_any_element()
                     } else {
                         ui::glass_card()
-                            .p_4()
+                            .p(space::x4())
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap(space::x2())
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap(space::x2())
                                     .items_center()
                                     .justify_between()
                                     .child(
@@ -151,17 +182,16 @@ impl Render for LargeFilesView {
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(crate::theme::font_body())
                                             .text_color(colors::text_secondary())
                                             .child(i18n.large_files_selected(selected_count)),
                                     )
                                     .child(
-                                        ui::std_button(
-                                            Button::new("lf-batch-delete")
-                                                .label(i18n.large_files_delete_selected())
-                                                .danger(),
+                                        ui::danger_cta(
+                                            "lf-batch-delete",
+                                            i18n.large_files_delete_selected(),
+                                            selected_count > 0,
                                         )
-                                        .disabled(selected_count == 0)
                                         .on_click(
                                             cx.listener({
                                                 let store = store_entity.clone();
@@ -180,20 +210,9 @@ impl Render for LargeFilesView {
                                                         return;
                                                     }
                                                     let title = i18n.confirm_delete_files_title();
-                                                    let mut body =
+                                                    let body =
                                                         i18n.confirm_delete_files_body(count);
-                                                    // The executor honours the global dry-run
-                                                    // mode; keep this confirmation honest.
-                                                    let dry_run = store.read(cx).settings.dry_run;
-                                                    if dry_run {
-                                                        body.push_str("\n\n");
-                                                        body.push_str(i18n.dry_run_banner());
-                                                    }
-                                                    let ok_text = if dry_run {
-                                                        i18n.cleanup_ok_dry_run()
-                                                    } else {
-                                                        i18n.dialog_ok()
-                                                    };
+                                                    let ok_text = i18n.dialog_ok();
                                                     let cancel_text = i18n.dialog_cancel();
                                                     let view_entity = cx.entity();
                                                     let store_ok = store.clone();
@@ -208,6 +227,9 @@ impl Render for LargeFilesView {
                                                                 .child(body.clone())
                                                                 .button_props(
                                                                     DialogButtonProps::default()
+                                                                        .ok_variant(
+                                                                            ButtonVariant::Danger,
+                                                                        )
                                                                         .ok_text(ok_text)
                                                                         .cancel_text(cancel_text)
                                                                         .show_cancel(true),
@@ -236,7 +258,7 @@ impl Render for LargeFilesView {
                                         ),
                                     ),
                             )
-                            .children(rows)
+                            .child(v_flex().w_full().children(rows))
                             .into_any_element()
                     }),
             ))
@@ -258,18 +280,22 @@ fn file_row(
     let entry = file.clone();
     let row_id = eid(format!("row-{}", file.path.display()));
     let key = file_key(&file.path);
+    let row = if is_selected {
+        ui::row_selected(ui::list_row())
+    } else {
+        ui::list_row()
+    };
     ui::ctx_menu(
-        h_flex()
-            .id(row_id)
-            .w_full()
-            .p_3()
-            .rounded(corner())
-            .border_1()
-            .border_color(colors::glass_border())
-            .bg(colors::glass_bg_soft())
+        // Flat table row with a hairline seam — the same shape as the cleanup,
+        // analysis and process lists — instead of one card per file.
+        row.w_full()
+            .flex()
+            .py(space::x3())
+            .px(space::x2())
             .justify_between()
             .items_center()
-            .gap_4(),
+            .gap(space::x4())
+            .id(row_id),
         &path,
         &i18n,
     )
@@ -296,27 +322,26 @@ fn file_row(
         v_flex()
             .flex_1()
             .min_w_0()
-            .gap_1()
+            .gap(space::x1())
             .child(
                 div()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(crate::theme::font_title())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors::text_primary())
                     .child(file.name.clone()),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(colors::text_muted())
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(path.display().to_string()),
+                ui::middle_ellipsis_path(path.display().to_string(), ui::PATH_TAIL_CHARS)
+                    .w_full()
+                    .text_size(crate::theme::font_body())
+                    .text_color(colors::text_secondary()),
             ),
     )
     .child(
         div()
-            .text_base()
+            .text_size(crate::theme::font_body())
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors::warn_orange())
+            .text_color(colors::text_primary())
             .child(file.size_human()),
     )
     .child(ui::open_path_button(
@@ -325,10 +350,9 @@ fn file_row(
         &i18n,
     ))
     .child(
-        ui::std_button(
-            Button::new(SharedString::from(format!("del-{}", file.path.display())))
-                .danger()
-                .label(i18n.delete_file()),
+        ui::danger_row(
+            SharedString::from(format!("del-{}", file.path.display())),
+            i18n.delete_file(),
         )
         .on_click({
             let store = store.clone();
@@ -338,23 +362,15 @@ fn file_row(
             move |_, window, cx| {
                 let store_ok = store.clone();
                 let item = large_file_as_item(&entry);
-                let dry_run = store.read(cx).settings.dry_run;
-                let i18n_ok = if dry_run {
-                    i18n.cleanup_ok_dry_run()
-                } else {
-                    i18n.dialog_ok()
-                };
-                let mut body = body.clone();
-                if dry_run {
-                    body.push_str("\n\n");
-                    body.push_str(i18n.dry_run_banner());
-                }
+                let i18n_ok = i18n.dialog_ok();
+                let body = body.clone();
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     alert
                         .title(i18n_title)
                         .child(body.clone())
                         .button_props(
                             DialogButtonProps::default()
+                                .ok_variant(ButtonVariant::Danger)
                                 .ok_text(i18n_ok)
                                 .cancel_text(i18n_cancel)
                                 .show_cancel(true),
@@ -387,5 +403,33 @@ fn large_file_as_item(file: &LargeFileEntry) -> ScanItem {
         description: RuleDescription::R016,
         project_root: file.path.parent().map(std::path::Path::to_path_buf),
         last_modified: file.last_modified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chip and the empty hint must name the threshold that produced the
+    /// list. A report scanned at 1 MB used to be labelled "> 100 MB" because the
+    /// page read a compile-time constant instead.
+    #[test]
+    fn the_chip_names_the_threshold_that_produced_the_list() {
+        assert_eq!(threshold_label(Some(1), 100), "1.0 MB");
+        assert_eq!(threshold_label(Some(100), 1), "100.0 MB");
+        // Reports written before the field existed fall back to the setting.
+        assert_eq!(threshold_label(None, 100), "100.0 MB");
+    }
+
+    /// The dashboard tile uses the same getter, so its count (from the report)
+    /// and its threshold can never come from two different scans.
+    #[test]
+    fn the_dashboard_tile_reads_the_threshold_from_the_report() {
+        let report = clv_core::ScanReport {
+            large_file_threshold_mb: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(large_file_threshold_label(Some(&report), 100), "1.0 MB");
+        assert_eq!(large_file_threshold_label(None, 100), "100.0 MB");
     }
 }

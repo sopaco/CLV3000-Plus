@@ -16,7 +16,7 @@ mod views;
 
 use actions::{
     CloseWindow, ExportReport, NavAgent, NavApps, NavCleanup, NavDashboard, NavLargeFiles,
-    NavProcess, NavSettings, NavStartup, OpenDiagnostics, ScanNow, UndoCleanup,
+    NavProcess, NavSettings, NavStartup, OpenDiagnostics, PrivacyEnterCancel, ScanNow, UndoCleanup,
 };
 use app::state::{AppPage, AppStore};
 use app::{ClvApp, shell::AppShell};
@@ -234,6 +234,14 @@ fn init_window_close_shortcuts(cx: &mut App) {
         bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
     }
     cx.bind_keys(bindings);
+    // Inside the privacy confirmation dialog Enter must cancel, not confirm:
+    // an accidental keypress must not delete traces the user did not click to
+    // delete. The context only matches while that dialog's footer has focus.
+    cx.bind_keys([KeyBinding::new(
+        "enter",
+        PrivacyEnterCancel,
+        Some("PrivacyDialog"),
+    )]);
     cx.on_action(close_active_window);
     let _ = cx.intercept_keystrokes(|event, _window, cx| {
         if event.action.is_some() {
@@ -432,8 +440,12 @@ fn install_panic_hook() {
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "unknown".to_string());
+        // A crash report without a stack is a location, not a diagnosis. This
+        // capture ignores `RUST_BACKTRACE` on purpose, so the file is
+        // self-sufficient on a user's machine where no env var is set.
+        let backtrace = std::backtrace::Backtrace::force_capture();
         let summary = format!(
-            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\n",
+            "CLV3000 Plus {} crashed\nOS: {} {}\nLocation: {}\nMessage: {}\nBacktrace:\n{backtrace}\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,

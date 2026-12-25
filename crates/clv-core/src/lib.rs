@@ -1,8 +1,11 @@
 pub mod agent;
 pub mod agent_sessions;
+pub mod analysis;
+pub mod analysis_snapshots;
 pub mod apps;
 pub mod category;
 pub mod cleanup;
+pub mod history;
 pub mod installer_cache;
 pub mod large_files;
 pub mod locale;
@@ -12,13 +15,24 @@ mod orphan_policy;
 pub mod orphans;
 pub mod orphans_windows;
 pub mod paths;
+pub mod privacy;
+pub mod running_apps;
 pub mod scanner;
 pub mod settings;
 pub mod system_caches;
 pub mod temp_hotspots;
+pub mod treemap;
 pub mod volume_advisor;
 
 pub use agent::detect_agent_projects;
+pub use analysis::{
+    ANALYSIS_MAX_CHILDREN, ANALYSIS_MAX_DEPTH, ANALYSIS_MAX_DIRS, ANALYSIS_MAX_FILES,
+    AnalysisCoverage, AnalysisReport, DirNode, FileNode, analyze, analyze_excluding,
+};
+pub use analysis_snapshots::{
+    AnalysisSnapshot, ChildDelta, SNAPSHOT_MAX_CHILDREN, SNAPSHOT_MAX_PER_ROOT, SnapshotChild,
+    SnapshotStore, SpaceDelta, diff_snapshots, record_analysis,
+};
 pub use apps::{
     AppEntry, AppScanOptions, AppScanProgress, AppScanReport, AppSource, MatchQuality,
     RegistryAppRecord, RegistryHive, RegistryResidueCandidate, RelatedItem, ResidueRoot,
@@ -26,12 +40,16 @@ pub use apps::{
 };
 pub use category::CleanupCategory;
 pub use cleanup::{
-    CleanupExecutor, CleanupHistory, CleanupHistoryRecord, CleanupProgress, CleanupReport,
-    FailedCleanupItem, PurgeSummary, TrashLocator, TrashRoot, TrashRootUsage, TrashUnavailable,
+    CleanupExecutor, CleanupProgress, CleanupReport, FailedCleanupItem, FailureReason,
+    PurgeSummary, TrashLocator, TrashRoot, TrashRootUsage, TrashUnavailable,
     TrashUnavailableReason, TrashUsage, TrashedEntry, TrashedEntryKind, cleanup_allowed_roots,
     known_trash_roots, persist_cleanup_history, purge_all_trash, purge_old_trash, restore_trashed,
     trash_root_of, trash_usage, trashed_entry_available, trashed_entry_volume_label,
     trashed_volume_present,
+};
+pub use history::{
+    HISTORY_MAX_RECORDS, HISTORY_RETENTION_DAYS, OperationDetail, OperationHistory, OperationKind,
+    OperationOutcome, OperationRecord, cleanup_outcome, privacy_outcome, uninstaller_succeeded,
 };
 pub use installer_cache::{
     InstallerCacheCensus, InstallerCacheFile, InstallerCacheReport, InstallerCacheSkipReason,
@@ -48,14 +66,20 @@ pub use messages::{
     rule_description_matches_query,
 };
 pub use models::*;
+pub use privacy::{
+    PrivacyExecutor, PrivacyKind, PrivacyProgress, PrivacyReport, PrivacyRoots, PrivacyTrace,
+    scan_privacy,
+};
+pub use running_apps::{RunningApp, running_apps_in};
 pub use scanner::Scanner;
 pub use settings::{
-    AppSettings, CustomRule, SETTINGS_SCHEMA_VERSION, UiSession, diagnostics_dir,
-    format_scan_paths, load_last_app_scan, load_last_scan, load_settings, load_ui_session,
-    non_absolute_excludes, parse_custom_rules, parse_exclude_paths, parse_scan_paths,
-    save_last_app_scan, save_last_scan, save_settings, save_ui_session, scan_reminder_days,
-    trash_dir,
+    AnalysisViewMode, AppSettings, CustomRule, ExcludePath, ExcludeScope, SETTINGS_SCHEMA_VERSION,
+    UiSession, covered, diagnostics_dir, exclude_path_is_usable, format_scan_paths,
+    load_last_app_scan, load_last_scan, load_settings, load_ui_session, non_absolute_excludes,
+    normalize_excludes, parse_custom_rules, parse_scan_paths, paths_for_scope, save_last_app_scan,
+    save_last_scan, save_settings, save_ui_session, scan_reminder_days, trash_dir,
 };
+pub use treemap::{TreemapRect, squarify};
 
 #[cfg(test)]
 mod tests {
@@ -438,6 +462,35 @@ mod tests {
                 !has_cjk(en),
                 "English text must not contain CJK characters: {en}"
             );
+
+            let impact_zh = desc.impact(Language::Zh);
+            let impact_en = desc.impact(Language::En);
+            let impact_ja = desc.impact(Language::Ja);
+            assert_eq!(
+                impact_zh.is_some(),
+                impact_en.is_some(),
+                "impact en must exist whenever zh exists for {desc:?}"
+            );
+            assert_eq!(
+                impact_zh.is_some(),
+                impact_ja.is_some(),
+                "impact ja must exist whenever zh exists for {desc:?}"
+            );
+            if let (Some(zh), Some(en), Some(ja)) = (impact_zh, impact_en, impact_ja) {
+                assert!(
+                    !zh.trim().is_empty() && !en.trim().is_empty() && !ja.trim().is_empty(),
+                    "empty impact translation for {desc:?}"
+                );
+                assert!(
+                    zh.chars().count() <= 60,
+                    "Chinese impact must be at most 60 characters ({} chars) for {desc:?}: {zh}",
+                    zh.chars().count()
+                );
+                assert!(
+                    !has_cjk(en),
+                    "English impact must not contain CJK characters for {desc:?}: {en}"
+                );
+            }
         }
     }
 

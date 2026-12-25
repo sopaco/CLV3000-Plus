@@ -1,6 +1,6 @@
 use crate::app::state::AppStore;
 use crate::prelude::*;
-use crate::theme::{colors, corner_sm};
+use crate::theme::{colors, corner_sm, space};
 use clv_core::{AppSettings, format_scan_paths};
 
 pub struct OnboardingView {
@@ -44,42 +44,42 @@ impl Render for OnboardingView {
             .justify_center()
             .relative()
             .overflow_hidden()
-            .p_6()
+            .p(space::x6())
             .child(ui::glow_orb_public(200., colors::accent_cyan(), 40., 60.))
             .child(
                 ui::glass_card()
                     .w_full()
                     .max_w(px(580.))
-                    .p_8()
+                    .p(space::x8())
                     .flex()
                     .flex_col()
-                    .gap_6()
+                    .gap(space::x6())
                     .child(
                         h_flex()
-                            .gap_4()
+                            .gap(space::x4())
                             .items_center()
                             .child(ui::brand_logo(56.))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(space::x1())
                                     .child(
                                         div()
-                                            .text_2xl()
+                                            .text_size(crate::theme::font_display())
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(colors::text_primary())
                                             .child(i18n.welcome_title()),
                                     )
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_size(crate::theme::font_body())
                                             .text_color(colors::text_secondary())
                                             .child(i18n.welcome_subtitle()),
                                     ),
                             ),
                     )
-                    .child(h_flex().gap_2().children((0..3).map(|i| {
+                    .child(h_flex().gap(space::x2()).children((0..3).map(|i| {
                         div()
                             .flex_1()
                             .h(px(4.))
@@ -92,17 +92,17 @@ impl Render for OnboardingView {
                     })))
                     .child(if step == 0 {
                         v_flex()
-                            .gap_3()
+                            .gap(space::x3())
                             .child(feature_line(i18n.onboard_feature_1()))
                             .child(feature_line(i18n.onboard_feature_2()))
                             .child(feature_line(i18n.onboard_feature_3()))
                             .into_any_element()
                     } else if step == 1 {
                         v_flex()
-                            .gap_4()
+                            .gap(space::x4())
                             .child(
                                 div()
-                                    .text_base()
+                                    .text_size(crate::theme::font_body())
                                     .text_color(colors::text_secondary())
                                     .child(i18n.choose_mode()),
                             )
@@ -133,28 +133,28 @@ impl Render for OnboardingView {
                             .into_any_element()
                     } else {
                         v_flex()
-                            .gap_3()
+                            .gap(space::x3())
                             .child(
                                 div()
-                                    .text_base()
+                                    .text_size(crate::theme::font_body())
                                     .text_color(colors::text_secondary())
                                     .child(i18n.scan_dirs_intro()),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(crate::theme::font_body())
                                     .text_color(colors::text_muted())
                                     .child(i18n.onboard_custom_paths_hint()),
                             )
                             .child(
                                 ui::soft_card()
-                                    .p_4()
-                                    .text_base()
+                                    .p(space::x4())
+                                    .text_size(crate::theme::font_body())
                                     .text_color(colors::text_primary())
                                     .child(paths_preview),
                             )
                             .child(
-                                h_flex().gap_2().child(
+                                h_flex().gap(space::x2()).child(
                                     ui::action_button(
                                         "onboard-add-folders",
                                         i18n.add_scan_folders(),
@@ -251,7 +251,7 @@ impl Render for OnboardingView {
 
 fn feature_line(text: &str) -> Div {
     h_flex()
-        .gap_3()
+        .gap(space::x3())
         .items_center()
         .child(
             div()
@@ -261,7 +261,7 @@ fn feature_line(text: &str) -> Div {
         )
         .child(
             div()
-                .text_base()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(text.to_string()),
         )
@@ -282,7 +282,7 @@ fn mode_option(
     ) + 'static,
 ) -> impl IntoElement {
     ui::soft_card()
-        .p_4()
+        .p(space::x4())
         .border_1()
         .border_color(if selected {
             colors::accent_cyan()
@@ -299,7 +299,7 @@ fn mode_option(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(space::x1())
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
@@ -310,6 +310,11 @@ fn mode_option(
                         })
                         .child(title),
                 )
-                .child(div().text_sm().text_color(colors::text_muted()).child(desc)),
+                .child(
+                    div()
+                        .text_size(crate::theme::font_body())
+                        .text_color(colors::text_muted())
+                        .child(desc),
+                ),
         )
 }

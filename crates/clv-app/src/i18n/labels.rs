@@ -169,11 +169,16 @@ pub fn scan_category_label(lang: Language, category: CleanupCategory) -> &'stati
             "System Advisory",
             "システムに関するヒント",
         ),
+        AnalysisItem => tr(lang, "空间分析目录", "Analysis Folder", "分析フォルダ"),
     }
 }
 
 pub fn rule_description_label(lang: Language, description: RuleDescription) -> &'static str {
     description.text(lang)
+}
+
+pub fn rule_impact_label(lang: Language, description: RuleDescription) -> Option<&'static str> {
+    description.impact(lang)
 }
 
 pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static str {
@@ -200,6 +205,7 @@ pub fn cleanup_bucket_label(lang: Language, bucket: CleanupBucket) -> &'static s
             "インストーラー キャッシュ",
         ),
         CleanupBucket::AppResidue => tr(lang, "应用残留", "App Residue", "アプリ残留"),
+        CleanupBucket::Analysis => tr(lang, "空间分析", "Space Analysis", "スペース分析"),
     }
 }
 
@@ -228,9 +234,9 @@ pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str
         ),
         CleanupBucket::AiGenerated => tr(
             lang,
-            "AI 编码工具的会话与缓存，清理后历史记录可能无法恢复",
-            "AI coding tool sessions and caches — history may not be recoverable",
-            "AI ツールのセッションとキャッシュ。履歴は復元できない場合があります",
+            "AI 编码工具的会话与缓存，清理后这些工具的对话记录可能无法恢复",
+            "AI coding tool sessions and caches — each tool's own transcripts may not survive",
+            "AI ツールのセッションとキャッシュ。ツール側の対話記録は残らない場合があります",
         ),
         CleanupBucket::SystemCache => tr(
             lang,
@@ -255,6 +261,12 @@ pub fn cleanup_scope_hint(lang: Language, bucket: CleanupBucket) -> &'static str
             "以应用为中心识别的本体与关联残留",
             "App-centric bundles and related residue",
             "アプリ単位で検出した本体と関連残留",
+        ),
+        CleanupBucket::Analysis => tr(
+            lang,
+            "从空间分析中手动选中的目录，删除后可在回收区恢复",
+            "Folders picked in Space Analysis — restorable from the recovery area",
+            "スペース分析で選択したフォルダ。削除後は復元領域から復元できます",
         ),
     }
 }
