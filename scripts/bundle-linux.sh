@@ -150,7 +150,7 @@ EOF
 cat >"$DEB_STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-# Packages up to 1.3.1 shipped the desktop file and icon under the binary name.
+# Packages up to 1.5.1 shipped the desktop file and icon under the binary name.
 # They are not part of this package's file list any more, so dpkg would leave
 # them behind and users would see two launchers.
 rm -f /usr/share/applications/clv3000-plus.desktop

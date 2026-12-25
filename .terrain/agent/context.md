@@ -5,123 +5,127 @@ title: Agent Architecture Context
 source: .
 ---
 
-## 项目概览
+## Project Overview
 
-CLV3000 Plus 是 **Rust 原生桌面磁盘清理工具**（GPUI 渲染，非 Electron），面向近一两年频繁使用 Claude Code、Codex、Cursor 等 AI 编码工具的个人用户：这些工具在用户主目录留下大量「试验项目 + 缓存 + 会话记录」，占据几十 GB 空间。
+CLV3000 Plus is a native desktop disk-cleanup app (Linux, Windows, macOS) for people who run AI coding agents daily. It replaces "dig through folders by feel" with an explainable list: every hit states what it is, why it was matched, and whether removal is safe.
 
-产品把「凭感觉翻文件夹」变成「一张可解释的清单」：每条命中都必须回答**它是什么、为何被识别、删除是否安全**。核心承诺是 `扫描 → 解释 → 勾选 → 安全移除 → 可恢复` 的闭环，且清理走**应用自管、按卷分布的回收区**（同卷 rename，绝不跨卷复制）而非直接删除。
+Scope: abandoned AI experiment projects and agent sessions, cross-stack build artifacts and dependency caches, per-app and browser caches, orphan residues, the Windows Installer cache, and leftovers from uninstalled apps — plus read-only startup/process/large-file inspection and a disk space analysis page. Cleanup is reversible by default through an app-owned, per-volume recovery area.
 
-关键约束：风险分级为一等公民（`Safe`/`Caution`/`Protected`）；领域层不硬编码展示文案（类型化 `RuleDescription` + 三语表）；macOS 与 Windows 差异只允许出现在 `clv-platform`。
+Key constraints: risk classification is first-class (`Safe`/`Caution`/`Protected`); no user-facing strings hard-coded in the domain layer; macOS/Windows/Linux differences allowed only in `clv-platform`; exactly one UI dependency (`gpui-kit`).
 
-## 架构设计
+## Architecture
 
-**容器划分**：单 Cargo workspace，三个 crate，依赖方向严格单向。
+Single Cargo workspace, three crates, strictly one-way dependencies.
 
-| 容器 | 角色 | 允许依赖 |
-|------|------|----------|
-| `clv-app` | 二进制 `clv3000-plus`：GPUI 窗口、视图、状态存储、托盘、i18n、主题 | `clv-platform`、`clv-core` |
-| `clv-platform` | OS 能力适配：磁盘、进程、启动项、提权、文件选择、Windows 注册表/MSI、每卷回收区定位 | `clv-core` |
-| `clv-core` | 纯领域逻辑：扫描、规则、清理、回收区语义、应用/Agent/系统级发现 | 仅通用 crate（无 UI） |
+| Container | Role | Depends on |
+|-----------|------|------------|
+| `clv-app` | Binary `clv3000-plus`: GPUI window, 11 pages, `AppStore`, tray, i18n, theme, worker bridges | `clv-platform`, `clv-core` |
+| `clv-platform` | OS adapters: volumes, processes, startup items, elevation, file dialogs, Windows registry/MSI, per-volume recovery-area location | `clv-core` |
+| `clv-core` | Pure domain: scan, rules, cleanup, recovery-area semantics, app/agent/system/privacy/analysis discovery | general crates only, no UI |
 
-**分层与横切约定**
+Layering and cross-cutting conventions:
 
-- 领域层可离屏单测：`clv-core` 不依赖 GPUI，测试用临时目录 + `isolated_settings` 注入。
-- 平台差异收敛：`clv-core` 通过 `Scanner::with_windows_inputs(..)`、`with_installer_verifier(..)` 注入平台数据，通过 `CleanupExecutor::with_trash_locator(..)` 注入卷判定（`TrashLocator` trait）；非桌面调用方不注入即回落为「系统卷按用户回收区」，行为不变。
-- 风险贯穿三层：扫描产出 `RiskLevel` → 视图默认只勾 `Safe` → 执行器 `validate_item` 拒绝 `Protected` 与 `SystemAdvisor`。
-- 文案与分类解耦：`ScanItem.description` 是 `RuleDescription` 枚举，UI 层按 `Language` 解析；`CleanupCategory` 驱动 `CleanupBucket` 分桶与过滤器，禁止用中文字符串做业务判断。
-- **单一策略来源**：孤儿残留的槽位表、缓存/日志白名单与 containment 校验只在 `orphan_policy.rs` 定义，清理扫描（`orphans*`）与 apps 视图（`apps.rs`）同时调用，避免两侧口径漂移。
-- **运行时模型**：单主窗口 + 全局 `AppStore`（`Entity`）；扫描/清理/应用扫描跑在 `std::thread`，用 `mpsc::sync_channel` 回传 `Progress/Done`，`AppStore` 用 `cx.spawn` 异步轮询队列并 `cx.notify()`；进度刷新只通知独立 `ProgressHud`，避免整棵树 5 Hz 重建。
+- **Testable domain**: `clv-core` never imports GPUI; platform data is injected (`Scanner::with_windows_inputs`, `CleanupExecutor::with_trash_locator` / `with_installer_verifier` / `with_elevated`). Without injection the executor falls back to the user recovery area on the system volume.
+- **Risk end to end**: scan emits `RiskLevel` → default selection is `Safe` only → `CleanupExecutor::validate_item` re-checks and refuses `Protected` and `SystemAdvisor` items.
+- **Typed descriptions**: `ScanItem.description` is a `RuleDescription` enum, resolved per `Language` in the UI layer; `CleanupCategory` drives `CleanupBucket` and page filters — never Chinese strings as business logic.
+- **Single policy source**: orphan slot tables, cache/log whitelists and containment checks live only in `orphan_policy.rs`, shared by orphan scans and the apps view.
+- **Runtime model**: one main window plus a global `AppStore` (`Entity`, also kept in a static registry for shortcut dispatch). Work runs on `std::thread`, results travel over `mpsc::sync_channel(64)`; `AppStore` polls via `cx.spawn` and calls `cx.notify()`. Progress ticks (throttled ~300 ms) only redraw a standalone `ProgressHud`, so the page tree is not rebuilt at scan frequency.
+- **Global busy gate**: scan, cleanup, app scan and app uninstall are mutually exclusive; starting a scan while one runs sets `scan_restart_pending` and cancels the current run.
 
-## 模块地图
+## Module Map
 
-| 模块 | 职责 | 主要路径 |
-|------|------|----------|
-| 领域模型与分类 | `ScanItem`/`ScanReport`/`RiskLevel`/`TechStack`/`CleanupBucket`/`CleanupCategory`，默认勾选集合、分桶启发式 | `crates/clv-core/src/models.rs`、`category.rs` |
-| 扫描引擎 | 多阶段扫描上下文、时间预算、目录尺寸复用缓存（15 min TTL）、活跃项目降级、去重与嵌套剪枝、进度节流 | `crates/clv-core/src/scanner.rs` |
-| 规则表与设置 | 项目/全局固定规则、规则受保护子目录（`exclude_subpaths`）、markers、自定义 glob 规则、schema 迁移、持久化路径 | `crates/clv-core/src/settings/`、`paths.rs` |
-| 清理执行器与回收区 | 路径/规则二次复核、allowed roots、dry-run、同卷移入回收区、按卷用量与过期清除、历史与还原 | `crates/clv-core/src/cleanup.rs` |
-| 应用卸载域 | 枚举已装/游离/注册表应用，按槽位策略展开残留（`MatchQuality`），合并失效 CLI 链接与 `.lnk`/注册表残留输入，复用清理管线 | `crates/clv-core/src/apps.rs` |
-| Agent 项目识别 | 已知会话/缓存目标、按 `project_root` 聚合、`AgentReasonPart` 结构化原因、僵尸与 Git 活跃判定 | `crates/clv-core/src/agent.rs`、`agent_sessions.rs`、`messages/agent_reason.rs` |
-| 系统级发现 | 逐应用缓存、浏览器白名单缓存、孤儿残留（共用槽位策略表）、临时目录逐子项热点、卷级诊断项 | `system_caches.rs`、`orphans.rs`、`orphans_windows.rs`、`orphan_policy.rs`、`temp_hotspots.rs`、`volume_advisor.rs` |
-| Windows 安装包缓存 | `C:\Windows\Installer` 孤儿/被取代 `.msi`/`.msp` 判定（证据驱动） | `installer_cache.rs`、`clv-platform/src/windows_installer.rs` |
-| 平台适配层 | 磁盘卷、进程枚举/结束、启动项、提权重启、系统对话框、Windows 应用与注册表、每卷回收区定位 | `crates/clv-platform/src/*`、`trash.rs` |
-| 应用外壳与状态 | `ClvApp`/`AppStore`/`AppShell`、导航 action、托盘、单例窗口、进度 HUD | `crates/clv-app/src/app/`、`main.rs`、`tray.rs`、`actions.rs` |
-| 视图与共享 UI | 9 个页面（含 Onboarding）、虚拟列表行高常量、风险徽章、搜索输入、安全提示、分区信息弹窗 | `crates/clv-app/src/views/`、`ui/` |
-| 文案、主题与构建 | zh/en/ja 文案、6 种主题偏好、设计 token、规则三语生成脚本、双平台打包 | `i18n/`、`theme.rs`、`scripts/` |
+| Module | Responsibility | Primary paths |
+|--------|----------------|---------------|
+| Domain model & buckets | `ScanItem`/`ScanReport`/`RiskLevel`/`TechStack`/`CleanupBucket`/`CleanupCategory`, default selection, bucket heuristics | `crates/clv-core/src/models.rs`, `category.rs` |
+| Scan engine | Phased scan, time budget, 15-minute directory-size cache, active-project downgrade, nesting prune, progress throttle | `crates/clv-core/src/scanner.rs` |
+| Rules & settings | Project/global rule tables, protected subpaths, markers, custom glob rules, schema migration, persistence paths | `crates/clv-core/src/settings/`, `paths.rs` |
+| Cleanup executor & recovery area | Path/rule revalidation, allowed roots, dry-run, same-volume move, per-volume usage and purge, restore | `crates/clv-core/src/cleanup.rs` |
+| App uninstall domain | Enumerate installed/orphan/registry apps, expand residues by slot policy, `MatchQuality` ranking, merge CLI/link/registry inputs | `crates/clv-core/src/apps.rs` |
+| Agent project detection | Known session/cache roots, grouping by `project_root`, structured `AgentReasonPart`, zombie and Git-activity veto | `agent.rs`, `agent_sessions.rs`, `messages/agent_reason.rs` |
+| System-level discovery | Per-app caches, browser whitelist caches, orphan residue, temp hotspots, volume advisor | `system_caches.rs`, `orphans.rs`, `orphans_windows.rs`, `orphan_policy.rs`, `temp_hotspots.rs`, `volume_advisor.rs` |
+| Installer cache | Orphaned/superseded `.msi`/`.msp` judged from product and patch records | `installer_cache.rs`, `crates/clv-platform/src/windows_installer.rs` |
+| Space analysis | Bounded tree measurement, squarified treemap, history snapshots and deltas | `analysis.rs`, `treemap.rs`, `analysis_snapshots.rs` |
+| Privacy traces | Narrow named trace locations, irreversible deletion, audit-only history | `crates/clv-core/src/privacy.rs` |
+| Platform adapters | Disk volumes, processes, startup, elevation, dialogs, Windows apps/registry/MSI, `TrashLocator` impl | `crates/clv-platform/src/*` |
+| App shell, views, i18n | `ClvApp`/`AppStore`/`AppShell`, 11 pages, tray, themes, triple-language strings | `crates/clv-app/src/app/`, `views/`, `ui/`, `i18n/`, `theme.rs` |
 
-## 核心流程
+## Core Flows
 
-**1. 扫描（Scan）**
+**1. Scan**
 
-1. `AppStore::start_scan` 先过全局忙门（扫描/清理/应用扫描互斥），重置进度字段并创建 `Arc<AtomicBool>` 取消令牌。
-2. `spawn_scan` 起工作线程：先取平台输入（注册表/AppData/快捷方式/安装包普查），构造 `Scanner::new(settings).with_windows_inputs(..)`。
-3. `scan_cancellable` 按阶段推进：准备 → 路径发现 → 项目扫描 → Agent 会话 → 系统缓存 → 孤儿 → 安装包 → 卷诊断；受 `deadline`/`max_depth` 约束，超预算置 `budget_exceeded`；回收区（`.clv-trash`）在所有遍历中被跳过。
-4. 进度经节流通道推送；`Done(ScanReport)` 写回 `AppStore`，`save_last_scan` 落盘，默认勾选 = 全部 `Safe` 项。
-5. 结束态区分四种文案：已取消 / 预算耗尽 / 有错误 / 完成；预算耗尽与有错误绝不显示为「干净完成」。
+1. `AppStore::start_scan` passes the global busy gate, resets counters, creates an `Arc<AtomicBool>` cancel token and calls `spawn_scan`.
+2. The worker collects platform inputs (registry/AppData/shortcuts, plus the Installer census when `include_installer_cache` is on), then builds `Scanner::new(settings).with_windows_inputs(..)`.
+3. `scan_cancellable` advances in phases: preparing → discovering paths → project scanning → agent sessions → system caches → orphan residue → installer cache → volume advisor, bounded by `scan_budget_ms` (default 120 s) and `max_scan_depth` (default 8); recovery areas (`.clv-trash`) are skipped everywhere.
+4. `Done(ScanReport)` writes `last_report`, persists `last_scan.json`, selects all `Safe` items, and distinguishes four end states: cancelled / budget exceeded / completed with errors / complete — a truncated scan never reads as "clean".
+5. Hits below 1 MiB are dropped, symlinks are skipped, and repeated scans within `REUSE_TTL` reuse cached directory sizes.
 
-**2. 清理与撤销（Clean / Undo）**
+**2. Cleanup and undo**
 
-1. `run_cleanup` 只取**当前视图可见**的勾选项（另有 `run_cleanup_all` 显式全量，两者都排除 `Protected`）。
-2. `spawn_cleanup` 将 `RegistryLeftover` 与文件项分流；快照 `dry_run`，计算 `cleanup_allowed_roots`，注入提权状态、每卷回收区定位器与安装包二次校验器。
-3. `CleanupExecutor::validate_item` 逐项复核绝对路径/组件、系统路径、回收区组件名、allowed roots、`exclude_paths`（含反向嵌套）、规则受保护子目录、链接与 reparse point；落盘前再复核一次。
-4. 文件项**移入自身所在卷**的回收区（系统卷为按用户回收区，其他本地卷为 `<卷根>/.clv-trash`）；卷无法建立回收区（只读、ACL 拒绝、网络共享）时逐项拒绝且原文件不动，摘要按卷标签说明。
-5. 注册表项走 `reg export` 备份后删除（`kind = RegistryKey`），提权缺失时置 `elevation_required`，UI 转为「以管理员身份重启」动作。
-6. 撤销与清空：`restore_trashed` 把文件移回原路径；未挂载卷的条目保留在历史与还原列表中并标「卷未挂载」；`purge_old_trash`/`purge_all_trash` 逐卷执行，未挂载卷单独报告而不冒充成功。
+1. `run_cleanup` takes only currently visible selected items (plus an explicit `run_cleanup_all`); both exclude `Protected`.
+2. `spawn_cleanup` splits `RegistryLeftover` from file items, snapshots free disk space, computes `cleanup_allowed_roots`, and injects elevation state, the per-volume trash locator and the installer re-verifier.
+3. `validate_item` re-checks absolute path components, system paths, trash component names, allowed roots, exclusions (including reverse nesting), rule-protected subpaths, links and reparse points — once before and once during the move.
+4. Files move into the recovery area of **their own volume**: system volume → app-data `trash/`, other local volumes → `<volume>/.clv-trash`. A volume that cannot host an area (read-only, ACL denial, network share) refuses each item and leaves the original untouched.
+5. Registry keys are exported with `reg export` before deletion; missing elevation marks `elevation_required` and the UI offers an elevated relaunch.
+6. Undo: `restore_trashed` moves entries back; records for unmounted volumes are kept and labelled "volume not mounted"; `purge_old_trash` / `purge_all_trash` run per volume and report unavailable volumes instead of faking success.
 
-**3. 应用卸载（Apps）**
+**3. App uninstall and agent inspection**
 
-1. `scan_apps` 产出 `AppScanReport`：`AppEntry` = 本体 + `related_items`；`AppSource` 区分标准/用户/游离/孤儿/注册表来源。
-2. 残留匹配按 `MatchQuality`（BundleId > Name > Fuzzy）定级；只有精确匹配且 `Safe` 才预勾，Fuzzy 永不预勾；残留按槽位策略展开，只列缓存/日志子目录。
-3. 确认后本体与勾选残留一并进入同一回收管线；Windows 可先调 `run_uninstaller` 执行官方卸载串，再清理残留；`HKCU` 键先备份再删，`HKLM` 视为 `Protected`。
+1. `scan_apps` produces an `AppScanReport` of `AppEntry` (bundle plus `related_items`) with `AppSource` separating standard/user/orphan/registry origins.
+2. Residues are ranked by `MatchQuality` (BundleId > Name > Fuzzy); only exact `Safe` matches are pre-selected, fuzzy matches never are, and only cache/log subdirectories are listed.
+3. Confirmed app bodies and residues reuse the same cleanup pipeline; on Windows an official uninstaller can run first. `HKCU` keys are backed up before removal; `HKLM` is `Protected`.
+4. `detect_agent_projects` groups items by `project_root`, adds known agent roots, and surfaces projects from name patterns (vetoed by an active Git reflog), marker files (14-day inactivity gate) or zombie state (all items older than 30 days), each expressed as `AgentReasonPart`.
 
-**4. Agent 项目与系统巡检**
+**4. Space analysis and privacy sweep**
 
-1. `detect_agent_projects` 按 `project_root` 聚合扫描项，合并已知 Agent 根目录，计算栈、体量、最后修改与不活跃天数。
-2. 触发规则：名称命中（被 Git reflog 活跃否决）、marker 命中（14 天不活跃门）、僵尸项目（全部条目 >30 天）——对应 `AgentReasonPart` 结构化原因，UI 按语言格式化。
-3. 启动项/进程/大文件/磁盘为只读巡检视图；卷级消费者（休眠文件、页面文件、WinSxS）标 `SystemAdvisor`，仅供诊断。
+1. The Analysis page measures one folder tree with `analyze_excluding` (depth 6, ≤64 children, ≤64 files, ≤40 000 dirs) and renders either a list with share bars and breadcrumb or a squarified treemap computed by pure `treemap::squarify`.
+2. Deletion goes through `AppStore::cleanup_paths` → `CleanupExecutor`, so analysis deletions keep restorability and are bucketed as `Analysis`.
+3. A finished analysis records a snapshot (root + top 64 children, last 10 per root, stored in `app_data_dir`), enabling "since N days ago, +1.2 GB" deltas.
+4. The Privacy page scans named trace areas (agent transcripts, shell history, recent-file lists) via `scan_privacy(PrivacyRoots, exclude_paths)` and deletes them outright through `PrivacyExecutor` — no recovery area, no undo. A custom dialog keeps focus and Enter on Cancel (`PrivacyEnterCancel`); history keeps an audit-only record.
 
-## 技术选型
+## Tech Stack
 
-- **语言/构建**：Rust，edition 2024，workspace 版本 `1.3.1`；release `lto=fat`、`codegen-units=1`、`panic=abort`、`opt-level=z`、`strip`。
-- **UI**：`gpui-kit 0.12`（Longbridge 工具箱，仅此一个 UI 依赖）、GPUI 渲染；自定义 `TitleBar`、`uniform_list` 虚拟列表、`InputState`/`Textarea`、内置按钮变体与 `AlertDialog` 确认框。
-- **系统集成**：`tray-icon` + `muda`（托盘/菜单）、`rfd`（文件夹选择）、`sysinfo`（进程/内存/磁盘）、`directories`（`ProjectDirs` 路径）、`walkdir`（遍历）、`uuid`（条目 ID）、`chrono`（时间）。
-- **平台 crate**：Windows `winreg` + `windows-sys`（MSI API、Shell、COM、提权、`GetVolumePathNameW`/卷序列号）；macOS `objc` + `plist`（外观/LaunchAgent）；Unix `libc`（`st_dev` 卷判定）。
-- **序列化/配置**：`serde` + `serde_json`，设置 `SETTINGS_SCHEMA_VERSION = 3`（v2→v3 迁移把软删除默认翻转为可恢复）显式迁移，报告文件均为 JSON。
-- **可观测性**：`tracing` + `tracing-subscriber`（env-filter），日志/崩溃/诊断导出统一落 `diagnostics_dir()`。
-- **构建与打包**：`build.rs`（图标同步 + Windows 资源嵌入，按 `CARGO_CFG_TARGET_OS` 判定）、`embed-resource`、`rust-embed` 资源、`scripts/bundle-macos.sh`、`scripts/bundle-windows.ps1`。
-- **规则本地化流水线**：`scripts/rule-description-translations.json` → `scripts/generate-rule-descriptions.py` 生成 `RuleDescription` 枚举（禁止手改）。
+- **Language/build**: Rust edition 2024, workspace version `1.5.1`, resolver 2; release profile `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `opt-level = "z"`, `strip`.
+- **UI**: `gpui-kit 0.12` as the only UI dependency — GPUI direct rendering, custom title bar, `uniform_list` virtual lists, `InputState`/`Textarea`, built-in button variants, `AlertDialog` footers; 6 theme preferences (System, Defender, Blossom, Neon, Aurora, Fluent).
+- **System integration**: `tray-icon` + `muda`, `rfd` (folder picking), `sysinfo 0.40` (process/memory/disk), `directories 6` (`ProjectDirs`), `walkdir`, `uuid`, `chrono`, `open`.
+- **Platform crates**: Windows `winreg` + `windows-sys` (MSI API, Shell, COM, elevation); macOS `objc` + `plist`; Unix `libc` (`st_dev` volume identity).
+- **Serialization/config**: `serde` + `serde_json`, `SETTINGS_SCHEMA_VERSION = 3` with explicit migration (v2→v3 flips soft-delete default to recoverable); all reports are JSON.
+- **Observability**: `tracing` + `tracing-subscriber` (env-filter); logs, crash and diagnostic exports land in `diagnostics_dir()`.
+- **Packaging**: `build.rs` (icon sync, Windows resource embedding by `CARGO_CFG_TARGET_OS`), `embed-resource`, `rust-embed`, `scripts/bundle-linux.sh`, `bundle-macos.sh`, `bundle-windows.ps1`.
+- **Rule localization pipeline**: `scripts/rule-description-translations.json` → `generate-rule-descriptions.py` → `RuleDescription` enum (auto-generated, never hand-edited).
 
-## 系统边界
+## System Boundaries
 
-| 边界 | 内容 | 信任/安全策略 |
-|------|------|----------------|
-| 用户文件系统 | 配置的扫描根、项目构建产物、包管理器缓存、`$TEMP` 子项、大文件 | 最小条目阈值 1 MiB；跳过符号链接；不猜测尺寸；嵌套项剪枝；整目录规则若含受保护子目录（huggingface/torch 等）则整条不提供 |
-| macOS 用户域 | `~/Library`（Caches/Containers/Group Containers/Saved State/WebKit）、`/Applications`、launchd 标签 | 孤儿判定要求合法反向域名 bundle id + 90 天未改；混合槽位只列缓存/日志子目录；沙箱容器可能被 OS 拒绝，单列 `protected` |
-| Windows 注册表 | `HKLM`/`HKCU` 卸载键、`Software\<vendor>` 残留、启动项 Run 键 | `HKCU` 先 `reg export` 备份后删；`HKLM` 需提权且默认 `Protected`；注册表只作孤儿证据，不产出可删路径 |
-| Windows Installer | `C:\Windows\Installer` 的 `.msi`/`.msp`；MSI 产品/补丁清单 | 双清单交叉验证；不可读即保留；普查不完整则整源跳过；删除前逐项二次校验；需管理员令牌 |
-| 进程与启动项 | 运行中进程、可执行路径、登录启动项 | 仅枚举与开关；结束进程需显式操作 |
-| 权限边界 | 普通令牌 vs 提权令牌 | `relaunch_elevated` 传递 `--scan`；失败原因映射为可操作提示，不静默 |
-| 回收区 | 应用自管且按卷分布：系统卷 `data_local_dir()/trash`，其他本地卷 `<卷根>/.clv-trash`（Windows 隐藏属性） | 同卷 rename，不跨卷复制；卷身份由平台判定（Unix `st_dev`、Windows `GetVolumePathNameW`+卷序列号）；网络共享/不可解析卷拒绝；`validate_item` 按路径组件名拒绝回收区内路径；溯源索引存于回收区内部；未挂载卷保留记录并单独报告 |
-| 网络 | 仅「打开产品站点」外链；无遥测、无云端同步 | 清理判断完全本地完成 |
+| Boundary | Content | Trust / safety policy |
+|----------|---------|-----------------------|
+| User filesystem | Configured scan roots, build artifacts, package-manager caches, `$TEMP` children, large files | 1 MiB minimum entry; symlinks skipped; no size guessing; nested items pruned; a whole-directory rule is withdrawn if it contains protected subpaths (huggingface/torch and similar) |
+| macOS user domain | `~/Library` (Caches/Containers/Group Containers/Saved State/WebKit), `/Applications`, launchd labels | Orphans require a valid reverse-DNS bundle id plus 90 days untouched; mixed slots expose only cache/log subdirectories; sandboxed containers may be OS-denied and are reported separately |
+| Windows registry | `HKLM`/`HKCU` uninstall keys, `Software\<vendor>` residue, Run keys | `HKCU` exported with `reg export` before delete; `HKLM` needs elevation and stays `Protected`; registry serves as orphan evidence only, never as a deletable path |
+| Windows Installer | `C:\Windows\Installer` `.msi`/`.msp`, MSI product/patch inventory | Cross-check two inventories; unreadable means kept; an incomplete census skips the whole source; every item is re-verified right before removal; admin token required |
+| Processes & startup | Running processes, executable paths, login items | Enumerate and toggle only; killing a process is an explicit action |
+| Privilege boundary | Normal vs elevated token | `relaunch_elevated` forwards `--scan`; failure reasons surface as actionable prompts, never silently |
+| Recovery area | App-owned, per volume: system volume `data_local/trash`, other local volumes `<volume root>/.clv-trash` (hidden on Windows) | Same-volume rename only, never a cross-volume copy; volume identity from the platform (`st_dev`, `GetVolumePathNameW` + serial); network shares and unresolvable volumes refused; paths with a trash component rejected; provenance index stored inside the area; unmounted volumes keep records |
+| Network | Only the "open product site" link; no telemetry, no cloud sync | All cleanup decisions are local |
 
-**持久化位置**（`ProjectDirs("com","clv3000","plus")`）：`settings.json`、`ui_session.json`、`last_scan.json`、`last_app_scan.json`、`cleanup_history.json`（config 目录）；`trash/`（系统卷回收区）、`diagnostics/`（data_local 目录）；其他卷的 `.clv-trash` 与溯源索引留在各自卷上。
+**Persistence** (`ProjectDirs("com", "clv3000", "plus")`): `settings.json`, `ui_session.json`, `last_scan.json`, `last_app_scan.json`, `cleanup_history.json` (history kept 90 days / 500 records) in config; `trash/` and `diagnostics/` under data-local; analysis snapshots in `app_data_dir` (isolated by `CLV_DATA_DIR`); other volumes host their own `.clv-trash` plus index.
 
-## 代码映射索引
+## Code Map Index
 
-| 概念 | 位置 | 备注 |
-|------|------|------|
-| 工作区与依赖版本 | `Cargo.toml` | members 三 crate；`gpui-kit = "0.12"` |
-| 领域类型、风险与分桶 | `crates/clv-core/src/models.rs`、`category.rs` | `ScanItem`、`RiskLevel`、`CleanupBucket`、`CleanupCategory::cleanup_bucket` |
-| 扫描引擎 | `crates/clv-core/src/scanner.rs` | 阶段推进、预算、复用缓存、活跃项目降级、回收区跳过 |
-| 固定规则表与三语生成 | `crates/clv-core/src/settings/{project_rules,global_rules,rule}.rs`、`scripts/` | `exclude_subpaths` 声明受保护子目录；新增规则需同步三语表并跑生成脚本 |
-| 设置与持久化 | `crates/clv-core/src/settings/mod.rs`、`paths.rs` | `AppSettings`、`trash_dir`、`save_last_scan`、`TRASH_DIR_NAME`/`path_has_trash_component` |
-| 清理与回收区 | `crates/clv-core/src/cleanup.rs` | `CleanupExecutor`、`TrashLocator`、`trash_usage`、`purge_old_trash`、`restore_trashed` |
-| 每卷回收区定位 | `crates/clv-platform/src/trash.rs` | `TrashVolumes` 实现 `TrashLocator`；写探针、卷可用性判定 |
-| 孤儿残留策略 | `crates/clv-core/src/orphan_policy.rs`、`orphans.rs`、`orphans_windows.rs` | 槽位表 + 缓存/日志白名单，扫描与 apps 共用 |
-| 应用卸载域 | `crates/clv-core/src/apps.rs` | `AppEntry`、`MatchQuality`、`scan_apps`、`WindowsScanInputs` |
-| Agent 识别 | `crates/clv-core/src/agent.rs`、`agent_sessions.rs` | 原因组合与僵尸判定 |
-| 平台能力 | `crates/clv-platform/src/` | `disk.rs`、`process.rs`、`startup.rs`、`elevation.rs`、`trash.rs`、`windows_apps.rs`、`windows_installer.rs` |
-| 应用状态与流程 | `crates/clv-app/src/app/state.rs` | `AppStore`、`AppPage`、`CleanupScope`、`pending_trash_roots` |
-| 服务桥接 | `crates/clv-app/src/services/{scan,cleanup,apps}.rs` | 线程 + mpsc + poll 模式 |
-| 视图与 UI 组件 | `crates/clv-app/src/views/`、`crates/clv-app/src/ui/` | 9 页面；`security.rs` 风险提示；dashboard 分区弹窗 |
-| 启动、托盘、主题、文案 | `crates/clv-app/src/main.rs`、`tray.rs`、`theme.rs`、`i18n/` | `--minimized`/`--scan` 参数、5 套皮肤 |
+| Concept | Location | Notes |
+|---------|----------|-------|
+| Workspace and dependency versions | `Cargo.toml` | Three members; `gpui-kit = "0.12"`; version `1.5.1` |
+| Domain types, risk, buckets | `crates/clv-core/src/models.rs`, `category.rs` | `ScanItem`, `RiskLevel`, `CleanupBucket`, `item_cleanup_bucket` |
+| Scan engine | `crates/clv-core/src/scanner.rs` | Phases, budget, `REUSE_TTL`, `ACTIVE_PROJECT_DAYS`, trash skip |
+| Rule tables and localization | `crates/clv-core/src/settings/{project_rules,global_rules,rule}.rs`, `scripts/` | `exclude_subpaths` declares protected subdirectories |
+| Settings and paths | `crates/clv-core/src/settings/mod.rs`, `paths.rs` | `AppSettings`, `trash_dir`, `TRASH_DIR_NAME`, `save_last_scan` |
+| Cleanup and recovery area | `crates/clv-core/src/cleanup.rs` | `CleanupExecutor`, `TrashLocator`, `trash_usage`, `purge_*`, `restore_trashed` |
+| Per-volume recovery locator | `crates/clv-platform/src/trash.rs` | `TrashVolumes`, write probe, mount detection |
+| Orphan residue policy | `crates/clv-core/src/orphan_policy.rs`, `orphans.rs`, `orphans_windows.rs` | Slot tables plus cache/log whitelists shared with the apps view |
+| App uninstall domain | `crates/clv-core/src/apps.rs` | `AppEntry`, `MatchQuality`, `WindowsScanInputs`, `scan_apps` |
+| Agent detection | `crates/clv-core/src/agent.rs`, `agent_sessions.rs`, `messages/agent_reason.rs` | Reason composition and zombie/Git veto |
+| Space analysis | `crates/clv-core/src/analysis.rs`, `treemap.rs`, `analysis_snapshots.rs` | Bounded tree, `squarify`, snapshot store |
+| Privacy traces | `crates/clv-core/src/privacy.rs` | `PrivacyKind`, `PrivacyRoots`, `scan_privacy`, `PrivacyExecutor` |
+| Platform capabilities | `crates/clv-platform/src/` | `disk.rs`, `process.rs`, `startup.rs`, `elevation.rs`, `dialog.rs`, `windows_apps.rs`, `windows_installer.rs` |
+| App state and pages | `crates/clv-app/src/app/state.rs`, `app/mod.rs`, `app/shell.rs`, `app/hud.rs` | `AppStore`, `AppPage` (`page_index` persistence holes at 10/12), `ProgressHud` |
+| Worker bridges | `crates/clv-app/src/services/{scan,cleanup,apps}.rs` | Thread + `sync_channel` + poll pattern |
+| Views, UI, entry, theme, i18n | `crates/clv-app/src/views/`, `ui/`, `main.rs`, `tray.rs`, `theme.rs`, `i18n/` | `--minimized`/`--scan` args; tray is a no-op stub on Linux (GTK vs GPUI event loop); `I18n::t(zh, en, ja)` inline triples |
+```
