@@ -7,12 +7,13 @@
 use crate::app::state::AppStore;
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::{colors, corner};
+use crate::theme::{colors, corner, space};
 use crate::ui::SearchInput;
 use clv_core::{
     AppEntry, AppScanReport, AppSource, CleanupCategory, MatchQuality, RelatedItem, RiskLevel,
     ScanItem, format_bytes,
 };
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{AnyElement, ScrollStrategy, Stateful, UniformListScrollHandle};
@@ -186,24 +187,24 @@ impl Render for AppsView {
                 // Top bar: banner + search + rescan.
                 div()
                     .flex_shrink_0()
-                    .px_6()
-                    .pt_6()
-                    .pb_4()
+                    .px(space::x6())
+                    .pt(space::x6())
+                    .pb(space::x4())
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(space::x4())
                     .child(ui::page_banner(i18n.apps_title(), summary))
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .gap_4()
+                            .gap(space::x4())
                             .child(
                                 h_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .items_center()
-                                    .gap_3()
+                                    .gap(space::x3())
                                     .child(
                                         div()
                                             .w(px(280.))
@@ -212,7 +213,7 @@ impl Render for AppsView {
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(crate::theme::font_body())
                                             .text_color(colors::text_muted())
                                             .truncate()
                                             .child(last_scanned),
@@ -220,15 +221,17 @@ impl Render for AppsView {
                             )
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap(space::x2())
                                     .items_center()
                                     .flex_shrink_0()
                                     .when(scanning, |row| {
                                         row.child(
+                                            // Cancelling a scan is not destructive:
+                                            // it stops a read-only pass. Danger is
+                                            // reserved for actions that delete.
                                             ui::std_button(
                                                 Button::new("apps-cancel-scan")
-                                                    .label(i18n.app_cancel_scan())
-                                                    .danger(),
+                                                    .label(i18n.app_cancel_scan()),
                                             )
                                             .on_click(
                                                 {
@@ -243,16 +246,13 @@ impl Render for AppsView {
                                         )
                                     })
                                     .child(
-                                        ui::std_button(
-                                            Button::new("apps-uninstall-clean")
-                                                .label(i18n.app_uninstall_and_clean_cta())
-                                                .danger(),
-                                        )
-                                        .disabled(
-                                            !can_uninstall
-                                                || scanning
-                                                || cleaning
-                                                || app_uninstalling,
+                                        ui::danger_cta(
+                                            "apps-uninstall-clean",
+                                            i18n.app_uninstall_and_clean_cta(),
+                                            can_uninstall
+                                                && !scanning
+                                                && !cleaning
+                                                && !app_uninstalling,
                                         )
                                         .on_click({
                                             let store = store.clone();
@@ -275,7 +275,7 @@ impl Render for AppsView {
                                                 i18n.apps_rescan().to_string()
                                             },
                                             Some(ui::ACTION_SCAN),
-                                            true,
+                                            false,
                                             cx,
                                         )
                                         .disabled(scanning || app_uninstalling)
@@ -295,20 +295,22 @@ impl Render for AppsView {
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .gap_4()
-                    .px_6()
-                    .pb_6()
+                    .gap(space::x4())
+                    .px(space::x6())
+                    .pb(space::x6())
                     .overflow_hidden()
                     .when(!has_content, |this| {
-                        this.items_center().justify_center().child(ui::empty_state(
-                            ui::EMPTY_AGENT,
-                            if scanning {
-                                i18n.app_scan_start_message()
-                            } else {
-                                i18n.apps_empty_title()
-                            },
-                            i18n.apps_empty_hint(),
-                        ))
+                        this.items_center()
+                            .justify_center()
+                            .child(ui::empty_state_hint(
+                                ui::EMPTY_AGENT,
+                                if scanning {
+                                    i18n.app_scan_start_message()
+                                } else {
+                                    i18n.apps_empty_title()
+                                },
+                                i18n.apps_empty_hint(),
+                            ))
                     })
                     .when(has_content, |this| {
                         let detail = match (&report, &selected_key) {
@@ -442,8 +444,8 @@ impl AppsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .pb_4()
+                    .gap(space::x4())
+                    .pb(space::x4())
                     // Info card.
                     .child(self.render_info_card(app, i18n, lang, expert))
                     .when(app.is_running, |this| {
@@ -452,7 +454,7 @@ impl AppsView {
                     // Residue groups.
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_secondary())
                             .child(i18n.app_related_header()),
@@ -460,7 +462,7 @@ impl AppsView {
                     .when(groups.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_base()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_muted())
                                 .child(i18n.app_related_empty()),
                         )
@@ -472,9 +474,9 @@ impl AppsView {
                         this.child(
                             h_flex()
                                 .w_full()
-                                .px_3()
-                                .py_2()
-                                .gap_3()
+                                .px(space::x3())
+                                .py(space::x2())
+                                .gap(space::x3())
                                 .items_center()
                                 .rounded(corner())
                                 .bg(colors::accent_blue_bg())
@@ -482,7 +484,7 @@ impl AppsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(crate::theme::font_meta())
                                         .text_color(colors::text_secondary())
                                         .child(i18n.cleanup_elevation_required(elevation_count)),
                                 )
@@ -510,20 +512,23 @@ impl AppsView {
                     .flex_shrink_0()
                     .justify_between()
                     .items_center()
-                    .gap_4()
-                    .pt_3()
+                    .gap(space::x4())
+                    .pt(space::x3())
                     .border_t_1()
                     .border_color(colors::panel_divider())
-                    .child(div().text_sm().text_color(colors::text_secondary()).child(
-                        i18n.app_selected_summary(
-                            selected_items.len(),
-                            &format_bytes(selected_bytes),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_secondary())
+                            .child(i18n.app_selected_summary(
+                                selected_items.len(),
+                                &format_bytes(selected_bytes),
+                            )),
+                    )
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_3()
+                            .gap(space::x3())
                             // Windows: launch the official uninstaller first.
                             .when(app.uninstall_string.is_some(), |this| {
                                 this.child(
@@ -581,7 +586,7 @@ impl AppsView {
         lang: clv_core::Language,
         expert: bool,
     ) -> Div {
-        let mut rows = v_flex().flex_col().gap_1();
+        let mut rows = v_flex().flex_col().gap(space::x1());
         if let Some(version) = &app.version {
             rows = rows.child(info_line(i18n.app_version_label(), version.clone()));
         }
@@ -597,24 +602,24 @@ impl AppsView {
                 rows = rows.child(
                     h_flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::x2())
                         .min_w_0()
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .w(px(72.))
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_muted())
                                 .child(i18n.app_path_label()),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .text_color(colors::text_secondary())
-                                .child(path.display().to_string()),
+                            ui::middle_ellipsis_path(
+                                path.display().to_string(),
+                                ui::PATH_TAIL_CHARS,
+                            )
+                            .flex_1()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_secondary()),
                         )
                         .child(ui::open_path_button(
                             eid(format!("app-open-{}", app.id)),
@@ -640,18 +645,18 @@ impl AppsView {
         let _ = lang;
 
         ui::glass_card()
-            .p_4()
+            .p(space::x4())
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(space::x3())
             .child(
                 h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap(space::x3())
                     .justify_between()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(crate::theme::font_title())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_primary())
                             .truncate()
@@ -660,7 +665,7 @@ impl AppsView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
+                            .gap(space::x2())
                             .child(source_badge(app.source, app.app_path.as_deref(), i18n))
                             .child(ui::risk_badge(app.risk, lang))
                             .when(app.is_running, |this| {
@@ -698,11 +703,11 @@ impl AppsView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .pb_4()
+                    .gap(space::x2())
+                    .pb(space::x4())
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_secondary())
                             .child(i18n::scan_category_label(
@@ -721,16 +726,19 @@ impl AppsView {
                     .flex_shrink_0()
                     .justify_between()
                     .items_center()
-                    .gap_4()
-                    .pt_3()
+                    .gap(space::x4())
+                    .pt(space::x3())
                     .border_t_1()
                     .border_color(colors::panel_divider())
-                    .child(div().text_sm().text_color(colors::text_secondary()).child(
-                        i18n.app_selected_summary(
-                            selected.len(),
-                            &format_bytes(store.read(cx).app_selected_bytes()),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_secondary())
+                            .child(i18n.app_selected_summary(
+                                selected.len(),
+                                &format_bytes(store.read(cx).app_selected_bytes()),
+                            )),
+                    )
                     .child(
                         ui::action_button(
                             "stray-links-cta",
@@ -757,13 +765,13 @@ impl AppsView {
 fn info_line(label: &str, value: String) -> Div {
     h_flex()
         .items_center()
-        .gap_2()
+        .gap(space::x2())
         .min_w_0()
         .child(
             div()
                 .flex_shrink_0()
                 .w(px(72.))
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_muted())
                 .child(label.to_string()),
         )
@@ -772,7 +780,7 @@ fn info_line(label: &str, value: String) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(value),
         )
@@ -782,15 +790,15 @@ fn badge(text: &str, bg: gpui_kit::Hsla, border: gpui_kit::Hsla, fg: gpui_kit::H
     h_flex()
         .items_center()
         .flex_shrink_0()
-        .px(px(8.))
-        .py(px(2.))
+        .px(space::x2())
+        .py(space::hairline())
         .rounded(corner())
         .bg(bg)
         .border_1()
         .border_color(border)
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
                 .child(text.to_string()),
@@ -813,16 +821,16 @@ fn source_badge(source: AppSource, app_path: Option<&Path>, i18n: &I18n) -> Div 
 
 fn running_banner(name: &str, i18n: &I18n) -> Div {
     ui::glass_card()
-        .p_3()
+        .p(space::x3())
         .flex()
         .items_center()
-        .gap_2()
+        .gap(space::x2())
         .bg(colors::risk_caution_bg())
         .border_1()
         .border_color(colors::risk_caution_border())
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::risk_caution_fg())
                 .child(format!("{name} · {}", i18n.app_running_hint())),
         )
@@ -839,11 +847,11 @@ fn render_list_row(
     expert: bool,
     store: Entity<AppStore>,
 ) -> Div {
-    let select_style = |this: Stateful<Div>| {
+    // Same row shape as every other dense list: hairline underneath, page
+    // showing through, selection as one faint accent wash (no second border).
+    let select_style = |this: Div| {
         if selected {
-            this.border_1()
-                .border_color(colors::accent_blue())
-                .bg(colors::accent_blue_bg_hover().opacity(0.35))
+            ui::row_selected(this)
         } else {
             this
         }
@@ -855,37 +863,37 @@ fn render_list_row(
                 return div().h(px(APP_ROW_H));
             };
             let row_id = eid(format!("app-row-{}", app.id));
-            let card = select_style(
-                ui::soft_card()
-                    .id(row_id)
+            let row = select_style(
+                ui::list_row()
                     .w_full()
-                    .h(px(APP_ROW_H - 8.))
-                    .px_3()
-                    .py_2()
+                    .h(px(APP_ROW_H))
+                    .px(space::x3())
+                    .py(space::x2())
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_1(),
+                    .gap(space::x1()),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(space::x2())
                     .min_w_0()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(crate::theme::font_title())
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_primary())
                             .child(app.name.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
-                            .text_color(colors::accent_blue())
+                            .text_size(crate::theme::font_title())
+                            .text_color(colors::accent_text())
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(app.size_human()),
                     ),
@@ -893,14 +901,14 @@ fn render_list_row(
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(space::x2())
                     .min_w_0()
                     .child(source_badge(app.source, app.app_path.as_deref(), i18n))
                     .when(app.is_running, |this| {
                         this.child(
                             div()
                                 .flex_shrink_0()
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::green())
                                 .child(i18n.app_running_badge()),
                         )
@@ -910,7 +918,7 @@ fn render_list_row(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .text_color(colors::text_muted())
                             .child(app.version.clone().unwrap_or_else(|| {
                                 // Bundle id is an expert-only field (PRD §5.4).
@@ -921,28 +929,28 @@ fn render_list_row(
                                 }
                             })),
                     ),
-            );
-            selectable_row(card, key.clone(), store)
+            )
+            .id(row_id);
+            selectable_row(row, key.clone(), store)
         }
         RowKey::StrayLinks => {
             let count = report.stray_executables.len();
             let row_id = eid("app-row-stray-links");
-            let card = select_style(
-                ui::soft_card()
-                    .id(row_id)
+            let row = select_style(
+                ui::list_row()
                     .w_full()
-                    .h(px(APP_ROW_H - 8.))
-                    .px_3()
-                    .py_2()
+                    .h(px(APP_ROW_H))
+                    .px(space::x3())
+                    .py(space::x2())
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_1(),
+                    .gap(space::x1()),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap(space::x2())
                     .min_w_0()
                     .child(
                         div()
@@ -959,14 +967,14 @@ fn render_list_row(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .text_color(colors::text_muted())
                             .child(format!("×{count}")),
                     ),
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_muted())
                     .truncate()
                     .child(
@@ -977,34 +985,33 @@ fn render_list_row(
                             .map(|p| p.display().to_string())
                             .unwrap_or_default(),
                     ),
-            );
-            selectable_row(card, key.clone(), store)
+            )
+            .id(row_id);
+            selectable_row(row, key.clone(), store)
         }
     }
 }
 
-fn selectable_row(card: Stateful<Div>, key: RowKey, store: Entity<AppStore>) -> Div {
-    div()
-        .w_full()
-        .h(px(APP_ROW_H))
-        .pb_2()
-        .child(card.on_click(move |_, _, cx| {
-            store.update(cx, |s, cx| match &key {
-                RowKey::App(id) => {
-                    s.show_stray_links = false;
-                    if s.selected_app_id.as_deref() != Some(id.as_str()) {
-                        s.selected_app_id = Some(id.clone());
-                        cx.notify();
-                    }
+fn selectable_row(row: Stateful<Div>, key: RowKey, store: Entity<AppStore>) -> Div {
+    // The row owns its own height and hairline; this wrapper only attaches the
+    // click target (Div -> Stateful<Div>), with no extra box around it.
+    div().w_full().child(row.on_click(move |_, _, cx| {
+        store.update(cx, |s, cx| match &key {
+            RowKey::App(id) => {
+                s.show_stray_links = false;
+                if s.selected_app_id.as_deref() != Some(id.as_str()) {
+                    s.selected_app_id = Some(id.clone());
+                    cx.notify();
                 }
-                RowKey::StrayLinks => {
-                    if !s.show_stray_links {
-                        s.show_stray_links = true;
-                        cx.notify();
-                    }
+            }
+            RowKey::StrayLinks => {
+                if !s.show_stray_links {
+                    s.show_stray_links = true;
+                    cx.notify();
                 }
-            });
-        }))
+            }
+        });
+    }))
 }
 
 // ── Residue groups ───────────────────────────────────────────────────────────
@@ -1026,14 +1033,14 @@ fn render_group(
     let header_id = eid(format!("group-cb-{}-{:?}", app.id, category));
 
     ui::glass_card()
-        .p_3()
+        .p(space::x3())
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(space::x2())
         .child(
             h_flex()
                 .items_center()
-                .gap_3()
+                .gap(space::x3())
                 .child(
                     Checkbox::new(header_id)
                         .checked(all_selected)
@@ -1057,7 +1064,7 @@ fn render_group(
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_muted())
                         .child(format!("{} · {}", items.len(), format_bytes(group_bytes))),
                 ),
@@ -1065,7 +1072,7 @@ fn render_group(
         .when(category == CleanupCategory::AppContainer, |this| {
             this.child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::warn_orange())
                     .child(i18n.app_container_protected_hint()),
             )
@@ -1096,13 +1103,13 @@ fn related_item_row(
     let row = h_flex()
         .id(eid(format!("app-item-row-{}", item.id)))
         .w_full()
-        .p_2()
+        .p(space::x2())
         .rounded(corner())
         .border_1()
         .border_color(colors::glass_border())
         .bg(colors::glass_bg_soft())
         .items_center()
-        .gap_3()
+        .gap(space::x3())
         .child(
             div().flex_shrink_0().flex().items_center().child(
                 Checkbox::new(cb_id)
@@ -1124,27 +1131,26 @@ fn related_item_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap(space::x1())
                 .child(
                     div()
                         .truncate()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_primary())
                         .child(name),
                 )
                 .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .text_color(colors::text_muted())
-                        .child(path.display().to_string()),
+                    ui::middle_ellipsis_path(path.display().to_string(), ui::PATH_TAIL_CHARS)
+                        .w_full()
+                        .text_size(crate::theme::font_body())
+                        .text_color(colors::text_muted()),
                 ),
         )
         .child(
             h_flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap_2()
+                .gap(space::x2())
                 .when(fuzzy, |this| {
                     this.child(badge(
                         i18n.app_fuzzy_badge(),
@@ -1155,11 +1161,11 @@ fn related_item_row(
                 })
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(size),
                 )
-                .child(ui::risk_badge(item.risk, lang))
+                .child(ui::risk_text(item.risk, lang))
                 // Right-click works on the row, but nothing advertises it.
                 // Registry keys carry a synthetic path, so they get no menu.
                 .when(item.category != CleanupCategory::RegistryLeftover, |this| {
@@ -1234,23 +1240,12 @@ fn confirm_app_cleanup(
     } else {
         i18n.app_confirm_cleanup_body(items.len(), &format_bytes(bytes))
     };
-    // The executor honours the global dry-run mode; the confirmation must not
-    // claim files will be removed when it is only going to preview them.
-    let dry_run = store.read(cx).settings.dry_run;
-    if dry_run {
-        body.push_str("\n\n");
-        body.push_str(i18n.dry_run_banner());
-    }
     let elevation_count = store.read(cx).elevation_required_count(&items);
     if elevation_count > 0 {
         body.push_str("\n\n");
         body.push_str(&i18n.cleanup_elevation_required(elevation_count));
     }
-    let ok_text = if dry_run {
-        i18n.cleanup_ok_dry_run()
-    } else {
-        i18n.dialog_ok()
-    };
+    let ok_text = i18n.dialog_ok();
     let cancel_text = i18n.dialog_cancel();
     let store_confirm = store.clone();
 
@@ -1263,12 +1258,13 @@ fn confirm_app_cleanup(
             .title(title)
             .child(
                 div()
-                    .text_base()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(body.clone()),
             )
             .button_props(
                 DialogButtonProps::default()
+                    .ok_variant(ButtonVariant::Danger)
                     .ok_text(ok_text)
                     .cancel_text(cancel_text)
                     .show_cancel(true),
@@ -1295,21 +1291,12 @@ fn confirm_items_cleanup(
     let title = i18n.app_confirm_cleanup_title();
     let bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
     let mut body = i18n.app_confirm_cleanup_body(items.len(), &format_bytes(bytes));
-    let dry_run = store.read(cx).settings.dry_run;
-    if dry_run {
-        body.push_str("\n\n");
-        body.push_str(i18n.dry_run_banner());
-    }
     let elevation_count = store.read(cx).elevation_required_count(items);
     if elevation_count > 0 {
         body.push_str("\n\n");
         body.push_str(&i18n.cleanup_elevation_required(elevation_count));
     }
-    let ok_text = if dry_run {
-        i18n.cleanup_ok_dry_run()
-    } else {
-        i18n.dialog_ok()
-    };
+    let ok_text = i18n.dialog_ok();
     let cancel_text = i18n.dialog_cancel();
     let items = items.to_vec();
     let store_confirm = store.clone();
@@ -1323,12 +1310,13 @@ fn confirm_items_cleanup(
             .title(title)
             .child(
                 div()
-                    .text_base()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(body.clone()),
             )
             .button_props(
                 DialogButtonProps::default()
+                    .ok_variant(ButtonVariant::Danger)
                     .ok_text(ok_text)
                     .cancel_text(cancel_text)
                     .show_cancel(true),
@@ -1356,21 +1344,12 @@ fn confirm_uninstall_and_clean(
     let title = i18n.app_confirm_uninstall_and_clean_title();
     let mut body =
         i18n.app_confirm_uninstall_and_clean_body(&app.name, residue.len(), &format_bytes(bytes));
-    let dry_run = store.read(cx).settings.dry_run;
-    if dry_run {
-        body.push_str("\n\n");
-        body.push_str(i18n.dry_run_banner());
-    }
     let elevation_count = store.read(cx).elevation_required_count(&residue);
     if elevation_count > 0 {
         body.push_str("\n\n");
         body.push_str(&i18n.cleanup_elevation_required(elevation_count));
     }
-    let ok_text = if dry_run {
-        i18n.cleanup_ok_dry_run()
-    } else {
-        i18n.dialog_ok()
-    };
+    let ok_text = i18n.dialog_ok();
     let cancel_text = i18n.dialog_cancel();
     let app = app.clone();
     let store_confirm = store.clone();
@@ -1385,12 +1364,13 @@ fn confirm_uninstall_and_clean(
             .title(title)
             .child(
                 div()
-                    .text_base()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(body.clone()),
             )
             .button_props(
                 DialogButtonProps::default()
+                    .ok_variant(ButtonVariant::Danger)
                     .ok_text(ok_text)
                     .cancel_text(cancel_text)
                     .show_cancel(true),

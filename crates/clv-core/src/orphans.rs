@@ -25,6 +25,11 @@
 //!   reverse-domain bundle id is a signal. This is the single biggest
 //!   difference from the apps view's existing orphan heuristic, which reports
 //!   any unmatched name above the size/age gates.
+//! * A slot is offered whole only when everything in it is a cache or
+//!   rebuildable state. Mixed slots (`Application Support`, `Containers`,
+//!   `Group Containers`) may hold documents, databases or credentials, so they
+//!   are narrowed to named cache/log children (see [`crate::orphan_policy`])
+//!   and their root is never offered. Unknown children fail closed.
 //! * Confidence is not modelled: every result is [`RiskLevel::Caution`], which
 //!   the app already maps to "listed, never pre-selected".
 //!
@@ -35,6 +40,7 @@
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, ScanItem, TechStack};
+use crate::orphan_policy::{ORPHAN_SLOT_POLICIES, SlotPolicy, is_within_root, slot_targets};
 use crate::scanner::{
     MIN_SCAN_ITEM_BYTES, dir_size, is_symlink_or_unreadable, latest_change_bounded,
 };
@@ -49,34 +55,19 @@ use uuid::Uuid;
 /// Use the same 1 MB floor as the rule-driven scanner. The apps view uses
 /// 10 MB, but here every item is already `Caution` and never pre-selected, so
 /// a smaller residue is still worth listing (rind lists unknown-size items
-/// too, it just does not suggest them).
+/// too, it just does not suggest them). The difference is intentional and
+/// locked by `apps::tests::orphan_size_floor_differs_from_the_scanner_on_purpose`;
+/// see the comment on `apps::ORPHAN_MIN_BYTES` for the same reasoning.
 pub const ORPHAN_MIN_BYTES: u64 = MIN_SCAN_ITEM_BYTES;
 /// Apps on external drives may come back; the grace period absorbs that.
 pub const ORPHAN_STALE_DAYS: i64 = 90;
-
-/// `(slot, app_only)`. `app_only` slots are the corroboration evidence: only
-/// GUI apps leave data there. The rest are candidates but never evidence on
-/// their own — a CLI tool or SDK writes bundle-id-named folders in them too.
-const ORPHAN_SLOTS: &[(&str, bool)] = &[
-    ("Containers", true),
-    ("Group Containers", true),
-    ("Saved Application State", true),
-    ("Application Scripts", true),
-    ("WebKit", true),
-    ("Cookies", true),
-    ("Application Support", false),
-    ("Caches", false),
-    ("HTTPStorages", false),
-    ("Logs", false),
-];
 
 struct OrphanCandidate {
     path: PathBuf,
     name: String,
     id: String,
-    modified: DateTime<Utc>,
-    size: u64,
     app_only: bool,
+    policy: SlotPolicy,
 }
 
 /// Bundles that own Library data without being an `.app` (rind's BUNDLE_DIRS).
@@ -165,11 +156,14 @@ pub fn discover_orphan_residue(
     let mut candidates: Vec<OrphanCandidate> = Vec::new();
     let deadline = Instant::now() + SCAN_BUDGET;
 
-    for &(slot, app_only) in ORPHAN_SLOTS {
+    // Evidence-only slots are scanned too: a sandbox container or WebKit entry
+    // proves a GUI app existed even though it offers no delete target itself.
+    // `emit_candidate` filters by policy, so nothing is offered from them.
+    for spec in ORPHAN_SLOT_POLICIES {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
             break;
         }
-        let slot_dir = library.join(slot);
+        let slot_dir = library.join(spec.dir);
         // Never follow a symlinked search location into somewhere else.
         if is_symlink_or_unreadable(&slot_dir) {
             continue;
@@ -202,32 +196,22 @@ pub fn discover_orphan_residue(
             }
 
             let path = entry.path();
-            if is_symlink_or_unreadable(&path)
+            // Files (e.g. `Cookies/com.foo.binarycookies`) are evidence of the
+            // app existing but are never a directory target; the same `is_dir`
+            // gate keeps `latest_change_bounded` from silently deciding it.
+            if !path.is_dir()
+                || is_symlink_or_unreadable(&path)
                 || is_protected_system_path(&path)
                 || !seen.insert(path.clone())
             {
                 continue;
             }
-            let Some(modified) = latest_change_bounded(&path, CHANGE_DEPTH, CHANGE_ENTRIES) else {
-                // Unreadable or too large to bound: rind reports "unknown" and
-                // never suggests it. We simply leave it out.
-                continue;
-            };
-            if now.signed_duration_since(modified).num_days() < ORPHAN_STALE_DAYS {
-                continue;
-            }
-            let (size, _truncated) = dir_size(&path, cancel);
-            if size < ORPHAN_MIN_BYTES {
-                continue;
-            }
-
             candidates.push(OrphanCandidate {
                 path,
                 name,
                 id,
-                modified,
-                size,
-                app_only,
+                app_only: spec.evidence,
+                policy: spec.policy,
             });
         }
     }
@@ -241,25 +225,101 @@ pub fn discover_orphan_residue(
         .map(|c| c.id.clone())
         .collect();
 
-    let mut items: Vec<ScanItem> = candidates
-        .into_iter()
-        .filter(|c| corroborated.contains(&c.id))
-        .map(|c| ScanItem {
-            id: Uuid::new_v4().to_string(),
-            path: c.path,
-            name: c.name,
-            size_bytes: c.size,
-            stack: TechStack::Other,
-            risk: RiskLevel::Caution,
-            category: CleanupCategory::OrphanResidue,
-            description: RuleDescription::R158,
-            project_root: None,
-            last_modified: Some(c.modified),
-        })
-        .collect();
+    let mut items: Vec<ScanItem> = Vec::new();
+    let mut emitted: HashSet<PathBuf> = HashSet::new();
+    for candidate in candidates
+        .iter()
+        .filter(|candidate| corroborated.contains(&candidate.id))
+    {
+        emit_candidate(candidate, now, cancel, &mut items, &mut emitted);
+    }
 
     items.sort_by(|a, b| a.path.cmp(&b.path));
     items
+}
+
+/// Emit the delete targets a slot is allowed to offer.
+///
+/// The expansion itself lives in [`crate::orphan_policy::slot_targets`], which
+/// the apps view calls too: mixed slots never emit their root, only
+/// allowlisted cache/log children, and the two views cannot drift apart.
+fn emit_candidate(
+    candidate: &OrphanCandidate,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    items: &mut Vec<ScanItem>,
+    emitted: &mut HashSet<PathBuf>,
+) {
+    for target in slot_targets(&candidate.path, candidate.policy) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let (name, description) = match target.label {
+            Some(label) => (
+                format!("{} ({label})", candidate.name),
+                RuleDescription::R219,
+            ),
+            None => (candidate.name.clone(), RuleDescription::R158),
+        };
+        push_orphan_item(
+            candidate,
+            &target.path,
+            name,
+            description,
+            now,
+            cancel,
+            items,
+            emitted,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_orphan_item(
+    candidate: &OrphanCandidate,
+    path: &Path,
+    name: String,
+    description: RuleDescription,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    items: &mut Vec<ScanItem>,
+    emitted: &mut HashSet<PathBuf>,
+) {
+    if !path.is_dir() || is_symlink_or_unreadable(path) || is_protected_system_path(path) {
+        return;
+    }
+    // Canonicalise before anything is offered: a symlinked or junctioned child
+    // would otherwise point the delete target outside the app's own directory.
+    if !is_within_root(&candidate.path, path) {
+        return;
+    }
+    if !emitted.insert(path.to_path_buf()) {
+        return;
+    }
+    let Some(modified) = latest_change_bounded(path, CHANGE_DEPTH, CHANGE_ENTRIES) else {
+        // Unreadable or too large to bound: rind reports "unknown" and never
+        // suggests it. We simply leave it out.
+        return;
+    };
+    if now.signed_duration_since(modified).num_days() < ORPHAN_STALE_DAYS {
+        return;
+    }
+    let (size, _truncated) = dir_size(path, cancel);
+    if size < ORPHAN_MIN_BYTES {
+        return;
+    }
+    items.push(ScanItem {
+        id: Uuid::new_v4().to_string(),
+        path: path.to_path_buf(),
+        name,
+        size_bytes: size,
+        stack: TechStack::Other,
+        risk: RiskLevel::Caution,
+        category: CleanupCategory::OrphanResidue,
+        description,
+        project_root: None,
+        last_modified: Some(modified),
+    });
 }
 
 // ── Owner enumeration ─────────────────────────────────────────────────────────
@@ -459,6 +519,27 @@ mod tests {
         path
     }
 
+    fn child_with_bytes(parent: &Path, name: &str, bytes: usize) -> PathBuf {
+        let path = parent.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("data.bin"), "x".repeat(bytes)).unwrap();
+        path
+    }
+
+    /// The cache directory a sandboxed app keeps under its container.
+    fn container_cache(home: &Path, name: &str, bytes: usize) -> PathBuf {
+        child_with_bytes(
+            &home
+                .join("Library")
+                .join("Containers")
+                .join(name)
+                .join("Data")
+                .join("Library"),
+            "Caches",
+            bytes,
+        )
+    }
+
     fn app_roots(home: &Path) -> Vec<PathBuf> {
         vec![home.join("Applications"), home.join(".Trash")]
     }
@@ -478,14 +559,8 @@ mod tests {
             "StillHere.app",
             "com.acme.alive",
         );
-        let gone = residue(
-            home,
-            "Containers",
-            "com.gonevendor.product",
-            11 * 1024 * 1024,
-        );
-        residue(home, "Containers", "SomeRandomFolder", 11 * 1024 * 1024);
-        residue(home, "Containers", "com.acme.old", 11 * 1024 * 1024);
+        let gone = container_cache(home, "com.gonevendor.product", 11 * 1024 * 1024);
+        container_cache(home, "com.acme.old", 11 * 1024 * 1024);
 
         let items = scan(home);
         let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();
@@ -496,20 +571,17 @@ mod tests {
                 .iter()
                 .all(|i| i.category == CleanupCategory::OrphanResidue)
         );
+        // Only the narrowed children use the cache-only description.
+        assert_eq!(items[0].description, RuleDescription::R219);
     }
 
     #[test]
-    fn installed_app_owns_its_container() {
+    fn installed_app_owns_its_container_caches() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         write_bundle(&home.join("Applications"), "Alive.app", "com.vendor.alive");
-        residue(home, "Containers", "com.vendor.alive", 11 * 1024 * 1024);
-        residue(
-            home,
-            "Containers",
-            "com.vendor.alive.helper",
-            11 * 1024 * 1024,
-        );
+        container_cache(home, "com.vendor.alive", 11 * 1024 * 1024);
+        container_cache(home, "com.vendor.alive.helper", 11 * 1024 * 1024);
         assert!(scan(home).is_empty());
     }
 
@@ -518,10 +590,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
-        residue(home, "Containers", "com.apple.Safari", 11 * 1024 * 1024);
-        residue(
+        container_cache(home, "com.apple.Safari", 11 * 1024 * 1024);
+        container_cache(
             home,
-            "Containers",
             "org.sparkle-project.DownloadManager",
             11 * 1024 * 1024,
         );
@@ -533,7 +604,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
-        residue(home, "Containers", "com.gone.small", 1024);
+        container_cache(home, "com.gone.small", 1024);
         assert!(scan(home).is_empty());
     }
 
@@ -542,7 +613,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
-        residue(home, "Containers", "com.gone.fresh", 11 * 1024 * 1024);
+        container_cache(home, "com.gone.fresh", 11 * 1024 * 1024);
         // Only 10 days have passed; the 90-day gate must not report it.
         let now = Utc::now() + Duration::days(10);
         assert!(
@@ -557,7 +628,7 @@ mod tests {
         let home = temp.path();
         write_bundle(&home.join(".Trash"), "Removed.app", "com.removed.product");
         write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
-        let gone = residue(home, "Containers", "com.removed.product", 11 * 1024 * 1024);
+        let gone = container_cache(home, "com.removed.product", 11 * 1024 * 1024);
         let items = scan(home);
         assert_eq!(items.len(), 1, "got: {items:?}");
         assert_eq!(items[0].path, gone);
@@ -570,7 +641,7 @@ mod tests {
         let agents = home.join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("com.service.agent.plist"), "x").unwrap();
-        residue(home, "Containers", "com.service.agent", 11 * 1024 * 1024);
+        container_cache(home, "com.service.agent", 11 * 1024 * 1024);
         assert!(scan(home).is_empty());
     }
 
@@ -579,15 +650,209 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
-        residue(home, "Caches", "com.gone.onlycache", 2 * 1024 * 1024);
+        let whole = residue(home, "Caches", "com.gone.onlycache", 2 * 1024 * 1024);
         // A CLI tool could have written this; no GUI-app evidence yet.
         assert!(scan(home).is_empty());
 
-        residue(home, "Containers", "com.gone.onlycache", 2 * 1024 * 1024);
+        let narrowed = container_cache(home, "com.gone.onlycache", 2 * 1024 * 1024);
         // Now the group has corroboration, so both entries are listed.
         let items = scan(home);
         assert_eq!(items.len(), 2, "got: {items:?}");
         assert!(items.iter().all(|i| i.risk == RiskLevel::Caution));
+        // A whole cache slot keeps the original description; the narrowed
+        // container child uses the cache-only one.
+        assert!(
+            items
+                .iter()
+                .any(|i| i.path == whole && i.description == RuleDescription::R158)
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.path == narrowed && i.description == RuleDescription::R219)
+        );
+    }
+
+    #[test]
+    fn mixed_slots_never_offer_their_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        let support = home
+            .join("Library")
+            .join("Application Support")
+            .join("com.gone.mixed");
+        let cache = child_with_bytes(&support, "Cache", 2 * 1024 * 1024);
+        child_with_bytes(&support, "saves", 2 * 1024 * 1024);
+        // Application Support is not GUI-app-only evidence; a container
+        // corroborates the bundle id.
+        container_cache(home, "com.gone.mixed", 2 * 1024 * 1024);
+
+        let items = scan(home);
+        assert!(
+            items.iter().any(|i| i.path == cache),
+            "the cache child must be listed: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|i| i.path == support),
+            "the mixed slot root must never be offered"
+        );
+        assert!(
+            !items.iter().any(|i| i.path.ends_with("saves")),
+            "user data must not be listed"
+        );
+    }
+
+    /// The same table drives the apps view (`crate::apps`); this locks the
+    /// scanner side to it: a sandbox container offers its cache path and
+    /// nothing else, not the container root and not `Data/Documents`.
+    #[test]
+    fn container_slots_follow_the_shared_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        let caches = container_cache(home, "com.gone.container", 2 * 1024 * 1024);
+        let data = home
+            .join("Library")
+            .join("Containers")
+            .join("com.gone.container")
+            .join("Data");
+        child_with_bytes(&data, "Documents", 2 * 1024 * 1024);
+        child_with_bytes(&data, "tmp", 2 * 1024 * 1024);
+
+        let items = scan(home);
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        let container = home
+            .join("Library")
+            .join("Containers")
+            .join("com.gone.container");
+        let spec = crate::orphan_policy::slot_spec("Containers").expect("shared slot table");
+        let mut expected: Vec<PathBuf> =
+            crate::orphan_policy::slot_targets(&container, spec.policy)
+                .into_iter()
+                .map(|target| target.path)
+                .filter(|path| path.is_dir())
+                .collect();
+        expected.sort();
+        let mut actual = paths.clone();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "the scanner must offer exactly the shared policy's targets"
+        );
+        assert!(paths.contains(&caches));
+        assert!(
+            !paths.iter().any(|p| p.ends_with("Documents")),
+            "user documents must never be offered"
+        );
+        assert!(
+            !paths.iter().any(|p| p == &container),
+            "the container root must never be offered"
+        );
+    }
+
+    #[test]
+    fn evidence_only_slots_are_never_offered() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        // WebKit and Application Scripts prove the app existed but may hold
+        // site storage and user-written scripts.
+        child_with_bytes(
+            &home.join("Library/WebKit/com.gone.web"),
+            "WebsiteData",
+            2 * 1024 * 1024,
+        );
+        child_with_bytes(
+            &home.join("Library/Application Scripts/com.gone.web"),
+            "export.scpt",
+            2 * 1024 * 1024,
+        );
+        let support = home
+            .join("Library")
+            .join("Application Support")
+            .join("com.gone.web");
+        let cache = child_with_bytes(&support, "GPUCache", 2 * 1024 * 1024);
+
+        let items = scan(home);
+        assert_eq!(items.len(), 1, "only the cache child: {items:?}");
+        assert_eq!(items[0].path, cache);
+        assert_eq!(items[0].description, RuleDescription::R219);
+    }
+
+    #[test]
+    fn group_containers_only_offer_library_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        let group = home
+            .join("Library")
+            .join("Group Containers")
+            .join("group.com.gone.shared");
+        let caches = child_with_bytes(&group.join("Library"), "Caches", 2 * 1024 * 1024);
+        child_with_bytes(
+            &group.join("Library").join("Application Support"),
+            "shared.db",
+            2 * 1024 * 1024,
+        );
+
+        let items = scan(home);
+        assert_eq!(items.len(), 1, "got: {items:?}");
+        assert_eq!(items[0].path, caches);
+        assert_eq!(items[0].description, RuleDescription::R219);
+    }
+
+    #[test]
+    fn application_support_children_must_be_allowlisted() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        let support = home
+            .join("Library")
+            .join("Application Support")
+            .join("com.gone.app");
+        let cache = child_with_bytes(&support, "code cache", 2 * 1024 * 1024);
+        // Electron may keep downloads or attachments here; not a pure cache.
+        child_with_bytes(&support, "blob_storage", 2 * 1024 * 1024);
+        container_cache(home, "com.gone.app", 2 * 1024 * 1024);
+
+        let items = scan(home);
+        assert!(items.iter().any(|i| i.path == cache), "got: {items:?}");
+        assert!(!items.iter().any(|i| i.path.ends_with("blob_storage")));
+    }
+
+    #[test]
+    fn http_storages_are_never_offered_and_never_corroborate() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        // A cookie jar is session state, not a cache; and it must not turn a
+        // cache entry of the same bundle id into an orphan this round.
+        residue(home, "HTTPStorages", "com.gone.session", 2 * 1024 * 1024);
+        residue(home, "Caches", "com.gone.session", 2 * 1024 * 1024);
+        assert!(
+            scan(home).is_empty(),
+            "HTTPStorages must neither be offered nor corroborate: {:?}",
+            scan(home)
+        );
+    }
+
+    #[test]
+    fn saved_application_state_is_offered_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_bundle(&home.join("Applications"), "Keeper.app", "org.other.keeper");
+        let state = residue(
+            home,
+            "Saved Application State",
+            "com.gone.state.savedState",
+            2 * 1024 * 1024,
+        );
+
+        let items = scan(home);
+        assert_eq!(items.len(), 1, "got: {items:?}");
+        assert_eq!(items[0].path, state);
+        assert_eq!(items[0].description, RuleDescription::R158);
     }
 
     #[test]

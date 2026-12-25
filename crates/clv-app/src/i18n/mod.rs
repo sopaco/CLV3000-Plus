@@ -4,7 +4,10 @@ mod labels;
 
 pub use labels::*;
 
-use clv_core::{AppSettings, CleanupReport, Language, format_bytes, resolve_language, tr};
+use clv_core::{
+    AppSettings, CleanupReport, FailureReason, Language, OperationOutcome, PrivacyKind,
+    PrivacyReport, ScanCoverage, format_bytes, resolve_language, tr,
+};
 
 use crate::app::state::AppPage;
 
@@ -26,6 +29,16 @@ fn approx_bytes(lang: Language, bytes: u64) -> String {
         Language::En => format!("~{size}"),
         Language::Ja => format!("約 {size}"),
     }
+}
+
+/// Which "not counted" cause a number belongs to. Kept as a typed value so the
+/// label can never be attached to the wrong count when the line is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoverageCount {
+    Permission,
+    Read,
+    Other,
+    Excluded,
 }
 
 impl I18n {
@@ -73,7 +86,9 @@ impl I18n {
             AppPage::Startup => self.t("启动项管理", "Startup Items", "起動項目"),
             AppPage::Process => self.t("进程管理", "Processes", "プロセス管理"),
             AppPage::LargeFiles => self.t("大文件", "Large Files", "大容量ファイル"),
+            AppPage::Analysis => self.t("空间分析", "Space Analysis", "スペース分析"),
             AppPage::Apps => self.t("应用清理", "App Cleanup", "アプリクリーンアップ"),
+            AppPage::Privacy => self.privacy_title(),
             AppPage::Settings => self.t("设置", "Settings", "設定"),
             AppPage::Onboarding => self.t("欢迎", "Welcome", "ようこそ"),
         }
@@ -99,6 +114,18 @@ impl I18n {
 
     pub fn detail_rule_desc(&self) -> &'static str {
         self.t("规则说明", "Why it was found", "検出理由")
+    }
+
+    pub fn detail_rule_impact(&self) -> &'static str {
+        self.t("删除后影响", "What changes after deletion", "削除後の影響")
+    }
+
+    pub fn more_impact_notes(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {count} 条影响说明"),
+            Language::En => en_count(count, "more impact note", "more impact notes"),
+            Language::Ja => format!("他 {count} 件の影響説明"),
+        }
     }
 
     pub fn detail_last_modified(&self) -> &'static str {
@@ -143,14 +170,6 @@ impl I18n {
         self.t("设置", "Settings", "設定")
     }
 
-    pub fn settings_subtitle(&self) -> &'static str {
-        self.t(
-            "个性化扫描与清理行为",
-            "Customize scan and cleanup behavior",
-            "スキャンとクリーンの動作をカスタマイズ",
-        )
-    }
-
     pub fn settings_tab_general(&self) -> &'static str {
         self.t("通用", "General", "一般")
     }
@@ -175,14 +194,6 @@ impl I18n {
         self.t("界面语言", "Language", "表示言語")
     }
 
-    pub fn language_section_desc(&self) -> &'static str {
-        self.t(
-            "默认跟随系统，也可手动选择",
-            "Follow system by default, or choose manually",
-            "既定はシステムに従い、手動選択も可能",
-        )
-    }
-
     pub fn language_system(&self) -> &'static str {
         self.t("跟随系统", "System", "システム")
     }
@@ -203,84 +214,28 @@ impl I18n {
         self.t("界面主题", "Appearance", "テーマ")
     }
 
-    pub fn theme_section_desc(&self) -> &'static str {
-        self.t(
-            "选择你喜欢的视觉风格，立即生效",
-            "Pick a visual style — changes apply instantly",
-            "好みのスタイルを選択 — すぐに反映",
-        )
-    }
-
     pub fn theme_defender_name(&self) -> &'static str {
         self.t("守护蓝", "Defender Blue", "ディフェンダーブルー")
-    }
-
-    pub fn theme_defender_desc(&self) -> &'static str {
-        self.t(
-            "专业安全软件风格，沉稳可靠",
-            "Professional security aesthetic — calm and reliable",
-            "プロのセキュリティ風 — 落ち着いた信頼感",
-        )
     }
 
     pub fn theme_blossom_name(&self) -> &'static str {
         self.t("樱花粉", "Cherry Blossom", "桜ピンク")
     }
 
-    pub fn theme_blossom_desc(&self) -> &'static str {
-        self.t(
-            "清透樱花粉与薰衣草，明快不沉闷",
-            "Airy cherry blossom and lavender — light and fresh",
-            "桜ピンクとラベンダー — 明るく軽やか",
-        )
-    }
-
     pub fn theme_neon_name(&self) -> &'static str {
         self.t("霓虹活力", "Neon Pulse", "ネオンパルス")
-    }
-
-    pub fn theme_neon_desc(&self) -> &'static str {
-        self.t(
-            "电光青紫，年轻潮流感十足",
-            "Electric cyan and purple — bold youth energy",
-            "シアンとパープル — 若々しいエネルギー",
-        )
     }
 
     pub fn theme_aurora_name(&self) -> &'static str {
         self.t("极光薄荷", "Aurora Mint", "オーロラミント")
     }
 
-    pub fn theme_aurora_desc(&self) -> &'static str {
-        self.t(
-            "明亮薄荷与天蓝，通透清爽",
-            "Bright mint and sky blue — crisp and refreshing",
-            "明るいミントとスカイブルー — すっきり爽やか",
-        )
-    }
-
     pub fn theme_fluent_name(&self) -> &'static str {
         self.t("Fluent 蓝", "Fluent Blue", "Fluentブルー")
     }
 
-    pub fn theme_fluent_desc(&self) -> &'static str {
-        self.t(
-            "中性灰与 Windows 系统蓝，办公场景沉稳不花哨",
-            "Neutral grays with the Windows system blue — calm for the office",
-            "ニュートラルグレーと Windows のシステムブルー — オフィス向きの落ち着き",
-        )
-    }
-
     pub fn theme_system_name(&self) -> &'static str {
         self.t("跟随系统", "Follow system", "システムに従う")
-    }
-
-    pub fn theme_system_desc(&self) -> &'static str {
-        self.t(
-            "自动匹配系统的深浅色设置",
-            "Match the system light/dark setting automatically",
-            "システムのライト/ダーク設定に自動で合わせる",
-        )
     }
 
     /// "跟随系统"选项当前解析到的皮肤名，例如"当前：守护蓝"。
@@ -300,17 +255,6 @@ impl I18n {
             clv_core::ThemePreference::Neon => self.theme_neon_name(),
             clv_core::ThemePreference::Aurora => self.theme_aurora_name(),
             clv_core::ThemePreference::Fluent => self.theme_fluent_name(),
-        }
-    }
-
-    pub fn theme_desc(&self, theme: clv_core::ThemePreference) -> &'static str {
-        match theme {
-            clv_core::ThemePreference::System => self.theme_system_desc(),
-            clv_core::ThemePreference::Defender => self.theme_defender_desc(),
-            clv_core::ThemePreference::Blossom => self.theme_blossom_desc(),
-            clv_core::ThemePreference::Neon => self.theme_neon_desc(),
-            clv_core::ThemePreference::Aurora => self.theme_aurora_desc(),
-            clv_core::ThemePreference::Fluent => self.theme_fluent_desc(),
         }
     }
 
@@ -402,8 +346,76 @@ impl I18n {
         )
     }
 
+    pub fn about_tagline(&self) -> &'static str {
+        self.t(
+            "轻量、快速、可逆的系统清理与磁盘空间管理工具",
+            "Fast, lightweight, reversible cleanup and disk space management",
+            "高速・軽量・取り消し可能なクリーニングとディスク管理",
+        )
+    }
+
+    pub fn about_website_title(&self) -> &'static str {
+        self.t("官方网站", "Official Website", "公式サイト")
+    }
+
+    pub fn about_github_title(&self) -> &'static str {
+        self.t("GitHub 仓库", "GitHub Repository", "GitHub リポジトリ")
+    }
+
+    pub fn about_system_info_title(&self) -> &'static str {
+        self.t("系统信息", "System Information", "システム情報")
+    }
+
+    pub fn about_system_info_desc(&self) -> &'static str {
+        self.t(
+            "当前设备与运行环境概览",
+            "Current device and runtime environment",
+            "現在のデバイスと実行環境の概要",
+        )
+    }
+
+    pub fn about_system_os(&self) -> &'static str {
+        self.t("操作系统", "Operating System", "OS")
+    }
+
+    pub fn about_system_kernel(&self) -> &'static str {
+        self.t("内核版本", "Kernel Version", "カーネルバージョン")
+    }
+
+    pub fn about_system_arch(&self) -> &'static str {
+        self.t("系统架构", "Architecture", "アーキテクチャ")
+    }
+
+    pub fn about_system_cpu(&self) -> &'static str {
+        self.t("处理器", "Processor", "プロセッサー")
+    }
+
+    pub fn about_system_memory(&self) -> &'static str {
+        self.t("内存", "Memory", "メモリ")
+    }
+
+    pub fn about_system_host(&self) -> &'static str {
+        self.t("设备名称", "Device Name", "デバイス名")
+    }
+
+    pub fn about_supported_stacks_desc(&self) -> &'static str {
+        self.t(
+            "覆盖常见开发栈与系统缓存目录",
+            "Covers common developer stacks and system cache folders",
+            "一般的な開発スタックとシステムキャッシュをカバー",
+        )
+    }
+
+    pub fn about_footer(&self) -> &'static str {
+        self.t(
+            "基于 Rust 构建 · MIT 许可证",
+            "Built with Rust · MIT License",
+            "Rust 製 · MIT ライセンス",
+        )
+    }
+
     pub fn app_version(&self) -> String {
-        format!("CLV3000 Plus v{}", env!("CARGO_PKG_VERSION"))
+        format!("v{}", env!("CARGO_PKG_VERSION"))
     }
 
     // ── Dashboard ────────────────────────────────────────────────────────
@@ -440,30 +452,6 @@ impl I18n {
         self.t("让电脑保持轻快", "Keep Your PC Light", "PC を快適に")
     }
 
-    pub fn hero_subtitle_soft(&self) -> &'static str {
-        self.t(
-            "智能找出 Agent 试验项目与开发缓存，一键移入回收区",
-            "Find agent trial projects and dev caches; move them to the recycle area",
-            "Agent 試験プロジェクトと開発キャッシュを検出し、復元エリアへ移動",
-        )
-    }
-
-    pub fn hero_subtitle_permanent(&self) -> &'static str {
-        self.t(
-            "智能找出 Agent 试验项目与开发缓存，一键释放空间",
-            "Find agent trial projects and dev caches, free space in one click",
-            "Agent 試験プロジェクトと開発キャッシュを検出し、ワンクリックで解放",
-        )
-    }
-
-    pub fn hero_subtitle_dry_run(&self) -> &'static str {
-        self.t(
-            "智能找出 Agent 试验项目与开发缓存，先试运行确认",
-            "Find agent trial projects and dev caches, preview before cleaning",
-            "Agent 試験プロジェクトと開発キャッシュを検出し、まず試運転で確認",
-        )
-    }
-
     pub fn hero_scan_hint(&self) -> &'static str {
         self.t(
             "极速扫描，可继续操作其他功能",
@@ -483,7 +471,7 @@ impl I18n {
     pub fn cleanable_items_count(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("{count} 个可清理项"),
-            Language::En => format!("{count} cleanable item(s)"),
+            Language::En => format!("{} cleanable", en_items(count)),
             Language::Ja => format!("{count} 件削除可能"),
         }
     }
@@ -492,9 +480,9 @@ impl I18n {
     /// of the primary "safe" number.
     pub fn caution_reclaimable_hint(&self, bytes: &str, count: usize) -> String {
         match self.lang {
-            Language::Zh => format!("另有 {bytes} · {count} 项需确认"),
-            Language::En => format!("+{bytes} · {count} need review"),
-            Language::Ja => format!("別に {bytes} · {count} 件要確認"),
+            Language::Zh => format!("另有 {bytes} · {count} 项"),
+            Language::En => format!("+{bytes} · {count} items"),
+            Language::Ja => format!("別に {bytes} · {count} 件"),
         }
     }
 
@@ -542,8 +530,13 @@ impl I18n {
         self.t("启动项", "Startup Items", "起動項目")
     }
 
-    pub fn manage_startup(&self) -> &'static str {
-        self.t("管理开机启动", "Manage login items", "ログイン時起動を管理")
+    /// Dashboard tile hint: the count alone does not say what is counted.
+    pub fn startup_tile_hint(&self) -> &'static str {
+        self.t(
+            "随系统启动",
+            "Starts with the system",
+            "システム起動時に開始",
+        )
     }
 
     pub fn system_status(&self) -> &'static str {
@@ -574,26 +567,6 @@ impl I18n {
         self.t("简单模式", "Simple", "シンプル")
     }
 
-    pub fn protection_features_title(&self) -> &'static str {
-        self.t("全方位守护", "All-round Protection", "総合保護")
-    }
-
-    pub fn feature_agent_detect(&self) -> &'static str {
-        self.t(
-            "识别 Claude / Cursor / Codex / Trae / OpenCode 等 Agent 试验项目",
-            "Detect agent trial projects (Claude, Cursor, Codex, Trae, OpenCode, …)",
-            "Claude / Cursor / Codex / Trae / OpenCode 等の Agent 試験プロジェクトを検出",
-        )
-    }
-
-    pub fn feature_safe_cleanup(&self) -> &'static str {
-        self.t(
-            "安全清理多技术栈构建产物与依赖缓存",
-            "Safely clean build artifacts and dependency caches",
-            "複数スタックのビルド成果物と依存キャッシュを安全に削除",
-        )
-    }
-
     pub fn feature_startup(&self) -> &'static str {
         self.t(
             "管理登录启动项，减轻开机负担",
@@ -602,26 +575,61 @@ impl I18n {
         )
     }
 
-    pub fn feature_process(&self) -> &'static str {
-        self.t(
-            "查看高占用进程，一键释放系统资源",
-            "View heavy processes and free resources",
-            "高負荷プロセスを表示し、リソースを解放",
-        )
+    // ── Activity history (dashboard card) ───────────────────────────────
+
+    pub fn history_card_title(&self) -> &'static str {
+        self.t("最近操作", "Recent Activity", "最近の操作")
     }
 
-    // ── Cleanup history ────────────────────────────────────────────────
-
-    pub fn cleanup_history_title(&self) -> &'static str {
-        self.t("清理趋势", "Cleanup Trend", "削除トレンド")
-    }
-
-    pub fn no_cleanup_history(&self) -> String {
+    pub fn no_activity_yet(&self) -> String {
         match self.lang {
-            Language::Zh => "尚无清理记录".to_string(),
-            Language::En => "No cleanup history yet".to_string(),
-            Language::Ja => "削除履歴なし".to_string(),
+            Language::Zh => "尚无操作记录".to_string(),
+            Language::En => "No activity yet".to_string(),
+            Language::Ja => "操作の記録はまだありません".to_string(),
         }
+    }
+
+    /// The audit trail could not be written. Worth a status line: the run
+    /// itself succeeded, but its undo record is missing.
+    pub fn history_save_failed(&self, error: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("操作记录保存失败：{error}"),
+            Language::En => format!("Could not save the activity record: {error}"),
+            Language::Ja => format!("操作履歴を保存できませんでした：{error}"),
+        }
+    }
+
+    // ── Activity record file recovery ────────────────────────────────────
+
+    /// The old history file could not be read and was preserved under another
+    /// name. The trail starts empty, but nothing was thrown away.
+    pub fn history_load_recovered(&self, backup: &str) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("操作记录文件无法读取，已备份为 {backup}，正在使用新的记录。")
+            }
+            Language::En => {
+                format!(
+                    "The activity file could not be read; it was kept as {backup} and a new one was started."
+                )
+            }
+            Language::Ja => {
+                format!(
+                    "操作履歴を読み取れなかったため {backup} に退避し、新しい履歴を使用します。"
+                )
+            }
+        }
+    }
+
+    /// Same situation as [`Self::history_load_recovered`], but the file could be
+    /// neither read nor moved aside — so this session will not write at all
+    /// rather than overwrite the only copy of the trail.
+    pub fn history_load_blocked(&self) -> &'static str {
+        self.t(
+            "操作记录文件无法读取，也无法备份；为免覆盖原文件，本次不会写入新的记录。",
+            "The activity file could not be read or backed up; nothing new will be written so the original is not overwritten.",
+            "操作履歴を読み取ることも退避することもできませんでした。元のファイルを上書きしないよう、今回は新しい記録を書き込みません。",
+        )
     }
 
     pub fn history_summary(
@@ -636,10 +644,14 @@ impl I18n {
             }
             (Language::Zh, None) => format!("过去 7 天已清理 {freed_7d}，共 {cleanups} 次"),
             (Language::En, Some(pending)) => format!(
-                "Cleaned {freed_7d} in the last 7 days ({pending} pending), {cleanups} run(s)"
+                "Cleaned {freed_7d} in the last 7 days ({pending} pending), {}",
+                en_count(cleanups, "run", "runs")
             ),
             (Language::En, None) => {
-                format!("Cleaned {freed_7d} in the last 7 days, {cleanups} run(s)")
+                format!(
+                    "Cleaned {freed_7d} in the last 7 days, {}",
+                    en_count(cleanups, "run", "runs")
+                )
             }
             (Language::Ja, Some(pending)) => {
                 format!("過去 7 日で {freed_7d} を削除（{pending} 解放待ち）、{cleanups} 回")
@@ -660,30 +672,13 @@ impl I18n {
                 "回收区仍有 {size}（{count} 项）。永久删除后，这部分空间才会真正归还给系统。"
             ),
             Language::En => format!(
-                "{size} ({count} item(s)) is still in the recovery area. The space returns to the system only after a permanent delete."
+                "{size} ({}) is still in the recovery area. The space returns to the system only after a permanent delete.",
+                en_items(count)
             ),
             Language::Ja => format!(
                 "復元エリアに {size}（{count} 件）残っています。完全削除して初めて容量がシステムに戻ります。"
             ),
         }
-    }
-
-    pub fn pending_release_path(&self, path: &str) -> String {
-        match self.lang {
-            Language::Zh => format!("回收区位置：{path}"),
-            Language::En => format!("Recovery area: {path}"),
-            Language::Ja => format!("復元エリアの場所：{path}"),
-        }
-    }
-
-    /// 回收区的心智说明：强调这是应用自管的独立区域，不是系统回收站。
-    /// 只在回收区卡片里展示一次，不散落到各处按钮/通知。
-    pub fn recycle_area_explainer(&self) -> &'static str {
-        self.t(
-            "已清理的项目会移入应用管理的回收区（独立于 Windows 回收站），可随时恢复或彻底清除。",
-            "Cleaned items move into the app-managed recovery area (separate from the Windows Recycle Bin). Restore or purge them anytime.",
-            "クリーンアップした項目はアプリ管理の復元エリア（Windows のごみ箱とは別）に移動されます。いつでも復元または完全に削除できます。",
-        )
     }
 
     pub fn purge_now(&self) -> &'static str {
@@ -708,7 +703,8 @@ impl I18n {
                 format!("将永久删除 {count} 项（{size}），删除后无法恢复。确定继续吗？")
             }
             Language::En => format!(
-                "This permanently deletes {count} item(s) ({size}) and cannot be undone. Continue?"
+                "This permanently deletes {} ({size}) and cannot be undone. Continue?",
+                en_items(count)
             ),
             Language::Ja => {
                 format!("{count} 件（{size}）を完全削除します。元に戻せません。続行しますか？")
@@ -723,7 +719,12 @@ impl I18n {
     pub fn purge_done(&self, size: &str, removed: usize) -> String {
         match self.lang {
             Language::Zh => format!("已永久删除 {removed} 项，实际释放 {size}"),
-            Language::En => format!("Permanently deleted {removed} item(s), {size} actually freed"),
+            Language::En => {
+                format!(
+                    "Permanently deleted {}, {size} actually freed",
+                    en_items(removed)
+                )
+            }
             Language::Ja => format!("{removed} 件を完全削除し、{size} を実際に解放しました"),
         }
     }
@@ -738,7 +739,10 @@ impl I18n {
             (_, count) => match self.lang {
                 Language::Zh => format!("已释放 {size}，另有 {count} 项因权限未能删除"),
                 Language::En => {
-                    format!("Freed {size}; {count} item(s) could not be deleted due to permissions")
+                    format!(
+                        "Freed {size}; {} could not be deleted due to permissions",
+                        en_items(count)
+                    )
                 }
                 Language::Ja => {
                     format!("{size} を解放しました。{count} 件は権限の問題で削除できませんでした")
@@ -752,6 +756,43 @@ impl I18n {
             Language::Zh => format!("永久删除失败：{err}"),
             Language::En => format!("Permanent delete failed: {err}"),
             Language::Ja => format!("完全削除に失敗しました：{err}"),
+        }
+    }
+
+    /// Purge succeeded on every mounted volume, but some areas were skipped
+    /// because their volume is unplugged. Never say "emptied" in this case.
+    pub fn purge_done_unavailable(&self, size: &str, removed: usize, volumes: &str) -> String {
+        match self.lang {
+            Language::Zh => {
+                format!("已永久删除 {removed} 项，实际释放 {size}；{volumes} 未挂载，本次未清理")
+            }
+            Language::En => format!(
+                "Permanently deleted {}, {size} actually freed; {volumes} is not mounted and was not cleaned",
+                en_items(removed)
+            ),
+            Language::Ja => format!(
+                "{removed} 件を完全削除し、{size} を実際に解放しました。{volumes} はマウントされていないため今回は未処理です"
+            ),
+        }
+    }
+
+    pub fn purge_done_unavailable_notification(
+        &self,
+        size: &str,
+        remaining: usize,
+        volumes: &str,
+    ) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "已释放 {size}，另有 {remaining} 项仍在回收区；{volumes} 未挂载，接回后可继续清理"
+            ),
+            Language::En => format!(
+                "Freed {size}; {} remain in recovery areas; {volumes} is not mounted, reconnect it to finish",
+                en_items(remaining)
+            ),
+            Language::Ja => format!(
+                "{size} を解放しました。復元エリアには {remaining} 件が残っています。{volumes} がマウントされていないため、再接続後に処理してください"
+            ),
         }
     }
 
@@ -813,16 +854,46 @@ impl I18n {
         self.t("稍后提醒", "Remind me later", "後で通知")
     }
 
-    pub fn cross_volume_blocked(&self, cross: &str, free: &str) -> String {
+    /// The restore target lives on a volume that is not mounted right now.
+    pub fn restore_volume_unavailable(&self, label: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("{label} 未挂载，接回该卷后再恢复这一项"),
+            Language::En => {
+                format!("{label} is not mounted; reconnect that volume and restore again")
+            }
+            Language::Ja => {
+                format!("{label} がマウントされていません。再接続してから復元してください")
+            }
+        }
+    }
+
+    /// Dashboard row for one recovery area.
+    pub fn trash_volume_row(&self, label: &str, size: &str, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("{label}：{size}（{count} 项）"),
+            Language::En => format!("{label}: {size} ({})", en_items(count)),
+            Language::Ja => format!("{label}：{size}（{count} 件）"),
+        }
+    }
+
+    /// Compact badge for an entry/area whose volume is not mounted.
+    pub fn volume_unmounted_badge(&self) -> &'static str {
+        self.t("卷未挂载", "volume not mounted", "ボリューム未接続")
+    }
+
+    /// Exclusions that were dropped because they were not absolute: a relative
+    /// entry matches no scan item and would look like protection while doing
+    /// nothing. `list` is the joined raw text of the rejected lines.
+    pub fn settings_exclude_paths_rejected(&self, list: &str) -> String {
         match self.lang {
             Language::Zh => format!(
-                "所选项目中有 {cross} 位于其他磁盘，需先复制到系统盘回收区，但回收区所在磁盘仅剩 {free}。已取消本次清理：请先永久释放回收区，或只选择系统盘内的项目。"
+                "排除路径必须是绝对路径，或以 ~/ 开头（例如 C:\\Users\\me\\cache）。以下条目未被保存：{list}"
             ),
             Language::En => format!(
-                "{cross} of the selection lives on another drive and must be copied into the system-drive recovery area first, but only {free} is free there. Cleanup cancelled: permanently delete the recovery area first, or select items on the system drive only."
+                "Exclusion paths must be absolute or start with ~/ (for example C:\\Users\\me\\cache). These entries were not saved: {list}"
             ),
             Language::Ja => format!(
-                "選択した項目のうち {cross} は別ドライブにあり、システムドライブの復元エリアへコピーする必要がありますが、空き容量は {free} しかありません。削除を中止しました。先に復元エリアを完全削除するか、システムドライブ内の項目のみを選択してください。"
+                "除外パスは絶対パス、または ~/ で始まる形式で指定してください（例: C:\\Users\\me\\cache）。次の項目は保存されませんでした: {list}"
             ),
         }
     }
@@ -838,7 +909,7 @@ impl I18n {
     pub fn history_cleanups_count(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("{count} 次清理"),
-            Language::En => format!("{count} cleanup(s)"),
+            Language::En => en_count(count, "cleanup", "cleanups"),
             Language::Ja => format!("{count} 回削除"),
         }
     }
@@ -847,7 +918,7 @@ impl I18n {
         if failed == 0 {
             match self.lang {
                 Language::Zh => format!("全部成功，共清理 {success} 项"),
-                Language::En => format!("All {success} item(s) cleaned successfully"),
+                Language::En => format!("All {} cleaned successfully", en_items(success)),
                 Language::Ja => format!("すべて成功、{success} 件を削除"),
             }
         } else {
@@ -948,7 +1019,7 @@ impl I18n {
     pub fn safety_hidden_banner(&self, count: usize, bytes: &str) -> String {
         match self.lang {
             Language::Zh => format!("已隐藏 {count} 个需确认项（{bytes}）"),
-            Language::En => format!("{count} review item(s) hidden ({bytes})"),
+            Language::En => format!("Hidden {} for review ({bytes})", en_items(count)),
             Language::Ja => format!("要確認 {count} 件（{bytes}）を非表示中"),
         }
     }
@@ -956,7 +1027,7 @@ impl I18n {
     pub fn safety_included_banner(&self, count: usize, bytes: &str) -> String {
         match self.lang {
             Language::Zh => format!("已包含 {count} 个需确认项（{bytes}）"),
-            Language::En => format!("Including {count} review item(s) ({bytes})"),
+            Language::En => format!("Including {} for review ({bytes})", en_items(count)),
             Language::Ja => format!("要確認 {count} 件（{bytes}）を含む"),
         }
     }
@@ -975,8 +1046,8 @@ impl I18n {
 
     pub fn filter_protected_hidden(&self, count: usize) -> String {
         match self.lang {
-            Language::Zh => format!("另有 {count} 项受保护内容已隐藏"),
-            Language::En => format!("{count} protected item(s) hidden"),
+            Language::Zh => format!("已隐藏 {count} 项受保护内容"),
+            Language::En => format!("{} hidden (protected)", en_items(count)),
             Language::Ja => format!("保護された {count} 件は非表示"),
         }
     }
@@ -992,7 +1063,7 @@ impl I18n {
     pub fn protected_bulk_hint(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("受保护项不参与批量选择（{count} 项）"),
-            Language::En => format!("{count} protected item(s) are skipped by bulk selection"),
+            Language::En => format!("{} protected from bulk selection", en_items(count)),
             Language::Ja => format!("保護項目（{count} 件）は一括選択の対象外です"),
         }
     }
@@ -1000,7 +1071,10 @@ impl I18n {
     pub fn hidden_selection_hint(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("另有 {count} 项在其他分类中已勾选，本次不清理"),
-            Language::En => format!("{count} checked item(s) outside this view won't be cleaned"),
+            Language::En => format!(
+                "{} checked outside this view won't be cleaned",
+                en_items(count)
+            ),
             Language::Ja => format!("他に選択済みの {count} 件は今回削除しません"),
         }
     }
@@ -1017,11 +1091,11 @@ impl I18n {
         self.t("取消当前筛选", "Clear current filter", "絞り込みを解除")
     }
 
-    pub fn items_filtered_summary(&self, total: usize) -> String {
+    pub fn items_filtered_summary(&self, total: usize, size: &str) -> String {
         match self.lang {
-            Language::Zh => format!("当前筛选 {total} 项"),
-            Language::En => format!("{total} in current filter"),
-            Language::Ja => format!("現在の絞り込み {total} 件"),
+            Language::Zh => format!("当前筛选 {total} 项 · {size}"),
+            Language::En => format!("{total} in current filter · {size}"),
+            Language::Ja => format!("現在の絞り込み {total} 件 · {size}"),
         }
     }
 
@@ -1049,37 +1123,52 @@ impl I18n {
         &self,
         count: usize,
         bytes: u64,
-        dry_run: bool,
         soft_delete: bool,
         days: u32,
     ) -> String {
         let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh if dry_run => {
-                format!("将试运行 {count} 项（{size}），不会移动或删除任何文件")
-            }
             Language::Zh if soft_delete => format!(
-                "将把 {count} 项（{size}）移入回收区，空间暂不释放；{days} 天后自动清除，可在清理历史中恢复"
+                "将把 {count} 项（{size}）移入回收区，空间暂不释放；{days} 天后自动清除，可在首页最近删除中还原"
             ),
             Language::Zh => format!("将永久删除 {count} 项（{size}），立即释放空间，且不可撤销"),
-            Language::En if dry_run => {
-                format!("Dry run for {count} item(s) ({size}); no files will be moved or deleted")
-            }
             Language::En if soft_delete => format!(
-                "Move {count} item(s) ({size}) to the recovery area; space is not freed yet. Auto-purged after {days} days and restorable from cleanup history"
+                "Move {} ({size}) to the recovery area; space is not freed yet. Auto-purged after {days} days, restorable from Recently deleted on the dashboard until then",
+                en_items(count)
             ),
             Language::En => format!(
-                "Permanently delete {count} item(s) ({size}); space is freed immediately and this cannot be undone"
+                "Permanently delete {} ({size}); space is freed immediately and this cannot be undone",
+                en_items(count)
             ),
-            Language::Ja if dry_run => {
-                format!("{count} 件（{size}）を試運転します。ファイルは移動も削除もされません")
-            }
             Language::Ja if soft_delete => format!(
-                "{count} 件（{size}）を復元エリアへ移動します。容量はすぐには解放されず、{days} 日後に自動削除されます（履歴から復元可能）"
+                "{count} 件（{size}）を復元エリアへ移動します。容量はすぐには解放されず、{days} 日後に自動削除されます（ホームの最近の削除から復元可能）"
             ),
             Language::Ja => format!(
                 "{count} 件（{size}）を完全に削除します。容量はすぐに解放され、元に戻せません"
             ),
+        }
+    }
+
+    /// One line in the cleanup confirmation when a known app is running. It
+    /// says why some files may survive; it never blocks or cancels the run.
+    /// `first` is a product name, `total` the number of known apps found.
+    pub fn cleanup_running_apps_hint(&self, first: &str, total: usize) -> String {
+        let total = total.max(1);
+        if total == 1 {
+            return match self.lang {
+                Language::Zh => format!("{first} 正在运行，被占用的文件会保留"),
+                Language::En => format!("{first} is running; files it holds will be kept"),
+                Language::Ja => format!("{first} が実行中です。使用中のファイルは残ります"),
+            };
+        }
+        match self.lang {
+            Language::Zh => format!("{first} 等 {total} 个应用正在运行，被占用的文件会保留"),
+            Language::En => {
+                format!("{total} apps including {first} are running; files they hold will be kept")
+            }
+            Language::Ja => {
+                format!("{first} など {total} 個のアプリが実行中です。使用中のファイルは残ります")
+            }
         }
     }
 
@@ -1089,45 +1178,6 @@ impl I18n {
 
     pub fn cleanup_ok_permanent(&self) -> &'static str {
         self.t("永久删除", "Delete Permanently", "完全に削除")
-    }
-
-    pub fn cleanup_ok_dry_run(&self) -> &'static str {
-        self.t("开始试运行", "Run Dry Run", "試運転を開始")
-    }
-
-    /// Toolbar switch for the dry-run mode. Kept next to the cleanup CTA so the
-    /// user can leave preview mode without digging through Settings.
-    pub fn dry_run_toggle(&self, on: bool) -> &'static str {
-        match (self.lang, on) {
-            (Language::Zh, true) => "试运行：开",
-            (Language::Zh, false) => "试运行：关",
-            (Language::En, true) => "Dry run: on",
-            (Language::En, false) => "Dry run: off",
-            (Language::Ja, true) => "ドライラン：オン",
-            (Language::Ja, false) => "ドライラン：オフ",
-        }
-    }
-
-    /// Primary CTA label while dry-run is active — the button must not claim it
-    /// will delete anything when the executor is only previewing.
-    pub fn preview_selected(&self) -> &'static str {
-        self.t("预览选中项", "Preview Selected", "選択項目をプレビュー")
-    }
-
-    pub fn dry_run_banner(&self) -> &'static str {
-        self.t(
-            "试运行已开启：清理只会列出将要删除的内容，不会改动任何文件。",
-            "Dry run is on: cleanup only previews what would be removed; no files are changed.",
-            "ドライランが有効です。削除予定の内容を表示するだけで、ファイルは変更されません。",
-        )
-    }
-
-    pub fn disable_dry_run_and_clean(&self) -> &'static str {
-        self.t(
-            "关闭试运行并清理",
-            "Turn Off Dry Run & Clean",
-            "ドライランをオフにして削除",
-        )
     }
 
     pub fn empty_filter_title(&self) -> &'static str {
@@ -1202,30 +1252,37 @@ impl I18n {
         self.t("立即扫描", "Scan Now", "今すぐスキャン")
     }
 
-    pub fn selected_summary(
-        &self,
-        count: usize,
-        bytes: u64,
-        dry_run: bool,
-        soft_delete: bool,
-    ) -> String {
+    /// Header action-area summary: the selected count and estimated space,
+    /// always visible above the list instead of only in a bottom bar.
+    pub fn header_selection_summary(&self, count: usize, bytes: u64, soft_delete: bool) -> String {
         let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh if dry_run => format!("已选 {count} 项 · {size} · 试运行不会改动文件"),
+            Language::Zh if soft_delete => {
+                format!("已选 {count} 项 · 预计释放 {size}（移入回收区，空间暂不释放）")
+            }
+            Language::Zh => format!("已选 {count} 项 · 预计释放 {size}"),
+            Language::En if soft_delete => format!(
+                "{count} selected · est. {size} to free (moved to recovery area, not freed yet)"
+            ),
+            Language::En => format!("{count} selected · est. {size} to free"),
+            Language::Ja if soft_delete => {
+                format!("{count} 件選択 · 解放見込み {size}（復元エリアへ移動、容量は未解放）")
+            }
+            Language::Ja => format!("{count} 件選択 · 解放見込み {size}"),
+        }
+    }
+
+    pub fn selected_summary(&self, count: usize, bytes: u64, soft_delete: bool) -> String {
+        let size = approx_bytes(self.lang, bytes);
+        match self.lang {
             Language::Zh if soft_delete => {
                 format!("已选 {count} 项 · {size} · 移入回收区（空间暂不释放）")
             }
             Language::Zh => format!("已选 {count} 项 · {size} · 永久删除"),
-            Language::En if dry_run => {
-                format!("{count} selected · {size} · dry run, no files change")
-            }
             Language::En if soft_delete => {
                 format!("{count} selected · {size} · to recycle area (space not freed yet)")
             }
             Language::En => format!("{count} selected · {size} · permanent delete"),
-            Language::Ja if dry_run => {
-                format!("{count} 件選択 · {size} · 試運転のため変更なし")
-            }
             Language::Ja if soft_delete => {
                 format!("{count} 件選択 · {size} · 復元エリアへ移動（容量は未解放）")
             }
@@ -1245,9 +1302,9 @@ impl I18n {
 
     pub fn agent_search_placeholder(&self) -> &'static str {
         self.t(
-            "搜索名称、路径、技术栈或原因…",
-            "Search name, path, stack, or reason…",
-            "名前・パス・スタック・理由で検索…",
+            "搜索名称、路径或技术栈…",
+            "Search name, path, or stack…",
+            "名前・パス・スタックで検索…",
         )
     }
 
@@ -1262,7 +1319,7 @@ impl I18n {
     pub fn agent_projects_total(&self, total: usize) -> String {
         match self.lang {
             Language::Zh => format!("共 {total} 个 Agent 项目"),
-            Language::En => format!("{total} agent project(s)"),
+            Language::En => en_count(total, "agent project", "agent projects"),
             Language::Ja => format!("Agent プロジェクト {total} 件"),
         }
     }
@@ -1297,9 +1354,9 @@ impl I18n {
 
     pub fn agent_empty_hint(&self) -> &'static str {
         self.t(
-            "点击上方扫描。仅名称像试验项目，或带 Agent 标记且长期未使用的目录会出现在此。",
-            "Scan above. Only experiment-named folders, or marker folders unused for 14+ days, appear here.",
-            "上でスキャン。試験的な名前、または 14 日以上未使用のマーカー付きフォルダのみ表示。",
+            "点击扫描，仅显示闲置的 Agent 项目",
+            "Scan to list idle agent projects",
+            "スキャンで未使用の Agent プロジェクトのみ表示",
         )
     }
 
@@ -1321,15 +1378,9 @@ impl I18n {
 
     pub fn agent_empty_after_scan_hint(&self, roots: usize) -> String {
         match self.lang {
-            Language::Zh => format!(
-                "已扫描 {roots} 个根目录。这里只列入闲置的 Agent 项目（试验性名称或带 Agent 标记且长期未使用），正在使用的项目不会出现"
-            ),
-            Language::En => format!(
-                "Scanned {roots} root(s). Only idle Agent projects are listed (experiment-like names, or marker folders unused for a long time; active projects are excluded)"
-            ),
-            Language::Ja => format!(
-                "ルート {roots} 件をスキャンしました。未使用の Agent プロジェクトのみ表示します（試験的な名前、または長期間未使用のマーカー付き。使用中のものは除外）"
-            ),
+            Language::Zh => format!("已扫描 {roots} 个根目录，未发现闲置项目"),
+            Language::En => format!("Scanned {}; none idle", en_count(roots, "root", "roots")),
+            Language::Ja => format!("ルート {roots} 件をスキャン、未使用なし"),
         }
     }
 
@@ -1358,7 +1409,7 @@ impl I18n {
     pub fn startup_page_subtitle(&self, count: usize, high: usize) -> String {
         match self.lang {
             Language::Zh => format!("共 {count} 项 · {high} 项高影响启动项"),
-            Language::En => format!("{count} item(s) · {high} high impact"),
+            Language::En => format!("{} · {high} high impact", en_items(count)),
             Language::Ja => format!("{count} 件 · 高影響 {high} 件"),
         }
     }
@@ -1621,24 +1672,28 @@ impl I18n {
         )
     }
 
+    /// Short scan-start line. One line, no permission lecture: on macOS the
+    /// guidance is long, rarely needed and belongs in a tooltip
+    /// (`scan_permission_hint`).
     pub fn scan_start_message(&self) -> String {
+        self.t("正在极速扫描…", "Fast scan in progress…", "高速スキャン中…")
+            .to_string()
+    }
+
+    /// macOS-only permission guidance for a scan that appears stuck. `None` on
+    /// other platforms, where there is nothing to explain.
+    pub fn scan_permission_hint(&self) -> Option<&'static str> {
         #[cfg(target_os = "macos")]
         {
-            self.t(
-                "正在极速扫描（若长时间无响应，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权本应用）",
-                "Fast scan in progress (if it stalls, grant Full Disk Access in System Settings → Privacy & Security)",
-                "高速スキャン中（応答がない場合は「システム設定 → プライバシーとセキュリティ → フルディスクアクセス」で本アプリを許可）",
-            )
-            .to_string()
+            Some(self.t(
+                "若长时间无响应，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权本应用",
+                "If it stalls, grant Full Disk Access in System Settings → Privacy & Security",
+                "応答がない場合は「システム設定 → プライバシーとセキュリティ」でフルディスクアクセスを許可",
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.t(
-                "正在极速扫描，可继续浏览其他页面",
-                "Fast scan in progress — browse other pages",
-                "高速スキャン中 — 他のページも利用可能",
-            )
-            .to_string()
+            None
         }
     }
 
@@ -1666,7 +1721,10 @@ impl I18n {
                 format!("上次扫描 {time} · {roots} 个根目录 · 耗时 {duration} · 跳过 {skipped} 处")
             }
             Language::En => {
-                format!("Last scan {time} · {roots} root(s) · {duration} · {skipped} skipped")
+                format!(
+                    "Last scan {time} · {} · {duration} · {skipped} skipped",
+                    en_count(roots, "root", "roots")
+                )
             }
             Language::Ja => format!(
                 "前回スキャン {time} · ルート {roots} 件 · {duration} · スキップ {skipped} 件"
@@ -1722,7 +1780,10 @@ impl I18n {
     pub fn scan_complete_with_errors(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("扫描完成，但有 {count} 处路径读取失败"),
-            Language::En => format!("Scan complete, but {count} path(s) could not be read"),
+            Language::En => format!(
+                "Scan complete, but {} could not be read",
+                en_count(count, "path", "paths")
+            ),
             Language::Ja => format!("スキャン完了。ただし {count} 件のパスを読み取れませんでした"),
         }
     }
@@ -1798,23 +1859,33 @@ impl I18n {
     pub fn undo_summary(&self, restored: usize, failed: usize) -> String {
         match self.lang {
             Language::Zh => format!("已恢复 {restored} 项，失败 {failed} 项"),
-            Language::En => format!("Restored {restored} item(s), {failed} failed"),
+            Language::En => format!("Restored {}, {failed} failed", en_items(restored)),
             Language::Ja => format!("{restored} 件を復元、{failed} 件失敗"),
         }
     }
 
-    pub fn cleanup_dry_run_summary(&self, count: usize, bytes: u64) -> String {
-        let size = format_bytes(bytes);
+    /// `，N 项因 D: 无法建立回收区而未处理` — keeps a refused item visible in
+    /// the summary so it is never silently dropped from the count.
+    fn trash_unavailable_suffix(&self, items: &[(std::path::PathBuf, String)]) -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        let count = items.len();
+        let mut labels: Vec<&str> = items.iter().map(|(_, label)| label.as_str()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let labels = labels.join(", ");
         match self.lang {
             Language::Zh => {
-                format!("试运行：将清理 {count} 项，预计释放 {size}（未做任何改动）")
+                format!("，{count} 项因 {labels} 无法建立回收区而未处理（原文件未改动）")
             }
-            Language::En => {
-                format!("Dry run: {count} item(s), {size} would be freed — nothing was changed")
-            }
-            Language::Ja => {
-                format!("ドライラン：{count} 件、{size} を解放予定（変更はありません）")
-            }
+            Language::En => format!(
+                ", {} kept because {labels} cannot host a recovery area (originals untouched)",
+                en_items(count)
+            ),
+            Language::Ja => format!(
+                "、{count} 件は {labels} に復元エリアを作成できないため未処理です（元のファイルは変更していません）"
+            ),
         }
     }
 
@@ -1858,32 +1929,128 @@ impl I18n {
         self.t("清理完成", "Cleanup Complete", "削除完了")
     }
 
-    pub fn cleanup_complete_notification(&self, report: &CleanupReport, pending: bool) -> String {
-        self.cleanup_result_message(report, pending, true)
+    /// Completion toast title, chosen from the same verdict the history row
+    /// stores. A run that ended up failing must not be titled "Cleanup
+    /// Complete", and one the user stopped must not either.
+    pub fn cleanup_toast_title(&self, outcome: OperationOutcome) -> &'static str {
+        match outcome {
+            OperationOutcome::Cancelled => self.cleanup_cancelled_title(),
+            OperationOutcome::Failed => self.cleanup_failed_title(),
+            OperationOutcome::Skipped => self.cleanup_skipped_title(),
+            // Completed and Partial both finished; the body names the partial
+            // case, and the toast is styled as a warning for it.
+            _ => self.cleanup_complete_title(),
+        }
     }
 
-    pub fn cleanup_summary(&self, report: &CleanupReport, pending: bool) -> String {
-        self.cleanup_result_message(report, pending, false)
+    pub fn cleanup_cancelled_title(&self) -> &'static str {
+        self.t(
+            "清理已取消",
+            "Cleanup Cancelled",
+            "削除はキャンセルされました",
+        )
+    }
+
+    /// A run whose items were all refused before deletion removed nothing, but
+    /// nothing failed either. Titled after what really happened so the toast and
+    /// the history row use one verdict.
+    pub fn cleanup_skipped_title(&self) -> &'static str {
+        self.t(
+            "清理已跳过",
+            "Cleanup Skipped",
+            "クリーンをスキップしました",
+        )
+    }
+
+    pub fn cleanup_failed_title(&self) -> &'static str {
+        self.t("清理失败", "Cleanup Failed", "クリーンに失敗しました")
+    }
+
+    /// Leading words for a cancelled run's summary. What did move is still
+    /// reported (it really moved), but the sentence must not open with a
+    /// completed-cleanup claim.
+    pub fn cleanup_cancelled_prefix(&self) -> &'static str {
+        self.t("已取消：", "Cancelled: ", "キャンセル済み：")
+    }
+
+    pub fn cleanup_complete_notification(
+        &self,
+        report: &CleanupReport,
+        pending: bool,
+        disk_free_delta: Option<i64>,
+    ) -> String {
+        self.cleanup_result_message(report, pending, disk_free_delta)
+    }
+
+    pub fn cleanup_summary(
+        &self,
+        report: &CleanupReport,
+        pending: bool,
+        disk_free_delta: Option<i64>,
+    ) -> String {
+        self.cleanup_result_message(report, pending, disk_free_delta)
+    }
+
+    /// Actual free-space change is measured separately from the scan-scope
+    /// total because compression, snapshots, other processes and the recovery
+    /// area can make the two differ. Never hide a missing measurement.
+    ///
+    /// A signed number (`-8.0 KB`) read like an error code rather than an
+    /// answer, so the direction is spelled out in words. A *negative* delta is
+    /// legitimate — the recovery area still holds the bytes, or another process
+    /// wrote during the run — and must not look like a failed cleanup.
+    fn disk_free_delta_text(&self, delta: Option<i64>) -> String {
+        match delta {
+            None => match self.lang {
+                Language::Zh => "未测得".to_string(),
+                Language::En => "not measured".to_string(),
+                Language::Ja => "測定不可".to_string(),
+            },
+            Some(0) => match self.lang {
+                Language::Zh => "0 B（无变化）".to_string(),
+                Language::En => "0 B (no change)".to_string(),
+                Language::Ja => "0 B（変化なし）".to_string(),
+            },
+            Some(delta) => {
+                let size = format_bytes(delta.unsigned_abs());
+                match (self.lang, delta > 0) {
+                    (Language::Zh, true) => format!("增加 {size}"),
+                    (Language::Zh, false) => format!("减少 {size}"),
+                    (Language::En, true) => format!("up by {size}"),
+                    (Language::En, false) => format!("down by {size}"),
+                    (Language::Ja, true) => format!("{size} 増加"),
+                    (Language::Ja, false) => format!("{size} 減少"),
+                }
+            }
+        }
     }
 
     fn cleanup_result_message(
         &self,
         report: &CleanupReport,
         pending: bool,
-        notification: bool,
+        disk_free_delta: Option<i64>,
     ) -> String {
         let size = format_bytes(report.freed_bytes);
+        let disk_delta = self.disk_free_delta_text(disk_free_delta);
         let mut failed_suffix = String::new();
         if let Some((path, reason)) = report.failed.first() {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.display().to_string());
-            let reason: String = reason.chars().take(60).collect();
+            // The dialog carries the raw OS text; the status bar names the
+            // cause so a single line still fits at narrow widths.
+            let kind = FailureReason::classify(path, reason);
+            let cause = if kind == FailureReason::Other {
+                reason.chars().take(60).collect::<String>()
+            } else {
+                self.cleanup_failure_kind_label(kind).to_string()
+            };
             failed_suffix.push_str(&match self.lang {
-                Language::Zh => format!("，{} 项失败（{}：{}）", report.failed.len(), name, reason),
-                Language::En => format!(", {} failed ({}: {})", report.failed.len(), name, reason),
-                Language::Ja => format!("、{} 件失敗（{}：{}）", report.failed.len(), name, reason),
+                Language::Zh => format!("，{} 项失败（{}：{}）", report.failed.len(), cause, name),
+                Language::En => format!(", {} failed ({}: {})", report.failed.len(), cause, name),
+                Language::Ja => format!("、{} 件失敗（{}：{}）", report.failed.len(), cause, name),
             });
         }
         if report.elevation_required {
@@ -1898,43 +2065,59 @@ impl I18n {
             });
         }
         if !report.protected.is_empty() {
-            let kept = report.protected.len();
-            failed_suffix.push_str(&match self.lang {
-                Language::Zh => format!(
-                    "，{kept} 项沙盒容器受 macOS 保护未能删除（可在访达中手动删除）"
-                ),
-                Language::En => format!(
-                    ", {kept} sandbox container(s) protected by macOS were kept (delete them in Finder)"
-                ),
-                Language::Ja => format!(
-                    "、{kept} 件のサンドボックスコンテナは macOS に保護され削除できません（Finder で削除してください）"
-                ),
-            });
+            // One clause per cause instead of a blanket "sandbox container"
+            // claim: the refusals include the app's own directory, recovery
+            // areas, user exclusions and protected locations, and naming the
+            // wrong one sends the user to the wrong place.
+            let mut counts: Vec<(FailureReason, usize)> = Vec::new();
+            for item in &report.protected {
+                match counts.iter_mut().find(|(kind, _)| *kind == item.kind) {
+                    Some((_, count)) => *count += 1,
+                    None => counts.push((item.kind, 1)),
+                }
+            }
+            for (kind, count) in counts {
+                failed_suffix.push_str(&self.cleanup_protected_suffix(kind, count));
+            }
+        }
+        if !report.trash_unavailable.is_empty() {
+            failed_suffix.push_str(&self.trash_unavailable_suffix(&report.trash_unavailable));
         }
         let failed_suffix = failed_suffix.as_str();
         let count = report.success_count;
-        match (self.lang, pending, notification) {
-            (Language::Zh, true, _) => {
-                format!("已清理 {size}（已移入回收区，待永久释放），共 {count} 项{failed_suffix}")
-            }
-            (Language::Zh, false, true) => {
-                format!("成功释放 {size}，共清理 {count} 项{failed_suffix}")
-            }
-            (Language::Zh, false, false) => {
-                format!("已释放 {size}，成功 {count} 项{failed_suffix}")
-            }
-            (Language::En, true, _) => format!(
-                "Cleaned {size} (moved to the recovery area, pending permanent delete), {count} item(s){failed_suffix}"
+        // A cancelled run leads with that fact: its record says 「已取消」, so
+        // "cleanup finished" here would be the second verdict on one run.
+        // Everything that did move is still stated (it is true and restorable).
+        let head = if report.cancelled {
+            self.cleanup_cancelled_prefix()
+        } else if count > 0 && !report.failed.is_empty() {
+            // Partial success is the case users misread as total success, so
+            // name it up front instead of only appending a failure count.
+            self.cleanup_partial_success_prefix()
+        } else {
+            ""
+        };
+        match (self.lang, pending) {
+            (Language::Zh, true) => format!(
+                "{head}扫描口径清理 {size}（已移入回收区，待永久释放），共 {count} 项；磁盘可用空间实际变化 {disk_delta}{failed_suffix}"
             ),
-            (Language::En, false, _) => {
-                format!("Freed {size}, {count} item(s) cleaned{failed_suffix}")
-            }
-            (Language::Ja, true, _) => format!(
-                "{size} を削除しました（復元エリアへ移動、完全削除待ち）、{count} 件{failed_suffix}"
+            (Language::Zh, false) => format!(
+                "{head}扫描口径释放 {size}，共清理 {count} 项；磁盘可用空间实际变化 {disk_delta}{failed_suffix}"
             ),
-            (Language::Ja, false, _) => {
-                format!("{size} を解放、{count} 件を削除{failed_suffix}")
-            }
+            (Language::En, true) => format!(
+                "{head}Scan-scope cleanup {size} (moved to the recovery area, pending permanent delete), {}; actual disk free space change {disk_delta}{failed_suffix}",
+                en_items(count)
+            ),
+            (Language::En, false) => format!(
+                "{head}Scan-scope freed {size}, {} cleaned; actual disk free space change {disk_delta}{failed_suffix}",
+                en_items(count)
+            ),
+            (Language::Ja, true) => format!(
+                "{head}スキャン口径 {size} を削除（復元エリアへ移動、完全削除待ち）、{count} 件；ディスク空き容量の実際の変化 {disk_delta}{failed_suffix}"
+            ),
+            (Language::Ja, false) => format!(
+                "{head}スキャン口径で {size} を解放、{count} 件を削除；ディスク空き容量の実際の変化 {disk_delta}{failed_suffix}"
+            ),
         }
     }
 
@@ -2028,20 +2211,15 @@ impl I18n {
         self.t("大文件", "Large Files", "大容量ファイル")
     }
 
-    pub fn large_files_tile_hint(&self) -> &'static str {
-        self.t("查看超大文件", "Review huge files", "巨大ファイルを確認")
-    }
-
     pub fn large_files_title(&self) -> &'static str {
         self.t("大文件查找", "Large File Finder", "大容量ファイル検索")
     }
 
-    pub fn large_files_subtitle(&self, threshold: &str) -> String {
-        match self.lang {
-            Language::Zh => format!("显示扫描目录中大于 {threshold} 的单个文件"),
-            Language::Ja => format!("スキャン対象で {threshold} 超のファイルを表示"),
-            Language::En => format!("Individual files above {threshold} in scan paths"),
-        }
+    /// Threshold shown as a chip next to the page title: numbers instead of a
+    /// subtitle sentence. `format_bytes` renders `100.0 MB`; a chip reads
+    /// better as `> 100 MB`, so the redundant `.0` is dropped.
+    pub fn large_files_threshold_chip(&self, threshold: &str) -> String {
+        format!("> {}", threshold.replace(".0 ", " "))
     }
 
     pub fn large_files_empty_title(&self) -> &'static str {
@@ -2050,9 +2228,9 @@ impl I18n {
 
     pub fn large_files_empty_hint(&self) -> &'static str {
         self.t(
-            "完成健康扫描后，这里会列出超大文件",
-            "Run a health scan to list very large files here",
-            "ヘルススキャン後に巨大ファイルを表示します",
+            "完成扫描后在此列出",
+            "Listed after a health scan",
+            "スキャン後に表示",
         )
     }
 
@@ -2064,17 +2242,11 @@ impl I18n {
         )
     }
 
-    pub fn large_files_empty_after_scan_hint(&self, threshold: &str) -> String {
+    pub fn large_files_empty_after_scan_hint(&self) -> String {
         match self.lang {
-            Language::Zh => {
-                format!("已扫描的目录中没有大于 {threshold} 的单个文件；可重新扫描或调整扫描目录")
-            }
-            Language::En => format!(
-                "No single file above {threshold} in the scanned directories; rescan or adjust scan paths"
-            ),
-            Language::Ja => format!(
-                "スキャン済みのディレクトリに {threshold} 超のファイルはありません。再スキャンか対象変更をお試しください"
-            ),
+            Language::Zh => "可重新扫描或调整扫描目录".to_string(),
+            Language::En => "Rescan or adjust scan paths".to_string(),
+            Language::Ja => "再スキャンか対象変更をお試しください".to_string(),
         }
     }
 
@@ -2228,35 +2400,129 @@ impl I18n {
         )
     }
 
-    pub fn sizes_truncated_hint(&self) -> &'static str {
-        self.t(
-            "部分目录条目过多，显示大小可能偏低",
-            "Some folders were truncated; displayed sizes may be low",
-            "一部フォルダは件数上限のため、表示サイズが小さい場合があります",
-        )
+    /// One line answering "what did this scan not look at?". Numbers over
+    /// sentences: each part only appears when non-zero, user exclusions are
+    /// listed next to real failures, and a capped error list switches the
+    /// wording to a lower bound. `None` when the scan covered everything it
+    /// was asked to (see `ScanCoverage::has_omissions`).
+    ///
+    /// The worst case (all four counts plus all three completion flags) would
+    /// wrap to two lines at the 1024px floor, so the two tail counts merge into
+    /// one segment and the three flags into one `/`-joined clause. See
+    /// `worst_case_coverage_line_fits_one_line`.
+    pub fn scan_coverage_line(&self, coverage: &ScanCoverage) -> Option<String> {
+        if !coverage.has_omissions() {
+            return None;
+        }
+        let counts_raw = [
+            (coverage.permission_denied, CoverageCount::Permission),
+            (coverage.read_errors, CoverageCount::Read),
+            (coverage.other_errors, CoverageCount::Other),
+            (coverage.excluded, CoverageCount::Excluded),
+        ];
+        let mut counts: Vec<String> = counts_raw
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, kind)| self.coverage_count(*n, *kind))
+            .collect();
+        if counts.len() > 3 {
+            // Keep the two most actionable causes separate; merge the tail so
+            // four counts never cost four labels.
+            let tail: usize = counts_raw.iter().skip(2).map(|(n, _)| *n).sum();
+            counts.truncate(2);
+            counts.push(match self.lang {
+                Language::Zh => format!("其他/排除 {tail} 项"),
+                Language::En => format!("{tail} other/excluded"),
+                Language::Ja => format!("その他/除外 {tail} 件"),
+            });
+        }
+
+        let mut parts = counts;
+        let mut flags: Vec<&'static str> = Vec::new();
+        if coverage.cancelled {
+            flags.push(self.t("已取消", "cancelled", "中止"));
+        }
+        if coverage.budget_exceeded {
+            flags.push(self.t("超出时间预算", "over budget", "時間超過"));
+        }
+        if coverage.sizes_truncated {
+            flags.push(self.t("部分尺寸偏低", "sizes low", "サイズ過小"));
+        }
+        match flags.len() {
+            0 => {}
+            // Three full flags are the one combination that breaks the line;
+            // compressed they keep the meaning and cost one segment.
+            3 => parts.push(match self.lang {
+                Language::Zh => "已取消/超时/偏低".to_string(),
+                Language::En => "cancelled/over budget/low sizes".to_string(),
+                Language::Ja => "中止/時間超過/過小".to_string(),
+            }),
+            _ => parts.extend(flags.into_iter().map(str::to_string)),
+        }
+        let head = if coverage.errors_capped {
+            self.t(
+                "本次至少未统计",
+                "At least not counted",
+                "少なくとも今回未集計",
+            )
+        } else {
+            self.t("本次未统计", "Not counted", "今回未集計")
+        };
+        let separator = match self.lang {
+            Language::En => ": ",
+            Language::Zh | Language::Ja => "：",
+        };
+        Some(format!("{head}{separator}{}", parts.join(" · ")))
+    }
+
+    fn coverage_count(&self, n: usize, kind: CoverageCount) -> String {
+        match (self.lang, kind) {
+            (Language::Zh, CoverageCount::Permission) => format!("权限拒绝 {n} 项"),
+            (Language::Zh, CoverageCount::Read) => format!("读取失败 {n} 项"),
+            (Language::Zh, CoverageCount::Other) => format!("其他 {n} 项"),
+            (Language::Zh, CoverageCount::Excluded) => format!("已排除 {n} 项"),
+            (Language::En, CoverageCount::Permission) => format!("{n} permission denied"),
+            (Language::En, CoverageCount::Read) => format!("{n} read failed"),
+            (Language::En, CoverageCount::Other) => format!("{n} other"),
+            (Language::En, CoverageCount::Excluded) => format!("{n} excluded"),
+            (Language::Ja, CoverageCount::Permission) => format!("権限拒否 {n} 件"),
+            (Language::Ja, CoverageCount::Read) => format!("読み取り失敗 {n} 件"),
+            (Language::Ja, CoverageCount::Other) => format!("その他 {n} 件"),
+            (Language::Ja, CoverageCount::Excluded) => format!("除外済み {n} 件"),
+        }
     }
 
     pub fn installer_cache_not_elevated(&self) -> &'static str {
         self.t(
-            "未以管理员身份运行：安装包缓存已统计大小，但不会列出可清理项",
-            "Not running as administrator: the installer cache was measured but no items are offered",
-            "管理者として実行していないため、インストーラー キャッシュはサイズのみ集計し、削除候補は表示しません",
+            "未以管理员身份运行 · 安装包缓存未列出",
+            "Not elevated · installer cache not listed",
+            "管理者権限なし · インストーラーキャッシュは非表示",
+        )
+    }
+
+    /// Single-line banner when both elevation notices would otherwise be
+    /// concatenated: four short fragments wrap to two lines at 1024px.
+    pub fn admin_combined_hint(&self) -> &'static str {
+        self.t(
+            "缺少管理员权限 · 安装包缓存与部分项目未处理",
+            "Not elevated · installer cache and some items skipped",
+            "管理者権限なし · キャッシュと一部項目は未処理",
         )
     }
 
     pub fn installer_cache_incomplete(&self) -> &'static str {
         self.t(
-            "安装包清单未能完整读取，本次不提供任何安装包缓存清理项",
-            "The installer inventory could not be read completely; no installer-cache items are offered this scan",
-            "インストーラーの一覧を完全に読み取れなかったため、今回は削除候補を表示しません",
+            "安装包清单读取不完整 · 本次不列出缓存项",
+            "Installer inventory incomplete · nothing listed this scan",
+            "インストーラー一覧が不完全 · 今回は非表示",
         )
     }
 
     pub fn installer_cache_busy(&self) -> &'static str {
         self.t(
-            "安装或更新正在进行（或系统等待重启），本次不提供安装包缓存清理项",
-            "An install or update is in progress (or a reboot is pending); no installer-cache items are offered",
-            "インストール／更新の実行中（または再起動待ち）のため、削除候補を表示しません",
+            "安装或更新进行中 · 本次不列出缓存项",
+            "Install or update in progress · nothing listed this scan",
+            "インストール／更新中 · 今回は非表示",
         )
     }
 
@@ -2277,7 +2543,8 @@ impl I18n {
                 format!("{count} 项需要管理员权限才能清理。请以管理员身份重启后重试。")
             }
             Language::En => format!(
-                "{count} item(s) need administrator rights to be removed. Restart as administrator to retry."
+                "{} need administrator rights to be removed. Restart as administrator to retry.",
+                en_items(count)
             ),
             Language::Ja => format!(
                 "{count} 件の削除には管理者権限が必要です。管理者として再起動してから再試行してください。"
@@ -2290,9 +2557,9 @@ impl I18n {
     /// failure count as "needs administrator rights" would overstate it.
     pub fn cleanup_elevation_required_hint(&self) -> &'static str {
         self.t(
-            "上次清理中有项目因缺少管理员权限而未能删除。请以管理员身份重启后重试。",
-            "Some items were left behind because this process is not elevated. Restart as administrator and retry.",
-            "前回のクリーンアップでは、管理者権限がないために削除できなかった項目があります。管理者として再起動してから再試行してください。",
+            "有项目因缺少管理员权限未删除 · 请重启后重试",
+            "Some items were kept (admin rights) · restart to retry",
+            "管理者権限がなく未削除の項目あり · 再起動後に再試行",
         )
     }
 
@@ -2348,6 +2615,8 @@ impl I18n {
         }
     }
 
+    // ── Recycle area (soft delete) ───────────────────────────────────────
+
     pub fn restore_ok(&self, name: &str) -> String {
         match self.lang {
             Language::Zh => format!("已还原 {name}"),
@@ -2374,6 +2643,200 @@ impl I18n {
 
     pub fn filter_with_count(&self, label: &str, count: usize) -> String {
         format!("{label} ({count})")
+    }
+
+    // ── Privacy (traces view) ────────────────────────────────────────────
+
+    pub fn nav_privacy(&self) -> &'static str {
+        self.t("隐私", "Privacy", "プライバシー")
+    }
+
+    pub fn privacy_title(&self) -> &'static str {
+        self.t("隐私痕迹", "Privacy Traces", "プライバシーの痕跡")
+    }
+
+    pub fn privacy_subtitle(&self) -> &'static str {
+        self.t(
+            "本机上的 Agent 会话、终端历史与最近文件记录。",
+            "Agent sessions, terminal history and recent-file shortcuts on this machine.",
+            "この PC 上の Agent セッション、ターミナル履歴、最近使ったファイルの記録。",
+        )
+    }
+
+    /// The one-line warning next to the title. The confirmation dialog repeats
+    /// it as its first sentence; nothing else on the page explains it, because
+    /// a second paragraph would read as a second policy.
+    pub fn privacy_irreversible_note(&self) -> &'static str {
+        self.t("不可恢复", "Irreversible", "取り消せません")
+    }
+
+    pub fn privacy_scan(&self) -> &'static str {
+        self.t("扫描痕迹", "Scan traces", "痕跡をスキャン")
+    }
+
+    pub fn privacy_scan_again(&self) -> &'static str {
+        self.t("重新扫描", "Scan again", "再スキャン")
+    }
+
+    pub fn privacy_scanning(&self) -> &'static str {
+        self.t(
+            "正在扫描痕迹…",
+            "Scanning traces…",
+            "痕跡をスキャンしています…",
+        )
+    }
+
+    pub fn privacy_empty_title(&self) -> &'static str {
+        self.t(
+            "没有找到可清理的痕迹",
+            "No traces found",
+            "削除できる痕跡はありません",
+        )
+    }
+
+    pub fn privacy_kind_label(&self, kind: PrivacyKind) -> &'static str {
+        match kind {
+            PrivacyKind::AgentSessions => {
+                self.t("Agent 会话", "Agent sessions", "Agent セッション")
+            }
+            PrivacyKind::TerminalHistory => {
+                self.t("终端历史", "Terminal history", "ターミナル履歴")
+            }
+            PrivacyKind::RecentFiles => self.t("最近文件", "Recent files", "最近使ったファイル"),
+        }
+    }
+
+    pub fn privacy_selected(&self, count: usize, size: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("{count} 条 · {size}"),
+            Language::En => format!("{} · {size}", en_count(count, "trace", "traces")),
+            Language::Ja => format!("{count} 件 · {size}"),
+        }
+    }
+
+    pub fn privacy_delete(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("删除 {count} 条痕迹"),
+            Language::En => format!("Delete {}", en_count(count, "trace", "traces")),
+            Language::Ja => format!("{count} 件の痕跡を削除"),
+        }
+    }
+
+    pub fn privacy_confirm_title(&self) -> &'static str {
+        self.t(
+            "永久删除这些痕迹？",
+            "Delete these traces permanently?",
+            "これらの痕跡を完全に削除しますか？",
+        )
+    }
+
+    /// Label of the one destructive button in the app. Deliberately not the
+    /// generic "OK": the click cannot be undone, and the button must say so.
+    pub fn privacy_confirm_action(&self) -> &'static str {
+        self.t("永久删除", "Delete permanently", "完全に削除")
+    }
+
+    /// The dialog is the only gate, so its first sentence is the truth about
+    /// what happens to the files: no recovery area, no restore.
+    pub fn privacy_confirm_body(&self, count: usize, size: &str) -> String {
+        match self.lang {
+            Language::Zh => format!(
+                "此操作不可恢复。选中的 {count} 条痕迹（{size}）会被直接删除，不进入回收区。"
+            ),
+            Language::En => format!(
+                "This cannot be undone. The {} you selected ({size}) are deleted outright, with no recovery area.",
+                en_count(count, "trace", "traces")
+            ),
+            Language::Ja => format!(
+                "この操作は取り消せません。選択した {count} 件（{size}）は直接削除され、復元領域には移動しません。"
+            ),
+        }
+    }
+
+    pub fn privacy_toast_title(&self, outcome: OperationOutcome) -> &'static str {
+        match outcome {
+            OperationOutcome::Completed => {
+                self.t("痕迹已清理", "Traces removed", "痕跡を削除しました")
+            }
+            OperationOutcome::Partial => self.t(
+                "隐私清理部分完成",
+                "Traces partly removed",
+                "痕跡を一部削除しました",
+            ),
+            OperationOutcome::Failed => self.t(
+                "隐私清理失败",
+                "Privacy cleanup failed",
+                "痕跡の削除に失敗しました",
+            ),
+            OperationOutcome::Skipped => self.t(
+                "隐私清理已跳过",
+                "Privacy cleanup skipped",
+                "痕跡の削除をスキップしました",
+            ),
+            OperationOutcome::Cancelled => self.t(
+                "隐私清理已取消",
+                "Privacy cleanup cancelled",
+                "痕跡の削除をキャンセルしました",
+            ),
+            OperationOutcome::Unknown | OperationOutcome::HandedOver => self.t(
+                "隐私清理结束",
+                "Privacy cleanup finished",
+                "痕跡の削除が終了しました",
+            ),
+        }
+    }
+
+    /// Completion sentence. Leads with the trace count: privacy value is
+    /// measured in traces, not bytes.
+    pub fn privacy_result_message(&self, report: &PrivacyReport) -> String {
+        let size = format_bytes(report.freed_bytes);
+        let failed = report.failed.len();
+        let protected = report.protected.len();
+        match self.lang {
+            Language::Zh => {
+                if report.success_count == 0 && failed == 0 && protected == 0 {
+                    return "没有删除任何痕迹".into();
+                }
+                let mut text = format!("已删除 {} 条，释放 {size}", report.success_count);
+                if protected > 0 {
+                    text.push_str(&format!("，{protected} 条被跳过"));
+                }
+                if failed > 0 {
+                    text.push_str(&format!("，{failed} 条失败"));
+                }
+                text
+            }
+            Language::En => {
+                if report.success_count == 0 && failed == 0 && protected == 0 {
+                    return "No traces were removed".into();
+                }
+                let mut text = format!(
+                    "{}, {size} freed",
+                    en_count(report.success_count, "trace", "traces")
+                );
+                if protected > 0 {
+                    text.push_str(&format!(", {protected} skipped"));
+                }
+                if failed > 0 {
+                    text.push_str(&format!(", {}", en_count(failed, "failure", "failures")));
+                }
+                text
+            }
+            Language::Ja => {
+                if report.success_count == 0 && failed == 0 && protected == 0 {
+                    return "痕跡は削除されませんでした".into();
+                }
+                let mut text =
+                    format!("{} 件を削除し、{size} を解放しました", report.success_count);
+                if protected > 0 {
+                    text.push_str(&format!("。{protected} 件はスキップ"));
+                }
+                if failed > 0 {
+                    text.push_str(&format!("。{failed} 件は失敗"));
+                }
+                text
+            }
+        }
     }
 
     // ── App uninstaller (apps view) ──────────────────────────────────────
@@ -2797,22 +3260,6 @@ impl I18n {
         )
     }
 
-    pub fn settings_dry_run_label(&self) -> &'static str {
-        self.t(
-            "试运行（不删除）",
-            "Dry run (no deletion)",
-            "ドライラン（削除しない）",
-        )
-    }
-
-    pub fn settings_dry_run_desc(&self) -> &'static str {
-        self.t(
-            "只报告将要清理的内容，不改动文件系统",
-            "Report what a cleanup would remove without touching the filesystem",
-            "削除せず、清理予定の内容のみを報告します",
-        )
-    }
-
     pub fn settings_save_advanced(&self) -> &'static str {
         self.t("保存高级设置", "Save advanced settings", "詳細設定を保存")
     }
@@ -2839,9 +3286,58 @@ impl I18n {
 
     pub fn settings_exclude_paths_desc(&self) -> &'static str {
         self.t(
-            "每行一个绝对路径，扫描时跳过；优先于扫描根",
-            "One absolute path per line; skipped during scan, takes priority over roots",
-            "1 行に 1 つの絶対パス。スキャン時に除外し、ルートより優先",
+            "为每个目录选择要保护的功能；三个范围全部关闭即移除该目录",
+            "Choose which features each folder is hidden from; turn all three off to remove the row",
+            "フォルダごとに保護する機能を選びます。3 つすべてをオフにすると行が削除されます",
+        )
+    }
+
+    /// Scope chips on one exclusion row. Product-approved labels.
+    pub fn settings_exclude_scope_cleanup(&self) -> &'static str {
+        self.t("清理", "Cleanup", "クリーン")
+    }
+
+    pub fn settings_exclude_scope_large_files(&self) -> &'static str {
+        self.t("大文件", "Large files", "大きいファイル")
+    }
+
+    pub fn settings_exclude_scope_analysis(&self) -> &'static str {
+        self.t("空间分析", "Space analysis", "容量分析")
+    }
+
+    pub fn settings_exclude_add(&self) -> &'static str {
+        self.t(
+            "添加排除目录…",
+            "Add Excluded Folder…",
+            "除外フォルダを追加…",
+        )
+    }
+
+    pub fn settings_exclude_remove(&self) -> &'static str {
+        self.t("移除", "Remove", "削除")
+    }
+
+    pub fn settings_exclude_empty_hint(&self) -> &'static str {
+        self.t(
+            "尚未排除任何目录",
+            "No excluded folders yet",
+            "除外フォルダはまだありません",
+        )
+    }
+
+    pub fn exclude_folders_added(&self) -> &'static str {
+        self.t(
+            "已添加排除目录",
+            "Excluded folders added",
+            "除外フォルダを追加しました",
+        )
+    }
+
+    pub fn pick_exclude_folders_title(&self) -> &'static str {
+        self.t(
+            "选择要排除的文件夹",
+            "Choose Folders to Exclude",
+            "除外するフォルダを選択",
         )
     }
 
@@ -2870,14 +3366,6 @@ impl I18n {
             "一行一个规则编号（如 R016），这些规则将不再命中。",
             "One rule id per line (e.g. R016); these rules will no longer match.",
             "1 行に 1 つの規則 ID（例：R016）。これらの規則は一致しなくなります。",
-        )
-    }
-
-    pub fn settings_exclude_paths_placeholder(&self) -> &'static str {
-        self.t(
-            "一行一个绝对路径…",
-            "One absolute path per line…",
-            "1 行に 1 つの絶対パス…",
         )
     }
 
@@ -3060,27 +3548,223 @@ impl I18n {
         self.t("查看失败明细", "View failure details", "失敗の詳細を表示")
     }
 
-    pub fn cleanup_failed_details_title(&self) -> &'static str {
+    /// Same entry for a run with no real failure: everything was refused
+    /// before deletion, so "failure details" would invent one.
+    pub fn view_skipped_details(&self) -> &'static str {
         self.t(
-            "最近一次清理的失败明细",
-            "Last cleanup failure details",
-            "前回クリーンの失敗詳細",
+            "查看跳过明细",
+            "View skipped details",
+            "スキップの詳細を表示",
         )
     }
 
-    pub fn cleanup_failed_section(&self, count: usize) -> String {
+    /// Shared by the Clean page (the run that just finished) and the History
+    /// page (an older record), so nothing here may say "the last run".
+    pub fn cleanup_failed_details_title(&self) -> &'static str {
+        self.t(
+            "清理失败明细",
+            "Cleanup failure details",
+            "クリーンの失敗詳細",
+        )
+    }
+
+    /// A run can end with zero failures and only refused items (e.g. the whole
+    /// selection was excluded). The dialog then shows skipped groups alone, so
+    /// calling it "failure details" would invent a failure that never happened.
+    pub fn cleanup_skipped_details_title(&self) -> &'static str {
+        self.t(
+            "已跳过明细",
+            "Skipped item details",
+            "スキップした項目の詳細",
+        )
+    }
+
+    /// Subtitle of the failure details dialog. Deliberately count-only: the
+    /// dialog title already says "cleanup failure details", so repeating
+    /// "cleanup failed N items" underneath it reads like two different verdicts
+    /// stacked on one run.
+    pub fn cleanup_failed_count(&self, count: usize) -> String {
         match self.lang {
-            Language::Zh => format!("清理失败 {count} 项"),
-            Language::En => format!("{count} item(s) failed to clean"),
-            Language::Ja => format!("削除に失敗 {count} 件"),
+            Language::Zh => format!("{count} 项"),
+            Language::En => en_items(count),
+            Language::Ja => format!("{count} 件"),
         }
     }
 
+    /// Human label for one structured failure cause.
+    pub fn cleanup_failure_kind_label(&self, kind: FailureReason) -> &'static str {
+        match kind {
+            FailureReason::Busy => self.t("文件被占用", "File in use", "ファイル使用中"),
+            FailureReason::PermissionDenied => {
+                self.t("权限不足", "Permission denied", "権限がありません")
+            }
+            FailureReason::Protected => self.t("系统保护", "Protected by the OS", "OS による保護"),
+            FailureReason::NotFound => self.t("已不存在", "No longer exists", "存在しません"),
+            FailureReason::Changed => {
+                self.t("内容已变化", "Contents changed", "内容が変更されました")
+            }
+            FailureReason::AppOwned => {
+                self.t("应用自身目录", "This app's own data", "アプリ自身のデータ")
+            }
+            FailureReason::RecoveryArea => self.t("恢复区内", "Recovery area", "復元エリア内"),
+            FailureReason::UserExcluded => self.t("排除列表", "Excluded by you", "除外リスト"),
+            FailureReason::ProtectedLocation => {
+                self.t("受保护位置", "Protected location", "保護された場所")
+            }
+            FailureReason::Other => self.t("其他原因", "Other reason", "その他の理由"),
+        }
+    }
+
+    /// Group header for the failure list: cause + count.
+    pub fn cleanup_failure_group_title(&self, kind: FailureReason, count: usize) -> String {
+        let label = self.cleanup_failure_kind_label(kind);
+        match self.lang {
+            Language::Zh => format!("{label} · {count} 项"),
+            Language::En => format!("{label} · {}", en_items(count)),
+            Language::Ja => format!("{label} · {count} 件"),
+        }
+    }
+
+    /// One actionable next step per cause, shown under the group header.
+    pub fn cleanup_failure_hint(&self, kind: FailureReason) -> &'static str {
+        match kind {
+            FailureReason::Busy => self.t(
+                "关闭占用该文件的程序后重新扫描并重试。",
+                "Close the program using these files, then rescan and retry.",
+                "ファイルを使用しているプログラムを閉じて、再スキャンしてから再試行してください。",
+            ),
+            FailureReason::PermissionDenied => self.t(
+                "以管理员身份重启后重试；仍失败时请检查文件权限。",
+                "Restart as administrator and retry; if it still fails, check the file permissions.",
+                "管理者として再起動して再試行してください。それでも失敗する場合はファイルの権限を確認してください。",
+            ),
+            FailureReason::Protected => self.t(
+                "系统保护这些路径：请在访达 / 资源管理器中手动处理。",
+                "The OS protects these paths: remove them manually in Finder / Explorer.",
+                "OS が保護しているパスです。Finder / エクスプローラーで手動で削除してください。",
+            ),
+            FailureReason::NotFound => self.t(
+                "扫描后文件已被移走，重新扫描即可，无需重试。",
+                "The item moved after the scan; rescan instead of retrying.",
+                "スキャン後に移動された項目です。再スキャンしてください。",
+            ),
+            FailureReason::Changed => self.t(
+                "清理过程中内容发生变化，重新扫描后再试。",
+                "The contents changed during cleanup; rescan and try again.",
+                "クリーン中に内容が変化しました。再スキャンしてから再試行してください。",
+            ),
+            FailureReason::AppOwned => self.t(
+                "这是本应用自己的配置 / 数据目录，不能删除；如需重置，请在设置中恢复默认值。",
+                "This is this app's own config or data directory; reset it from Settings instead of deleting it.",
+                "アプリ自身の設定・データディレクトリのため削除できません。リセットする場合は設定から既定値に戻してください。",
+            ),
+            FailureReason::RecoveryArea => self.t(
+                "该路径位于恢复区（可撤销的删除记录）内，不能清理；如需永久删除，请在首页点「立即永久释放」。",
+                "The path is inside a recovery area holding undo records; use Delete Permanently on the dashboard instead.",
+                "復元エリア（元に戻せる削除記録）内のパスのためクリーンできません。完全削除はホームの「完全削除」から行ってください。",
+            ),
+            FailureReason::UserExcluded => self.t(
+                "该路径在你的排除列表中；如确实要清理，先在设置中移除这条排除。",
+                "The path is in your exclusion list; remove that entry in Settings before cleaning it.",
+                "除外リストに含まれるパスです。クリーンする場合は設定で除外を解除してください。",
+            ),
+            FailureReason::ProtectedLocation => self.t(
+                "该位置属于系统或受清理规则保护，无法清理。",
+                "The location belongs to the system or is protected by a cleanup rule.",
+                "システムまたはクリーンルールで保護されている場所のため削除できません。",
+            ),
+            FailureReason::Other => self.t(
+                "展开原始信息排查；反复失败时重新扫描后再试。",
+                "Check the raw message; rescan and retry if it keeps failing.",
+                "元のメッセージを確認してください。繰り返し失敗する場合は再スキャンしてから再試行してください。",
+            ),
+        }
+    }
+
+    /// Explicit partial-success sentence: some items were removed, some were
+    /// not. Used at the top of the failure details dialog.
+    pub fn cleanup_partial_summary(&self, success: usize, failed: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("部分完成：成功 {success} 项，失败 {failed} 项"),
+            Language::En => format!("Partially completed: {success} succeeded, {failed} failed"),
+            Language::Ja => format!("一部完了：{success} 件成功、{failed} 件失敗"),
+        }
+    }
+
+    /// Short prefix used in the status bar when a cleanup only partly ran.
+    pub fn cleanup_partial_success_prefix(&self) -> &'static str {
+        self.t("部分完成：", "Partially completed: ", "一部完了：")
+    }
+
+    /// Heading of the "skipped before deletion" block. Neutral on purpose: a
+    /// refusal is not necessarily the OS protecting something (it can be the
+    /// app's own directory, a recovery area or the user's exclusion list), so
+    /// the wording must stay true on every platform.
     pub fn cleanup_protected_section(&self, count: usize) -> String {
         match self.lang {
-            Language::Zh => format!("受系统保护而跳过 {count} 项"),
-            Language::En => format!("{count} item(s) skipped (OS-protected)"),
-            Language::Ja => format!("OS 保護のためスキップ {count} 件"),
+            Language::Zh => format!("已跳过 {count} 项"),
+            Language::En => format!("{} skipped", en_items(count)),
+            Language::Ja => format!("スキップ {count} 件"),
+        }
+    }
+
+    /// One clause per skipped cause, appended to the single-line completion
+    /// summary. Grouped rather than "N were kept" so the reason is visible
+    /// without opening the details dialog; the macOS sandbox case keeps its
+    /// original sentence because only macOS can produce it.
+    pub fn cleanup_protected_suffix(&self, kind: FailureReason, count: usize) -> String {
+        match kind {
+            FailureReason::Protected => match self.lang {
+                Language::Zh => {
+                    format!("，{count} 项沙盒容器受 macOS 保护未能删除（可在访达中手动删除）")
+                }
+                Language::En => format!(
+                    ", {} protected by macOS (delete in Finder)",
+                    en_count(count, "sandbox container", "sandbox containers")
+                ),
+                Language::Ja => format!(
+                    "、{count} 件のサンドボックスコンテナは macOS に保護され削除できません（Finder で削除してください）"
+                ),
+            },
+            FailureReason::AppOwned => match self.lang {
+                Language::Zh => format!("，{count} 项属于本应用的配置或数据目录，已跳过"),
+                Language::En => format!(
+                    ", {} skipped: this app's own config or data",
+                    en_items(count)
+                ),
+                Language::Ja => {
+                    format!("、{count} 件はアプリ自身の設定・データのためスキップしました")
+                }
+            },
+            FailureReason::RecoveryArea => match self.lang {
+                Language::Zh => format!("，{count} 项位于恢复区内，已跳过"),
+                Language::En => {
+                    format!(", {} skipped: inside a recovery area", en_items(count))
+                }
+                Language::Ja => format!("、{count} 件は復元エリア内のためスキップしました"),
+            },
+            FailureReason::UserExcluded => match self.lang {
+                Language::Zh => format!("，{count} 项在排除列表中，已跳过"),
+                Language::En => {
+                    format!(", {} skipped: in your exclusion list", en_items(count))
+                }
+                Language::Ja => format!("、{count} 件は除外リストにあるためスキップしました"),
+            },
+            FailureReason::ProtectedLocation => match self.lang {
+                Language::Zh => format!("，{count} 项位于受保护位置，已跳过"),
+                Language::En => format!(", {} skipped: protected location", en_items(count)),
+                Language::Ja => format!("、{count} 件は保護された場所のためスキップしました"),
+            },
+            _ => {
+                let label = self.cleanup_failure_kind_label(kind);
+                match self.lang {
+                    Language::Zh => format!("，{count} 项因{label}未能删除"),
+                    Language::En => format!(", {} not removed ({label})", en_items(count)),
+                    Language::Ja => {
+                        format!("、{count} 件は{label}のため削除できませんでした")
+                    }
+                }
+            }
         }
     }
 
@@ -3096,32 +3780,24 @@ impl I18n {
         &self,
         count: usize,
         bytes: u64,
-        dry_run: bool,
         soft_delete: bool,
         days: u32,
     ) -> String {
         let size = approx_bytes(self.lang, bytes);
         match self.lang {
-            Language::Zh if dry_run => {
-                format!("将试运行全部已选的 {count} 项（含其他分类，{size}），不会改动任何文件")
-            }
             Language::Zh if soft_delete => format!(
                 "将把全部已选的 {count} 项（含其他分类，{size}）移入回收区，空间暂不释放；{days} 天后自动清除"
             ),
             Language::Zh => format!(
                 "将永久删除全部已选的 {count} 项（含其他分类，{size}），立即释放空间，且不可撤销"
             ),
-            Language::En if dry_run => format!(
-                "Dry run for all {count} checked item(s) ({size}), including ones outside this view; nothing changes"
-            ),
             Language::En if soft_delete => format!(
-                "Move all {count} checked item(s) ({size}), including ones outside this view, to the recovery area; space is not freed yet, auto-purged after {days} days"
+                "Move all of these {} ({size}), including ones outside this view, to the recovery area; space is not freed yet, auto-purged after {days} days",
+                en_items(count)
             ),
             Language::En => format!(
-                "Permanently delete all {count} checked item(s) ({size}), including ones outside this view; space is freed immediately and this cannot be undone"
-            ),
-            Language::Ja if dry_run => format!(
-                "選択済みの全 {count} 件（この画面外を含む、{size}）を試運転します。何も変更されません"
+                "Permanently delete all of these {} ({size}), including ones outside this view; space is freed immediately and this cannot be undone",
+                en_items(count)
             ),
             Language::Ja if soft_delete => format!(
                 "選択済みの全 {count} 件（この画面外を含む、{size}）を復元エリアへ移動します。容量は未解放で、{days} 日後に自動削除されます"
@@ -3139,7 +3815,7 @@ impl I18n {
     pub fn large_files_selected(&self, count: usize) -> String {
         match self.lang {
             Language::Zh => format!("已选 {count} 个文件"),
-            Language::En => format!("{count} file(s) selected"),
+            Language::En => format!("{} selected", en_count(count, "file", "files")),
             Language::Ja => format!("{count} 件選択"),
         }
     }
@@ -3161,9 +3837,17 @@ impl I18n {
             Language::Zh => {
                 format!("即将删除 {count} 个文件。默认移入应用回收区，可在设置中恢复。")
             }
-            Language::En => format!(
-                "Delete {count} file(s). They move to the in-app recovery area by default and can be restored in Settings."
-            ),
+            Language::En => {
+                let (pronoun, verb) = if count == 1 {
+                    ("It", "moves")
+                } else {
+                    ("They", "move")
+                };
+                format!(
+                    "Delete {}. {pronoun} {verb} to the in-app recovery area by default and can be restored in Settings.",
+                    en_count(count, "file", "files")
+                )
+            }
             Language::Ja => format!(
                 "{count} 件のファイルを削除します。既定ではアプリ内復元エリアへ移動し、設定から復元できます。"
             ),
@@ -3207,6 +3891,1215 @@ impl I18n {
             Language::Ja => format!(
                 "{count} 個のプロセスに終了信号を送ります。未保存の作業は失われる可能性があります。"
             ),
+        }
+    }
+
+    /// Confirmation label for the end-process dialogs: the verb that names the
+    /// destructive action, not a bare "OK". Mirrors the privacy dialog, whose
+    /// confirm button already reads 永久删除 / Delete Permanently.
+    pub fn confirm_end_process_ok(&self) -> &'static str {
+        self.t("结束进程", "End process", "終了する")
+    }
+
+    // ── Space analysis (drill-down folder view) ──────────────────────────
+
+    pub fn nav_analysis(&self) -> &'static str {
+        self.t("空间", "Space", "容量")
+    }
+
+    pub fn analysis_title(&self) -> &'static str {
+        self.t("空间分析", "Space Analysis", "スペース分析")
+    }
+
+    pub fn analysis_start(&self) -> &'static str {
+        self.t("开始分析", "Analyze", "分析を開始")
+    }
+
+    pub fn analysis_rescan(&self) -> &'static str {
+        self.t("重新分析", "Analyze again", "再分析")
+    }
+
+    pub fn analysis_analyzing(&self) -> &'static str {
+        self.t("正在分析文件夹…", "Analyzing folders…", "フォルダを分析中…")
+    }
+
+    pub fn analysis_analyzing_hint(&self) -> &'static str {
+        self.t(
+            "大目录可能需要几十秒，期间其他页面仍可操作",
+            "Large folders can take a while — the rest of the app stays usable",
+            "大きなフォルダでは時間がかかりますが、他の画面は操作できます",
+        )
+    }
+
+    pub fn analysis_empty_title(&self) -> &'static str {
+        self.t("尚未分析", "Nothing analyzed yet", "まだ分析していません")
+    }
+
+    pub fn analysis_empty_hint(&self) -> &'static str {
+        self.t(
+            "统计用户目录下文件夹和文件的占用，可逐层下钻查看",
+            "Measures folder and file sizes under your home directory so you can drill down",
+            "ホームディレクトリ内のフォルダとファイルの容量を集計し、階層をたどれます",
+        )
+    }
+
+    /// Not a breadcrumb "up": the walk itself is long (40k directories on a
+    /// slow disk), so the running state needs a way out.
+    pub fn analysis_cancel(&self) -> &'static str {
+        self.t("取消分析", "Cancel", "中止")
+    }
+
+    /// Shown under the summary when the walk stopped on request: the numbers
+    /// are real measurements of what was visited, but only a floor.
+    pub fn analysis_cancelled_notice(&self) -> &'static str {
+        self.t(
+            "分析已取消，数字为已测量部分的下限",
+            "Analysis cancelled — these are lower bounds",
+            "分析を中止しました。容量は測定済み範囲の下限値です",
+        )
+    }
+
+    /// First breadcrumb segment: the home folder's own name ("Tusa") means
+    /// nothing without this label.
+    pub fn analysis_home_root(&self) -> &'static str {
+        self.t("用户目录", "Home", "ホーム")
+    }
+
+    pub fn analysis_empty_folder(&self) -> &'static str {
+        self.t(
+            "这个文件夹是空的",
+            "This folder is empty",
+            "このフォルダは空です",
+        )
+    }
+
+    pub fn analysis_no_match(&self) -> &'static str {
+        self.t(
+            "没有匹配的文件夹或文件",
+            "No matching folders or files",
+            "一致するフォルダ・ファイルはありません",
+        )
+    }
+
+    pub fn analysis_search_placeholder(&self) -> &'static str {
+        self.t(
+            "搜索文件夹或文件",
+            "Search folders and files",
+            "フォルダとファイルを検索",
+        )
+    }
+
+    pub fn analysis_sort_size(&self) -> &'static str {
+        self.t("大小", "Size", "サイズ")
+    }
+
+    pub fn analysis_sort_name(&self) -> &'static str {
+        self.t("名称", "Name", "名前")
+    }
+
+    /// Page-level body switch: the measured list or the treemap. Short enough
+    /// for a two-segment control at the 1024px minimum width.
+    pub fn analysis_view_list(&self) -> &'static str {
+        self.t("列表", "List", "リスト")
+    }
+
+    pub fn analysis_view_graphic(&self) -> &'static str {
+        self.t("图形", "Chart", "グラフ")
+    }
+
+    /// The graphic view draws at most `ANALYSIS_MAX_CHILDREN` blocks; when the
+    /// folder has more, one line above the canvas says what is kept and what is
+    /// folded into the total. Both numbers lead the sentence.
+    pub fn analysis_graphic_capped(&self, shown: usize, hidden: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("{shown} 项封顶，另有 {hidden} 项计入合计"),
+            Language::En => format!(
+                "{shown} max, {} in the total",
+                en_count(hidden, "more subfolder", "more subfolders")
+            ),
+            Language::Ja => format!("{shown} 件まで、残り {hidden} 件は合計に含む"),
+        }
+    }
+
+    /// After a delete the measured sizes are no longer verified; say so
+    /// instead of showing numbers that silently went stale.
+    pub fn analysis_stale_notice(&self) -> &'static str {
+        self.t(
+            "已删除部分内容，大小尚未重新校验",
+            "Some content was deleted — sizes are no longer verified",
+            "一部の内容を削除したため、容量は再検証されていません",
+        )
+    }
+
+    /// Current-level summary line: counts first, size last — the size is also
+    /// shown on the rows, so it should not lead. Both counts describe what
+    /// lives directly in this folder (subfolders + direct files).
+    pub fn analysis_summary(&self, dirs: usize, files: usize, size: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("本层 {dirs} 个文件夹 · {files} 个文件 · 合计 {size}"),
+            Language::En => format!(
+                "This level: {} · {} · {size} total",
+                en_count(dirs, "folder", "folders"),
+                en_count(files, "file", "files")
+            ),
+            Language::Ja => format!("この階層: {dirs} フォルダ · {files} ファイル · 合計 {size}"),
+        }
+    }
+
+    pub fn analysis_row_meta(&self, files: usize, dirs: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("{files} 个文件 · {dirs} 个子文件夹"),
+            Language::En => format!(
+                "{} · {}",
+                en_count(files, "file", "files"),
+                en_count(dirs, "subfolder", "subfolders")
+            ),
+            Language::Ja => format!("{files} ファイル · {dirs} サブフォルダ"),
+        }
+    }
+
+    /// Meta line for a direct file row: the icon and row shape already say
+    /// "file", this keeps the same two-column rhythm as folder rows.
+    pub fn analysis_row_file_meta(&self) -> &'static str {
+        self.t("文件", "File", "ファイル")
+    }
+
+    pub fn analysis_share(&self, share: f32) -> String {
+        format!("{}%", (share * 100.).round() as i64)
+    }
+
+    pub fn analysis_partial_hint(&self) -> &'static str {
+        self.t(
+            "部分内容无法读取，占用为下限",
+            "Some content could not be read — this size is a lower bound",
+            "一部を読み取れないため、容量は下限値です",
+        )
+    }
+
+    /// Nothing failed; the walk simply stops at its depth / child caps, so the
+    /// size is a lower bound for a structural reason. Muted, not a warning.
+    pub fn analysis_partial_capped(&self) -> &'static str {
+        self.t(
+            "更深层内容未展开，占用为下限",
+            "Deeper content not expanded — this size is a lower bound",
+            "より深い階層は未展開のため、容量は下限値です",
+        )
+    }
+
+    pub fn analysis_hidden_children(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {count} 个子文件夹未列出（已计入合计）"),
+            Language::En => format!(
+                "{} not listed (already in the total)",
+                en_count(count, "more subfolder", "more subfolders")
+            ),
+            Language::Ja => format!("他 {count} 件のサブフォルダは未表示（合計には含まれます）"),
+        }
+    }
+
+    pub fn analysis_hidden_files(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("另有 {count} 个文件未列出（已计入合计）"),
+            Language::En => format!(
+                "{} not listed (already in the total)",
+                en_count(count, "more file", "more files")
+            ),
+            Language::Ja => format!("他 {count} 件のファイルは未表示（合計には含まれます）"),
+        }
+    }
+
+    /// One-line space change above the list: "较 3 天前 +1.2 GB".
+    /// `days = None` means the baseline was measured earlier the same day, so
+    /// "0 天前" never appears. `amount` already carries its sign and, when
+    /// either side is a lower bound, the approximate word.
+    pub fn analysis_space_delta_since(&self, days: Option<i64>, amount: &str) -> String {
+        match (self.lang, days) {
+            (Language::Zh, Some(days)) => format!("较 {days} 天前 {amount}"),
+            (Language::Zh, None) => format!("较今天 {amount}"),
+            (Language::En, Some(1)) => format!("{amount} vs 1 day ago"),
+            (Language::En, Some(days)) => format!("{amount} vs {days} days ago"),
+            (Language::En, None) => format!("{amount} vs earlier today"),
+            (Language::Ja, Some(days)) => format!("{days} 日前より {amount}"),
+            (Language::Ja, None) => format!("今日より {amount}"),
+        }
+    }
+
+    /// Prefix for a difference whose sides are lower bounds. The true change
+    /// can be larger or smaller, so it is approximate, never "at least" — that
+    /// direction is only valid for growth against an exact baseline.
+    pub fn analysis_space_delta_about(&self) -> &'static str {
+        self.t("约", "about", "約")
+    }
+
+    /// One inline child change: "node_modules +820 MB".
+    pub fn analysis_space_delta_child(&self, name: &str, amount: &str) -> String {
+        format!("{name} {amount}")
+    }
+
+    /// The mark set spans folders and both view modes, so the count and the
+    /// total describe everything marked, not just the rows on screen.
+    pub fn analysis_selected(&self, count: usize, size: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("已标记 {count} 项 · 约 {size}"),
+            Language::En => format!("{count} marked · about {size}"),
+            Language::Ja => format!("{count} 件をマーク · 約 {size}"),
+        }
+    }
+
+    /// Visible entry point on the breadcrumb row: opens the folder on screen,
+    /// root or drilled in.
+    pub fn analysis_open_folder(&self) -> &'static str {
+        self.t("打开当前文件夹", "Open this folder", "このフォルダを開く")
+    }
+
+    /// Row and tile context menu: add this folder or file to the delete batch.
+    pub fn analysis_menu_mark(&self) -> &'static str {
+        self.t("标记删除", "Mark for deletion", "削除対象にする")
+    }
+
+    /// Same menu entry once the folder is already in the batch.
+    pub fn analysis_menu_unmark(&self) -> &'static str {
+        self.t("取消标记", "Unmark", "マークを解除")
+    }
+
+    /// Empties the mark set without deleting anything.
+    pub fn analysis_clear_marks(&self) -> &'static str {
+        self.t("清除标记", "Clear marks", "マークをすべて解除")
+    }
+
+    pub fn analysis_delete_marked(&self) -> &'static str {
+        self.t("删除已标记", "Delete marked", "マーク分を削除")
+    }
+
+    pub fn analysis_confirm_title(&self) -> &'static str {
+        self.t(
+            "删除已标记的内容？",
+            "Delete the marked items?",
+            "マークした項目を削除しますか？",
+        )
+    }
+
+    /// The destructive footer button names its action. "OK" says nothing about
+    /// what is about to leave the disk; the process and privacy confirmations
+    /// name theirs too.
+    pub fn analysis_confirm_delete(&self) -> &'static str {
+        self.t("删除", "Delete", "削除")
+    }
+
+    /// `restorable` mirrors the cleanup settings: the body must not promise a
+    /// recovery area the executor will not use.
+    ///
+    /// The sentence names the Home page's recovery card, because that is where
+    /// the restore button lives — the previous wording pointed at Settings,
+    /// where there is no such action. Kept short enough for one line at the
+    /// dialog's width.
+    pub fn analysis_confirm_body(&self, count: usize, size: &str, restorable: bool) -> String {
+        match (self.lang, restorable) {
+            (Language::Zh, true) => {
+                format!("共 {count} 项、约 {size}，移入回收区，可在首页恢复。")
+            }
+            (Language::Zh, false) => {
+                format!("共 {count} 项、约 {size}，将被永久删除，无法恢复。")
+            }
+            (Language::En, true) => format!(
+                "{}, about {size} — moved to the recovery area, restorable from Home.",
+                en_items(count)
+            ),
+            (Language::En, false) => format!(
+                "{}, about {size}. Permanently deleted and cannot be restored.",
+                en_items(count)
+            ),
+            (Language::Ja, true) => {
+                format!("{count} 件・約 {size}。回復エリアへ移動し、ホーム画面から復元できます。")
+            }
+            (Language::Ja, false) => {
+                format!("{count} 件・約 {size}。完全に削除され、復元できません。")
+            }
+        }
+    }
+
+    /// Folded tail of the confirm dialog's item list. These are hand-picked
+    /// folders and files with no rule table behind them, so the dialog names
+    /// what is about to go instead of only counting it.
+    pub fn analysis_confirm_more(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("等 {count} 项"),
+            Language::En => format!("and {count} more"),
+            Language::Ja => format!("他 {count} 件"),
+        }
+    }
+
+    /// Header chip: the count is a number, the reason lives in the dialog.
+    pub fn analysis_coverage_chip(&self, total: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("未计入 · {total}"),
+            Language::En => format!("Not counted · {total}"),
+            Language::Ja => format!("未計上 · {total}"),
+        }
+    }
+
+    /// Chip used when nothing failed but the walk was capped, so the sizes are
+    /// lower bounds. No number: the cap count is in the thousands and would
+    /// read as a failure.
+    pub fn analysis_coverage_details(&self) -> &'static str {
+        self.t("覆盖说明", "Coverage details", "カバレッジ詳細")
+    }
+
+    pub fn analysis_coverage_title(&self) -> &'static str {
+        self.t(
+            "未完全计入的部分",
+            "What was not counted",
+            "計上できなかった内容",
+        )
+    }
+
+    pub fn analysis_coverage_intro(&self) -> &'static str {
+        self.t(
+            "以下内容没有计入容量数字，实际占用可能更大。",
+            "The sizes above exclude the following, so the real usage may be larger.",
+            "以下の内容は容量に含まれていないため、実際の使用量はより大きい可能性があります。",
+        )
+    }
+
+    pub fn analysis_omit_permission(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("访问被拒绝 · {count} 处"),
+            Language::En => format!("Permission denied · {count}"),
+            Language::Ja => format!("アクセス拒否 · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_read_errors(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("读取错误 · {count} 处"),
+            Language::En => format!("Read errors · {count}"),
+            Language::Ja => format!("読み取りエラー · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_links(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("链接 / 挂载点（未跟随） · {count} 处"),
+            Language::En => format!("Links / mount points (not followed) · {count}"),
+            Language::Ja => format!("リンク・マウントポイント（追跡せず） · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_listings(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("子项过多的文件夹（只列最大的 64 项） · {count} 处"),
+            Language::En => format!("Folders with too many children (largest 64 listed) · {count}"),
+            Language::Ja => format!("子項目が多すぎるフォルダ（最大 64 件のみ表示） · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_depth(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("超过 6 层、未继续展开的目录 · {count} 处"),
+            Language::En => format!("Deeper than 6 levels, not expanded · {count}"),
+            Language::Ja => format!("6 階層を超え展開しなかったディレクトリ · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_other(&self, count: usize) -> String {
+        match self.lang {
+            Language::Zh => format!("其他跳过项 · {count} 处"),
+            Language::En => format!("Other skipped entries · {count}"),
+            Language::Ja => format!("その他のスキップ · {count} 件"),
+        }
+    }
+
+    pub fn analysis_omit_budget(&self) -> &'static str {
+        self.t(
+            "目录数量达到上限，剩余目录未分析",
+            "Directory limit reached — the rest was not analyzed",
+            "ディレクトリ数の上限に達し、残りは分析していません",
+        )
+    }
+
+    pub fn analysis_elevated_state(&self) -> &'static str {
+        self.t(
+            "当前以管理员身份运行",
+            "Running as administrator",
+            "管理者として実行中",
+        )
+    }
+
+    pub fn analysis_standard_state(&self) -> &'static str {
+        self.t(
+            "当前为标准用户；部分系统目录需要管理员权限",
+            "Running as a standard user — some system folders need administrator rights",
+            "標準ユーザーで実行中。一部のシステムフォルダには管理者権限が必要です",
+        )
+    }
+
+    pub fn analysis_relaunch_elevated(&self) -> &'static str {
+        self.t(
+            "以管理员身份重启",
+            "Restart as administrator",
+            "管理者として再起動",
+        )
+    }
+
+    pub fn analysis_failed_title(&self) -> &'static str {
+        self.t("分析失败", "Analysis failed", "分析に失敗しました")
+    }
+
+    pub fn analysis_scan_failed(&self, reason: &str) -> String {
+        match self.lang {
+            Language::Zh => format!("原因：{reason}"),
+            Language::En => format!("Reason: {reason}"),
+            Language::Ja => format!("原因：{reason}"),
+        }
+    }
+}
+
+/// English count of items. Chinese and Japanese do not inflect, so only the
+/// English branches use this — "1 item(s)" is the one place our text visibly
+/// reads like a form letter.
+fn en_items(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{count} items")
+    }
+}
+
+/// Same idea for every other counted noun. `plural` is spelled out instead of
+/// appended with "(s)" so a single file never reads "1 file(s)".
+fn en_count(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn report(success: usize, failed: Vec<(PathBuf, String)>) -> CleanupReport {
+        CleanupReport {
+            freed_bytes: success as u64 * 1024,
+            success_count: success,
+            successful_paths: Vec::new(),
+            failed,
+            protected: Vec::new(),
+            elevation_required: false,
+            trashed: Vec::new(),
+            trashed_entries: Vec::new(),
+            trash_unavailable: Vec::new(),
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn partial_success_is_named_before_the_numbers() {
+        let failed = vec![(
+            PathBuf::from("C:\\temp\\locked.log"),
+            "The process cannot access the file because it is being used by another process. (os error 32)"
+                .to_string(),
+        )];
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            let message =
+                i18n.cleanup_result_message(&report(2, failed.clone()), false, Some(2048));
+            assert!(
+                message.starts_with(i18n.cleanup_partial_success_prefix()),
+                "{lang:?}: {message}"
+            );
+            // The status bar names the cause instead of pasting the raw OS text.
+            assert!(
+                message.contains(i18n.cleanup_failure_kind_label(FailureReason::Busy)),
+                "{lang:?}: {message}"
+            );
+            assert!(!message.contains("os error 32"), "{lang:?}: {message}");
+        }
+    }
+
+    /// Refusals are policy decisions, not macOS sandboxes. The completion
+    /// sentence must name the real cause and must never send a Windows user to
+    /// Finder; the genuine sandbox case keeps its original wording.
+    #[test]
+    fn refused_items_name_their_real_cause() {
+        use clv_core::cleanup::ProtectedItem;
+
+        let mut refused = report(1, Vec::new());
+        refused.protected = vec![
+            ProtectedItem {
+                path: PathBuf::from("/home/me/.config/clv3000-plus"),
+                reason: "pre-delete validation: path overlaps this app's config".into(),
+                kind: FailureReason::AppOwned,
+            },
+            ProtectedItem {
+                path: PathBuf::from("/home/me/private"),
+                reason: "pre-delete validation: path is under a directory the user excluded".into(),
+                kind: FailureReason::UserExcluded,
+            },
+        ];
+
+        let en = I18n { lang: Language::En };
+        let message = en.cleanup_result_message(&refused, false, None);
+        assert!(
+            message.contains("this app's own config or data"),
+            "the app-owned refusal is named: {message}"
+        );
+        assert!(
+            message.contains("in your exclusion list"),
+            "the user exclusion is named: {message}"
+        );
+        for forbidden in ["macOS", "Finder", "sandbox", "OS-protected"] {
+            assert!(
+                !message.contains(forbidden),
+                "a policy refusal must not mention {forbidden}: {message}"
+            );
+        }
+
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            for kind in [
+                FailureReason::AppOwned,
+                FailureReason::RecoveryArea,
+                FailureReason::UserExcluded,
+                FailureReason::ProtectedLocation,
+            ] {
+                let clause = i18n.cleanup_protected_suffix(kind, 2);
+                for forbidden in ["macOS", "Finder", "sandbox", "沙盒", "访达", "受系统保护"]
+                {
+                    assert!(
+                        !clause.contains(forbidden),
+                        "{lang:?}/{kind:?}: {clause} mentions {forbidden}"
+                    );
+                }
+            }
+            // The skipped block heading is neutral too.
+            let heading = i18n.cleanup_protected_section(2);
+            for forbidden in ["macOS", "Finder", "OS-protected", "受系统保护", "OS 保護"] {
+                assert!(
+                    !heading.contains(forbidden),
+                    "{lang:?}: {heading} mentions {forbidden}"
+                );
+            }
+        }
+
+        // macOS sandbox containers keep the sentence they always had (the count
+        // now inflects instead of printing "container(s)").
+        assert!(
+            en.cleanup_protected_suffix(FailureReason::Protected, 1)
+                .contains("1 sandbox container protected by macOS")
+        );
+        assert!(
+            en.cleanup_protected_suffix(FailureReason::Protected, 3)
+                .contains("3 sandbox containers protected by macOS")
+        );
+    }
+
+    #[test]
+    fn failure_details_subtitle_is_count_only() {
+        let en = I18n { lang: Language::En };
+        assert_eq!(en.cleanup_failed_count(1), "1 item");
+        assert_eq!(en.cleanup_failed_count(3), "3 items");
+        assert!(!en.cleanup_failed_count(1).contains("failed"));
+    }
+
+    /// A run whose every item was refused before deletion has no failure, so
+    /// the row must still reach the dialog (it holds the paths) but neither the
+    /// entry point nor the dialog title may claim a failure happened.
+    #[test]
+    fn all_refused_runs_link_as_skipped_not_failed() {
+        let en = I18n { lang: Language::En };
+        let link = en.view_skipped_details();
+        assert!(!link.contains("fail"), "{link}");
+        assert!(!en.cleanup_skipped_details_title().contains("failure"));
+    }
+
+    /// Privacy wording has three hard rules: the confirmation leads with
+    /// "irreversible", a skipped run never says "failed", and every count
+    /// inflects instead of printing "trace(s)".
+    #[test]
+    fn privacy_wording_is_irreversible_and_never_borrows_cleanup_failure_words() {
+        let mut refused = PrivacyReport::default();
+        refused.attempted_count = 1;
+        refused.protected.push(clv_core::cleanup::ProtectedItem {
+            path: PathBuf::from("C:\\Users\\me\\.zsh_history"),
+            reason: "pre-delete validation: path is under a directory the user excluded".into(),
+            kind: FailureReason::UserExcluded,
+        });
+
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            let marker = match lang {
+                Language::Zh => "不可恢复",
+                Language::En => "cannot be undone",
+                Language::Ja => "取り消せません",
+            };
+            let confirm_action = match lang {
+                Language::Zh => "永久删除",
+                Language::En => "Delete permanently",
+                Language::Ja => "完全に削除",
+            };
+            let body = i18n.privacy_confirm_body(3, "1.5 MB");
+            let first = body.split(['。', '.']).next().unwrap_or_default();
+            assert!(
+                first.contains(marker),
+                "{lang:?}: the first sentence must say it is irreversible: {body:?}"
+            );
+            assert!(
+                body.contains("3") && body.contains("1.5 MB"),
+                "{lang:?}: the dialog must show the count and the size: {body:?}"
+            );
+
+            // A refused-only run is skipped, not failed, in the toast and in
+            // the completion sentence.
+            let skipped_title = i18n.privacy_toast_title(OperationOutcome::Skipped);
+            let skip_word = match lang {
+                Language::Zh => "跳过",
+                Language::En => "skipped",
+                Language::Ja => "スキップ",
+            };
+            assert!(
+                skipped_title.contains(skip_word),
+                "{lang:?}: {skipped_title:?} must say skipped"
+            );
+            let message = i18n.privacy_result_message(&refused);
+            for banned in ["失败", "failed", "Failed", "失敗"] {
+                assert!(
+                    !message.contains(banned),
+                    "{lang:?}: {message:?} calls a refused run a failure"
+                );
+            }
+
+            // The completion sentence carries the same count word as the
+            // button and the history row: "2 条", not a bare "2".
+            let mut done = PrivacyReport::default();
+            done.success_count = 2;
+            done.freed_bytes = 2048;
+            let count_word = match lang {
+                Language::Zh => "2 条，释放",
+                Language::En => "2 traces, ",
+                Language::Ja => "2 件を削除",
+            };
+            let done_message = i18n.privacy_result_message(&done);
+            assert!(
+                done_message.contains(count_word),
+                "{lang:?}: {done_message:?} must say {count_word:?}"
+            );
+
+            // One destructive button, one wording: the dialog never says a
+            // generic "OK" over an irreversible click.
+            assert_eq!(i18n.privacy_confirm_action(), confirm_action);
+        }
+
+        // No "(s)" placeholder and no "1 traces".
+        let en = I18n { lang: Language::En };
+        assert_eq!(en.privacy_delete(1), "Delete 1 trace");
+        assert_eq!(en.privacy_delete(2), "Delete 2 traces");
+        assert_eq!(en.privacy_selected(1, "1.0 KB"), "1 trace · 1.0 KB");
+        for text in [
+            en.privacy_delete(2),
+            en.privacy_selected(2, "1.0 KB"),
+            en.privacy_result_message(&PrivacyReport::default()),
+        ] {
+            assert!(!text.contains("(s)"), "{text:?}");
+        }
+    }
+
+    /// One run, four surfaces (toast title, page entry, dialog title, completion
+    /// sentence). They must all agree that a skipped run is not a failed one, in
+    /// every language.
+    #[test]
+    fn a_skipped_run_says_skipped_everywhere() {
+        // The completion sentence for a refused-only run is a fifth surface:
+        // it must not append a failure clause either.
+        let mut refused = report(0, Vec::new());
+        refused.protected = vec![clv_core::cleanup::ProtectedItem {
+            path: PathBuf::from("C:\\Users\\me\\secret"),
+            reason: "pre-delete validation: path is under a directory the user excluded".into(),
+            kind: FailureReason::UserExcluded,
+        }];
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            let surfaces = [
+                i18n.cleanup_toast_title(OperationOutcome::Skipped)
+                    .to_string(),
+                i18n.view_skipped_details().to_string(),
+                i18n.cleanup_skipped_details_title().to_string(),
+                i18n.cleanup_result_message(&refused, false, None),
+            ];
+            for text in &surfaces {
+                for banned in ["失败", "failed", "Failed", "失敗"] {
+                    assert!(
+                        !text.contains(banned),
+                        "{lang:?}: {text:?} claims a failure for a skipped run"
+                    );
+                }
+            }
+            // The failed surfaces still say failed, so the two verdicts stay
+            // distinguishable instead of collapsing into one neutral word.
+            let failure_word = match lang {
+                Language::Zh => "失败",
+                Language::En => "failed",
+                Language::Ja => "失敗",
+            };
+            assert!(
+                i18n.cleanup_toast_title(OperationOutcome::Failed)
+                    .to_lowercase()
+                    .contains(failure_word),
+                "{lang:?}: the failed toast must still say failed"
+            );
+            assert_ne!(
+                i18n.cleanup_toast_title(OperationOutcome::Skipped),
+                i18n.cleanup_toast_title(OperationOutcome::Failed)
+            );
+        }
+    }
+
+    #[test]
+    fn full_success_has_no_partial_prefix() {
+        let i18n = I18n { lang: Language::Zh };
+        let message = i18n.cleanup_result_message(&report(3, Vec::new()), false, Some(3072));
+        assert!(!message.contains(i18n.cleanup_partial_success_prefix()));
+        assert!(message.contains("共清理 3 项"));
+    }
+
+    /// A run the user stopped is not a completed one. The completion sentence
+    /// and the toast title must agree with the 「已取消」 history row, while the
+    /// bytes and items that really did move are still reported.
+    #[test]
+    fn cancelled_runs_report_as_cancelled() {
+        let mut cancelled = report(2, Vec::new());
+        cancelled.cancelled = true;
+        let mut cancelled_with_failure = report(
+            1,
+            vec![(
+                PathBuf::from("C:\\temp\\locked.log"),
+                "The process cannot access the file because it is being used by another process. (os error 32)"
+                    .to_string(),
+            )],
+        );
+        cancelled_with_failure.cancelled = true;
+
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            for pending in [false, true] {
+                let message = i18n.cleanup_result_message(&cancelled, pending, Some(2048));
+                assert!(
+                    message.starts_with(i18n.cleanup_cancelled_prefix()),
+                    "{lang:?}/{pending}: {message}"
+                );
+                // What moved is real and restorable: the size stays.
+                assert!(
+                    message.contains(&format_bytes(cancelled.freed_bytes)),
+                    "{lang:?}/{pending}: {message}"
+                );
+                assert!(
+                    message.contains("2") || message.contains("2 件"),
+                    "{lang:?}/{pending}: {message}"
+                );
+                // A stopped run must not claim completion.
+                assert!(
+                    !message.contains(i18n.cleanup_partial_success_prefix()),
+                    "{lang:?}/{pending}: {message}"
+                );
+            }
+
+            let with_failure =
+                i18n.cleanup_result_message(&cancelled_with_failure, false, Some(2048));
+            assert!(
+                with_failure.starts_with(i18n.cleanup_cancelled_prefix()),
+                "{lang:?}: {with_failure}"
+            );
+            assert!(
+                with_failure.contains(i18n.cleanup_failure_kind_label(FailureReason::Busy)),
+                "{lang:?}: {with_failure}"
+            );
+
+            assert_ne!(
+                i18n.cleanup_toast_title(OperationOutcome::Cancelled),
+                i18n.cleanup_complete_title(),
+                "{lang:?}: a cancelled run must not be titled as a completed cleanup"
+            );
+            assert_eq!(
+                i18n.cleanup_toast_title(OperationOutcome::Completed),
+                i18n.cleanup_complete_title()
+            );
+            assert_eq!(
+                i18n.cleanup_toast_title(OperationOutcome::Cancelled),
+                i18n.cleanup_cancelled_title()
+            );
+            // A run that removed nothing must not wear the completion title.
+            assert_eq!(
+                i18n.cleanup_toast_title(OperationOutcome::Failed),
+                i18n.cleanup_failed_title()
+            );
+            assert_ne!(
+                i18n.cleanup_toast_title(OperationOutcome::Failed),
+                i18n.cleanup_complete_title(),
+                "{lang:?}: a failed run must not be titled as a completed cleanup"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_line_stays_silent_unless_something_was_skipped() {
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            assert!(i18n.scan_coverage_line(&ScanCoverage::default()).is_none());
+            // User exclusions are a choice: reported alongside a real gap, not
+            // as a reason to add a footer line of their own.
+            let excluded_only = ScanCoverage {
+                excluded: 4,
+                ..Default::default()
+            };
+            assert!(
+                i18n.scan_coverage_line(&excluded_only).is_none(),
+                "{lang:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_line_lists_counts_and_flags_a_capped_error_list() {
+        let coverage = ScanCoverage {
+            permission_denied: 3,
+            read_errors: 2,
+            excluded: 1,
+            sizes_truncated: true,
+            ..Default::default()
+        };
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            let line = i18n.scan_coverage_line(&coverage).unwrap();
+            assert!(line.contains('3') && line.contains('2'), "{lang:?}: {line}");
+            // Every language joins the same three-to-four parts.
+            assert_eq!(line.matches('·').count(), 3, "{lang:?}: {line}");
+            assert!(!line.contains("至少") || lang == Language::Zh);
+        }
+
+        let capped = ScanCoverage {
+            permission_denied: 200,
+            errors_capped: true,
+            ..Default::default()
+        };
+        let zh = I18n { lang: Language::Zh }
+            .scan_coverage_line(&capped)
+            .unwrap();
+        assert!(zh.contains("至少"), "{zh}");
+        let en = I18n { lang: Language::En }
+            .scan_coverage_line(&capped)
+            .unwrap();
+        assert!(en.starts_with("At least"), "{en}");
+    }
+
+    /// `font_meta` is 12px; at the 1024px minimum width the footer has roughly
+    /// 760px, i.e. ~122 half-widths. The worst case must stay on one line, so
+    /// the compress path (tail counts merged, three flags joined) is locked in.
+    #[test]
+    fn worst_case_coverage_line_fits_one_line() {
+        let worst = ScanCoverage {
+            permission_denied: 120,
+            read_errors: 12,
+            other_errors: 8,
+            excluded: 44,
+            cancelled: true,
+            budget_exceeded: true,
+            sizes_truncated: true,
+            errors_capped: true,
+            ..Default::default()
+        };
+        let display_width =
+            |s: &str| -> usize { s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            let line = i18n.scan_coverage_line(&worst).unwrap();
+            let width = display_width(&line);
+            assert!(
+                width <= 122,
+                "{lang:?}: {width} half-widths exceeds the 1024px one-line budget: {line}"
+            );
+            // Compression must not lose the counts themselves.
+            for n in ["120", "12", "52"] {
+                assert!(line.contains(n), "{lang:?}: {line} lost {n}");
+            }
+            // Four count segments would mean the four labels never merged.
+            assert_eq!(
+                line.matches('·').count(),
+                3,
+                "{lang:?}: expected 3 separators after compression: {line}"
+            );
+        }
+    }
+
+    /// A negative free-space delta is legitimate (the recovery area still holds
+    /// the bytes, or another process wrote during the run). It must read as a
+    /// direction in words, not as a signed number that looks like an error.
+    #[test]
+    fn free_space_delta_reads_as_a_direction() {
+        let cases = [
+            (Some(8 * 1024), ["增加", "up by", "増加"]),
+            (Some(-8 * 1024), ["减少", "down by", "減少"]),
+            (Some(0), ["无变化", "no change", "変化なし"]),
+            (None, ["未测得", "not measured", "測定不可"]),
+        ];
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            for (delta, expected) in cases {
+                let text = i18n.disk_free_delta_text(delta);
+                let want = match lang {
+                    Language::Zh => expected[0],
+                    Language::En => expected[1],
+                    Language::Ja => expected[2],
+                };
+                assert!(
+                    text.contains(want),
+                    "{lang:?}: delta {delta:?} -> {text:?} must contain {want:?}"
+                );
+                // The size stays visible, and a negative delta never renders a
+                // bare minus sign at the start.
+                if let Some(value) = delta.filter(|v| *v != 0) {
+                    assert!(
+                        text.contains(&format_bytes(value.unsigned_abs())),
+                        "{lang:?}: {text:?} must show the size"
+                    );
+                    assert!(!text.starts_with('-'), "{lang:?}: {text:?} starts with '-'");
+                }
+            }
+        }
+    }
+
+    /// "1 item(s)" is the one place our text visibly reads like a form letter:
+    /// English has to inflect, and every count we print goes through the same
+    /// helper so a single item never says "items".
+    #[test]
+    fn english_counts_inflect_for_one_item() {
+        let en = I18n { lang: Language::En };
+        assert_eq!(en.cleanup_protected_section(1), "1 item skipped");
+        assert_eq!(en.cleanup_protected_section(4), "4 items skipped");
+        assert_eq!(
+            en.analysis_confirm_body(1, "1.0 MB", true),
+            "1 item, about 1.0 MB — moved to the recovery area, restorable from Home."
+        );
+        assert_eq!(
+            en.analysis_confirm_body(4, "9.0 MB", false),
+            "4 items, about 9.0 MB. Permanently deleted and cannot be restored."
+        );
+        // Every counted noun in English inflects: no string may keep the "(s)"
+        // placeholder, and one item never takes a plural noun.
+        let counted = [
+            en.more_impact_notes(1),
+            en.more_impact_notes(2),
+            en.history_summary("1.0 GB", None, 1),
+            en.history_summary("1.0 GB", Some("2.0 MB"), 3),
+            en.history_cleanups_count(1),
+            en.history_cleanups_count(4),
+            en.agent_projects_total(1),
+            en.agent_projects_total(4),
+            en.agent_empty_after_scan_hint(1),
+            en.agent_empty_after_scan_hint(5),
+            en.scan_summary("12:00", 1, "3s", 2),
+            en.scan_complete_with_errors(1),
+            en.scan_complete_with_errors(3),
+            en.cleanup_protected_suffix(FailureReason::Protected, 1),
+            en.cleanup_protected_suffix(FailureReason::Protected, 3),
+            en.large_files_selected(1),
+            en.large_files_selected(5),
+            en.confirm_delete_files_body(1),
+            en.confirm_delete_files_body(5),
+            en.analysis_hidden_children(1),
+            en.analysis_hidden_children(9),
+            en.analysis_graphic_capped(64, 1),
+            en.analysis_graphic_capped(64, 6),
+            en.cleanup_protected_section(1),
+            en.cleanup_protected_section(2),
+            en.analysis_confirm_body(1, "1.0 MB", true),
+            en.analysis_confirm_body(2, "2.0 MB", false),
+            en.cleanup_complete_notification(&report(1, Vec::new()), true, None),
+            en.cleanup_complete_notification(&report(2, Vec::new()), false, None),
+        ];
+        for text in counted {
+            assert!(!text.contains("(s)"), "{text:?} still says (s)");
+        }
+        assert_eq!(en.more_impact_notes(1), "1 more impact note");
+        assert_eq!(en.more_impact_notes(2), "2 more impact notes");
+        assert_eq!(
+            en.history_summary("1.0 GB", None, 1),
+            "Cleaned 1.0 GB in the last 7 days, 1 run"
+        );
+        assert_eq!(en.history_cleanups_count(1), "1 cleanup");
+        assert_eq!(en.agent_projects_total(1), "1 agent project");
+        assert_eq!(
+            en.agent_empty_after_scan_hint(1),
+            "Scanned 1 root; none idle"
+        );
+        assert_eq!(
+            en.scan_complete_with_errors(1),
+            "Scan complete, but 1 path could not be read"
+        );
+        assert_eq!(en.large_files_selected(1), "1 file selected");
+        assert_eq!(
+            en.confirm_delete_files_body(1),
+            "Delete 1 file. It moves to the in-app recovery area by default and can be restored in Settings."
+        );
+        assert_eq!(
+            en.analysis_hidden_children(1),
+            "1 more subfolder not listed (already in the total)"
+        );
+        assert_eq!(
+            en.analysis_graphic_capped(64, 1),
+            "64 max, 1 more subfolder in the total"
+        );
+    }
+
+    #[test]
+    fn running_apps_hint_names_the_app_first_in_every_language() {
+        let zh = I18n { lang: Language::Zh };
+        let en = I18n { lang: Language::En };
+        let ja = I18n { lang: Language::Ja };
+
+        assert_eq!(
+            zh.cleanup_running_apps_hint("Edge", 1),
+            "Edge 正在运行，被占用的文件会保留"
+        );
+        assert_eq!(
+            zh.cleanup_running_apps_hint("Edge", 2),
+            "Edge 等 2 个应用正在运行，被占用的文件会保留"
+        );
+        assert_eq!(
+            en.cleanup_running_apps_hint("Edge", 1),
+            "Edge is running; files it holds will be kept"
+        );
+        assert_eq!(
+            en.cleanup_running_apps_hint("Edge", 3),
+            "3 apps including Edge are running; files they hold will be kept"
+        );
+        // One sentence, product name untranslated, same promise in Japanese.
+        assert_eq!(
+            ja.cleanup_running_apps_hint("Edge", 1),
+            "Edge が実行中です。使用中のファイルは残ります"
+        );
+        assert!(
+            !en.cleanup_running_apps_hint("Edge", 2)
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "English hint must not mix in CJK"
+        );
+    }
+
+    #[test]
+    fn space_delta_line_puts_the_number_first_and_never_says_zero_days() {
+        let zh = I18n { lang: Language::Zh };
+        let en = I18n { lang: Language::En };
+        let ja = I18n { lang: Language::Ja };
+
+        assert_eq!(
+            zh.analysis_space_delta_since(Some(3), "+1.2 GB"),
+            "较 3 天前 +1.2 GB"
+        );
+        assert_eq!(
+            zh.analysis_space_delta_since(None, "+1.2 GB"),
+            "较今天 +1.2 GB"
+        );
+        assert_eq!(
+            en.analysis_space_delta_since(Some(1), "+1.2 GB"),
+            "+1.2 GB vs 1 day ago"
+        );
+        assert_eq!(
+            en.analysis_space_delta_since(Some(3), "+1.2 GB"),
+            "+1.2 GB vs 3 days ago"
+        );
+        assert_eq!(
+            en.analysis_space_delta_since(None, "-2 MB"),
+            "-2 MB vs earlier today"
+        );
+        assert_eq!(
+            ja.analysis_space_delta_since(Some(3), "+1.2 GB"),
+            "3 日前より +1.2 GB"
+        );
+        assert_eq!(zh.analysis_space_delta_about(), "约");
+        assert_eq!(en.analysis_space_delta_about(), "about");
+        assert_eq!(ja.analysis_space_delta_about(), "約");
+        assert_eq!(
+            zh.analysis_space_delta_child("node_modules", "+820 MB"),
+            "node_modules +820 MB"
+        );
+        for text in [
+            zh.analysis_space_delta_since(Some(3), "+1.2 GB"),
+            zh.analysis_space_delta_since(None, "+1.2 GB"),
+            en.analysis_space_delta_since(Some(1), "+1.2 GB"),
+            en.analysis_space_delta_since(None, "-2 MB"),
+            ja.analysis_space_delta_since(Some(3), "+1.2 GB"),
+        ] {
+            assert!(!text.contains("0 天前"), "{text:?} names zero days");
+        }
+        assert!(
+            !en.analysis_space_delta_since(Some(3), "+1.2 GB")
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "English delta line must not mix in CJK"
+        );
+    }
+
+    #[test]
+    fn mark_copy_says_mark_in_every_language_and_stays_short() {
+        let zh = I18n { lang: Language::Zh };
+        let en = I18n { lang: Language::En };
+        let ja = I18n { lang: Language::Ja };
+        // One wording for the whole batch: the menu, the bar and the dialog all
+        // say 标记, never 选中 / selected.
+        assert_eq!(zh.analysis_selected(3, "1.2 GB"), "已标记 3 项 · 约 1.2 GB");
+        assert_eq!(en.analysis_selected(3, "1.2 GB"), "3 marked · about 1.2 GB");
+        assert_eq!(
+            ja.analysis_selected(3, "1.2 GB"),
+            "3 件をマーク · 約 1.2 GB"
+        );
+        assert_eq!(zh.analysis_delete_marked(), "删除已标记");
+        assert_eq!(zh.analysis_clear_marks(), "清除标记");
+        assert_eq!(zh.analysis_menu_mark(), "标记删除");
+        assert_eq!(zh.analysis_menu_unmark(), "取消标记");
+        assert_eq!(zh.analysis_confirm_title(), "删除已标记的内容？");
+        assert_eq!(zh.analysis_confirm_delete(), "删除");
+        assert_eq!(en.analysis_confirm_delete(), "Delete");
+        assert_eq!(ja.analysis_confirm_delete(), "削除");
+        assert_eq!(zh.analysis_open_folder(), "打开当前文件夹");
+        for lang in [Language::Zh, Language::En, Language::Ja] {
+            let i18n = I18n { lang };
+            for text in [
+                i18n.analysis_open_folder(),
+                i18n.analysis_menu_mark(),
+                i18n.analysis_menu_unmark(),
+                i18n.analysis_clear_marks(),
+                i18n.analysis_delete_marked(),
+                i18n.analysis_confirm_title(),
+                i18n.analysis_confirm_delete(),
+            ] {
+                assert!(
+                    text.chars().count() <= 30,
+                    "{lang:?} label is longer than 30 characters: {text:?}"
+                );
+                // No explanation line: a label is a label.
+                assert!(
+                    !text.contains('。'),
+                    "{lang:?} label ends a sentence: {text:?}"
+                );
+            }
+            assert!(!i18n.analysis_selected(1, "1.0 MB").contains('。'));
+        }
+        for text in [
+            en.analysis_open_folder(),
+            en.analysis_menu_mark(),
+            en.analysis_menu_unmark(),
+            en.analysis_clear_marks(),
+            en.analysis_delete_marked(),
+            en.analysis_confirm_title(),
+            en.analysis_confirm_delete(),
+            &en.analysis_selected(2, "2.0 MB"),
+        ] {
+            assert!(
+                !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "English mark copy must not mix in CJK: {text:?}"
+            );
         }
     }
 }

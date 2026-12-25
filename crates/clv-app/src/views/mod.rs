@@ -1,9 +1,12 @@
+pub mod about;
 pub mod agent;
+pub mod analysis;
 pub mod apps;
 pub mod cleanup;
 pub mod dashboard;
 pub mod large_files;
 pub mod onboarding;
+pub mod privacy;
 pub mod process;
 pub mod settings;
 pub mod startup;

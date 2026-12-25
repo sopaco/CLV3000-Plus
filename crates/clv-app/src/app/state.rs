@@ -7,15 +7,18 @@ use crate::services::{
 };
 use chrono::Utc;
 use clv_core::{
-    AppEntry, AppScanReport, AppSettings, CleanupBucket, CleanupHistory, Language, MatchQuality,
-    RiskLevel, ScanItem, ScanReport, TrashedEntry, TrashedEntryKind, UiSession, cross_volume_bytes,
-    default_selected_item_ids, detect_agent_projects, diagnostics_dir, format_bytes,
-    item_cleanup_bucket, load_last_app_scan, load_last_scan, load_ui_session, purge_all_trash,
+    AnalysisViewMode, AppEntry, AppScanReport, AppSettings, CleanupBucket, ExcludePath, Language,
+    MatchQuality, OperationHistory, OperationOutcome, OperationRecord, PrivacyReport, RiskLevel,
+    ScanItem, ScanReport, TrashRootUsage, TrashedEntry, TrashedEntryKind, UiSession,
+    cleanup_outcome, default_selected_item_ids, detect_agent_projects, diagnostics_dir,
+    exclude_path_is_usable, format_bytes, item_cleanup_bucket, load_last_app_scan, load_last_scan,
+    load_ui_session, non_absolute_excludes, normalize_excludes, privacy_outcome, purge_all_trash,
     purge_old_trash, resolve_language, restore_trashed, rule_description_matches_query,
     save_last_app_scan, save_last_scan, save_settings, save_ui_session, scan_phase_preparing,
-    scan_reminder_days, trash_dir, trash_usage,
+    scan_reminder_days, trash_dir, trash_usage, trashed_entry_available, trashed_volume_present,
+    uninstaller_succeeded,
 };
-use clv_platform::{MountTable, pick_folders, primary_disk_usage};
+use clv_platform::{pick_folders, primary_disk_usage};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +60,14 @@ pub enum AppPage {
     Apps,
     Settings,
     Onboarding,
+    /// Disk space drill-down. Index 9 is appended on purpose: `ui_session.json`
+    /// persists `page_index`, and inserting before Settings would silently
+    /// restore existing users onto a page they never opened.
+    Analysis,
+    /// Local trace cleanup. Appended at index 11 for the same persistence
+    /// reason; index 10 is now a hole that resolves to the dashboard. Index 12
+    /// is retired (it held the removed System page) and also resolves there.
+    Privacy,
 }
 
 impl AppPage {
@@ -75,6 +86,8 @@ impl AppPage {
             Self::Apps => 6,
             Self::Settings => 7,
             Self::Onboarding => 8,
+            Self::Analysis => 9,
+            Self::Privacy => 11,
         }
     }
 
@@ -87,7 +100,12 @@ impl AppPage {
             5 => Self::LargeFiles,
             6 => Self::Apps,
             7 => Self::Settings,
+            9 => Self::Analysis,
+            11 => Self::Privacy,
             // Never restore straight into onboarding; the shell decides that.
+            // Index 10 used to be the History page and index 12 the retired
+            // System page; stale snapshots on either hole fall back to the
+            // dashboard rather than shifting another page into their slot.
             _ => Self::Dashboard,
         }
     }
@@ -104,6 +122,8 @@ impl AppPage {
             Self::Apps => "page-apps",
             Self::Settings => "page-settings",
             Self::Onboarding => "page-onboarding",
+            Self::Analysis => "page-analysis",
+            Self::Privacy => "page-privacy",
         }
     }
 }
@@ -175,6 +195,11 @@ pub struct CleanupViewStats {
     pub scope_counts: [usize; 8],
     pub selected_count: usize,
     pub selected_bytes: u64,
+    /// Items the current view offers to clean (scope + safety + search),
+    /// excluding Protected rows even in Expert Mode. Drives the "current
+    /// filter N · X" line so it moves with the safety toggle.
+    pub view_count: usize,
+    pub view_bytes: u64,
     pub hidden_selected_count: usize,
     pub protected_hidden_count: usize,
     /// Caution items hidden purely because `safe_only` is on.
@@ -189,6 +214,13 @@ pub struct CleanupViewStats {
 pub struct AppStore {
     pub settings: AppSettings,
     pub page: AppPage,
+    /// Which body the space-analysis page draws: the list (default) or the
+    /// treemap. Lives here only so the 5-second session snapshot persists it.
+    pub analysis_view: AnalysisViewMode,
+    /// Whether the user has picked a view at least once. Persisted next to
+    /// `analysis_view` so a snapshot written before that choice existed does
+    /// not pin the page to the old default.
+    pub analysis_view_chosen: bool,
     pub last_report: Option<ScanReport>,
     pub selected_item_ids: HashSet<String>,
     pub scanning: bool,
@@ -204,6 +236,22 @@ pub struct AppStore {
     pub cleanup_total: usize,
     pub cleanup_freed_bytes: u64,
     pub cleanup_current_path: Option<String>,
+    /// Successful paths of the most recent finished cleanup. The space-analysis
+    /// page keeps its own measured tree, so it prunes deleted nodes from this
+    /// list instead of waiting for the user to run another full walk.
+    pub last_cleanup_removed_paths: Vec<PathBuf>,
+    /// Incremented whenever a cleanup finishes. Comparing this counter lets
+    /// views react to a completed cleanup without inspecting every field or
+    /// firing on progress ticks.
+    pub cleanup_finished_seq: u64,
+    /// `soft_delete` in force for the current (or most recent) cleanup run.
+    ///
+    /// Not always `settings.soft_delete`: the analysis page forces recoverable
+    /// deletion for its own run without touching the stored preference, so the
+    /// completion summary and the progress HUD must read the value the worker
+    /// was actually given — otherwise the confirmation promises a recovery
+    /// area and the completion notice claims a permanent delete.
+    pub cleanup_soft_delete_effective: bool,
     pub status_message: Option<String>,
     /// Text last sampled by the status-bar auto-dismiss ticker, and when it
     /// first appeared. UI bookkeeping only — never persisted.
@@ -222,11 +270,26 @@ pub struct AppStore {
     pub startup_loaded: bool,
     startup_loading: bool,
     pub process_refresh_trigger: u64,
-    pub cleanup_history: CleanupHistory,
+    /// Audit trail for every operation the app performed (cleanup, uninstall,
+    /// startup toggle, purge). The dashboard reads it for its 7/30-day figures;
+    /// the History page renders it row by row.
+    pub operation_history: OperationHistory,
     pub pending_cleanup_notification: Option<String>,
+    /// Verdict of the run behind [`Self::pending_cleanup_notification`], used to
+    /// pick the toast title and colour. A stopped or failed run must not be
+    /// toasted as a completed cleanup.
+    pub pending_cleanup_outcome: OperationOutcome,
+    /// Same pair for a privacy run. Kept separate from the cleanup fields so a
+    /// privacy verdict can never be worded, or coloured, as a cleanup result.
+    pub pending_privacy_notification: Option<String>,
+    pub pending_privacy_outcome: OperationOutcome,
     /// Bytes sitting in the recycle area: cleaned but not yet returned to the OS.
     pub pending_trash_bytes: u64,
     pub pending_trash_count: usize,
+    /// Per-volume rows: each recovery area, its bytes, and whether its volume
+    /// is mounted. The dashboard shows more than one row only when the user
+    /// cleaned items on other volumes.
+    pub pending_trash_roots: Vec<TrashRootUsage>,
     pub purging_trash: bool,
     /// Days since the last scan when the weekly checkup reminder should show.
     pub scan_reminder_days: Option<i64>,
@@ -323,7 +386,7 @@ impl AppStore {
                 .map(|r| default_selected_item_ids(&r.items))
                 .unwrap_or_default(),
         };
-        let cleanup_history = CleanupHistory::load();
+        let operation_history = OperationHistory::load();
         let scan_reminder = if settings.auto_scan_weekly {
             scan_reminder_days(
                 last_report.as_ref().and_then(|report| report.scanned_at),
@@ -333,6 +396,9 @@ impl AppStore {
             None
         };
         let trash_days = settings.soft_delete_days;
+        // The Clean page's own toggle is the initial "effective" value; a run
+        // that overrides it (analysis) updates the field when it starts.
+        let cleanup_soft_delete_effective = settings.soft_delete;
         // A cached app report may predate a cleanup (or a manual delete in
         // Finder): demote entries whose bundle is gone before the first
         // render, so rows never claim a deleted app is still installed.
@@ -348,6 +414,8 @@ impl AppStore {
             } else {
                 AppPage::Dashboard
             },
+            analysis_view: ui.effective_analysis_view(),
+            analysis_view_chosen: ui.analysis_view_chosen,
             last_report,
             selected_item_ids,
             scanning: false,
@@ -361,6 +429,9 @@ impl AppStore {
             cleanup_total: 0,
             cleanup_freed_bytes: 0,
             cleanup_current_path: None,
+            last_cleanup_removed_paths: Vec::new(),
+            cleanup_finished_seq: 0,
+            cleanup_soft_delete_effective,
             status_message: None,
             status_notice_seen: None,
             status_notice_since: std::time::Instant::now(),
@@ -382,10 +453,14 @@ impl AppStore {
             startup_loaded: false,
             startup_loading: false,
             process_refresh_trigger: 0,
-            cleanup_history,
+            operation_history,
             pending_cleanup_notification: None,
+            pending_cleanup_outcome: OperationOutcome::Completed,
+            pending_privacy_notification: None,
+            pending_privacy_outcome: OperationOutcome::Completed,
             pending_trash_bytes: 0,
             pending_trash_count: 0,
+            pending_trash_roots: Vec::new(),
             purging_trash: false,
             scan_reminder_days: scan_reminder,
             app_report,
@@ -404,6 +479,7 @@ impl AppStore {
             ui_session_snapshot: Some(ui),
         };
         store.purge_expired_trash(trash_days, cx);
+        store.report_history_recovery(cx);
         // Persist the reconciliation so the cached report stops claiming that
         // a vanished bundle is installed even if the app is closed right away.
         if let Some(report) = &store.app_report {
@@ -428,6 +504,8 @@ impl AppStore {
             safe_only: self.safe_only,
             search_query: self.search_query.clone(),
             page_index: self.page.index(),
+            analysis_view: self.analysis_view,
+            analysis_view_chosen: self.analysis_view_chosen,
         }
     }
 
@@ -510,41 +588,55 @@ impl AppStore {
     /// exposed as an explicit button rather than a global Cmd+Z binding, which
     /// would steal the native undo shortcut from text inputs.
     pub fn undo_last_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.busy_with_cleanup(cx) {
+            return;
+        }
         // Restore the whole most recent cleanup, not an arbitrary slice of it.
-        let entries: Vec<TrashedEntry> =
-            self.cleanup_history
-                .records
+        // Pick the newest record that holds file entries even when its volume is
+        // currently unplugged, so "undo" explains the situation instead of
+        // claiming there is nothing to restore.
+        let Some(record) = self.operation_history.records.iter().rev().find(|record| {
+            record
+                .trashed
                 .iter()
-                .rev()
-                .find(|record| {
-                    record.trashed.iter().any(|entry| {
-                        entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
-                    })
-                })
-                .map(|record| {
-                    record
-                        .trashed
-                        .iter()
-                        .filter(|entry| {
-                            entry.kind == TrashedEntryKind::File && entry.trash_path.exists()
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-        if entries.is_empty() {
+                .any(|entry| entry.kind == TrashedEntryKind::File)
+        }) else {
             self.status_message = Some(self.i18n().undo_nothing().into());
+            cx.notify();
+            return;
+        };
+        let locator = clv_platform::trash_volumes();
+        let unavailable_label = record
+            .trashed
+            .iter()
+            .find(|entry| {
+                entry.kind == TrashedEntryKind::File
+                    && !trashed_volume_present(entry, locator.as_ref())
+            })
+            .map(clv_core::trashed_entry_volume_label);
+        let entries: Vec<TrashedEntry> = record
+            .trashed
+            .iter()
+            .filter(|entry| entry.kind == TrashedEntryKind::File && trashed_entry_available(entry))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.status_message = Some(match unavailable_label {
+                Some(label) => self.i18n().restore_volume_unavailable(&label),
+                None => self.i18n().undo_nothing().into(),
+            });
             cx.notify();
             return;
         }
 
         let mut restored = 0usize;
         let mut failed = 0usize;
+        let mut restored_paths = Vec::new();
         for entry in &entries {
-            match restore_trashed(entry) {
+            match restore_trashed(entry, locator.as_ref()) {
                 Ok(()) => {
                     restored += 1;
-                    self.cleanup_history.remove_trashed(&entry.trash_path);
+                    restored_paths.push(entry.trash_path.clone());
                 }
                 Err(e) => {
                     failed += 1;
@@ -552,10 +644,101 @@ impl AppStore {
                 }
             }
         }
-        let _ = self.cleanup_history.save();
+        self.update_history(|history| {
+            for path in &restored_paths {
+                history.remove_trashed(path);
+            }
+        });
         self.refresh_pending_trash(cx);
         self.refresh_disk_usage_async(cx);
         self.status_message = Some(self.i18n().undo_summary(restored, failed));
+        cx.notify();
+    }
+
+    /// True while a cleanup owns the history file, and says so.
+    ///
+    /// Every history write is a whole-file read-modify-write. The cleanup worker
+    /// writes its record from its own thread, so a restore or a purge started
+    /// during a run can lose either its own change or the cleanup's undo record
+    /// — and a lost undo record orphans the files already in the recovery area.
+    /// Rather than serialise the two, the operations are mutually exclusive.
+    fn busy_with_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.cleaning {
+            return false;
+        }
+        self.status_message = Some(self.i18n().busy_please_wait().into());
+        cx.notify();
+        true
+    }
+
+    /// Say where an unreadable history file went.
+    ///
+    /// The file is quarantined before the next save can replace it (see
+    /// `OperationHistory::load_from`), but the trail then looks empty — which
+    /// reads as "nothing was ever recorded". The note names the backup so the
+    /// user (or support) can recover it.
+    fn report_history_recovery(&mut self, cx: &mut Context<Self>) {
+        let warning = if let Some(backup) = self.operation_history.recovery_backup.take() {
+            Some(
+                self.i18n()
+                    .history_load_recovered(&backup.display().to_string()),
+            )
+        } else if self.operation_history.write_blocked {
+            // No backup could be made: say so instead of silently starting
+            // empty, and stay read-only (the core type refuses to save).
+            self.operation_history.write_blocked = false;
+            Some(self.i18n().history_load_blocked().to_string())
+        } else {
+            None
+        };
+        let Some(warning) = warning else {
+            return;
+        };
+        self.status_message = Some(match self.status_message.take() {
+            Some(prior) if !prior.is_empty() => format!("{prior} · {warning}"),
+            _ => warning,
+        });
+        cx.notify();
+    }
+
+    /// Apply a change to the history file and adopt the reloaded result.
+    ///
+    /// Every write is a whole-file read-modify-write, so the copy in memory is
+    /// only evidence of what this process last saw. The cleanup pipeline appends
+    /// its record from the worker thread (`persist_cleanup_history`) so a closed
+    /// window cannot cost the user their undo information; saving a stale copy
+    /// from the UI side would silently drop that record — taking with it the
+    /// only provenance for files already sitting in the recovery area.
+    fn update_history(&mut self, mutate: impl FnOnce(&mut OperationHistory)) {
+        let mut history = OperationHistory::load();
+        // A file that went unreadable since the last load was just quarantined;
+        // keep the note so the status line can still name the backup.
+        if let Some(backup) = history.recovery_backup.clone() {
+            self.operation_history.recovery_backup = Some(backup);
+        }
+        mutate(&mut history);
+        if let Err(e) = history.save() {
+            tracing::warn!("operation history could not be saved: {e}");
+            // The run itself succeeded; its audit line did not. Append instead
+            // of replacing, so "uninstalled OldApp" and "the record is missing"
+            // are both said instead of one hiding the other.
+            let warning = self.i18n().history_save_failed(&e.to_string());
+            self.status_message = Some(match self.status_message.take() {
+                Some(prior) if !prior.is_empty() => format!("{prior} · {warning}"),
+                _ => warning,
+            });
+        }
+        self.operation_history = history;
+    }
+
+    /// Append one audit record and write it to disk.
+    pub fn record_operation(&mut self, record: OperationRecord, cx: &mut Context<Self>) {
+        // Pruning asks the locator whether a record's files could still exist:
+        // only cleanup owns undo entries, and their provenance must outlive the
+        // retention window.
+        self.update_history(|history| {
+            history.append(record, clv_platform::trash_volumes().as_ref())
+        });
         cx.notify();
     }
 
@@ -601,11 +784,15 @@ impl AppStore {
     fn purge_expired_trash(&mut self, days: u32, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             let _ = cx
-                .background_spawn(async move { purge_old_trash(days) })
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    purge_old_trash(locator.as_ref(), days)
+                })
                 .await;
             weak.update(cx, |store, cx| {
-                store.cleanup_history.prune_missing_trash();
-                let _ = store.cleanup_history.save();
+                store.update_history(|history| {
+                    history.prune_missing_trash(clv_platform::trash_volumes().as_ref())
+                });
                 store.refresh_pending_trash(cx);
                 cx.notify();
             })
@@ -615,11 +802,18 @@ impl AppStore {
     }
 
     pub fn refresh_pending_trash(&mut self, cx: &mut Context<Self>) {
+        let history = self.operation_history.clone();
         cx.spawn(async move |weak, cx| {
-            let (bytes, count) = cx.background_spawn(async { trash_usage() }).await;
+            let usage = cx
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    trash_usage(locator.as_ref(), &history)
+                })
+                .await;
             weak.update(cx, |store, cx| {
-                store.pending_trash_bytes = bytes;
-                store.pending_trash_count = count;
+                store.pending_trash_bytes = usage.bytes;
+                store.pending_trash_count = usage.count;
+                store.pending_trash_roots = usage.roots;
                 cx.notify();
             })
             .ok();
@@ -657,24 +851,63 @@ impl AppStore {
         if self.purging_trash || self.pending_trash_count == 0 {
             return;
         }
+        if self.busy_with_cleanup(cx) {
+            return;
+        }
         self.purging_trash = true;
         self.status_message = Some(self.i18n().purge_in_progress().into());
         cx.notify();
+        let history = self.operation_history.clone();
 
         cx.spawn(async move |weak, cx| {
-            let result = cx.background_spawn(async move { purge_all_trash() }).await;
+            let result = cx
+                .background_spawn(async move {
+                    let locator = clv_platform::trash_volumes();
+                    purge_all_trash(locator.as_ref(), &history)
+                })
+                .await;
             weak.update(cx, |store, cx| {
                 store.purging_trash = false;
                 let i18n = store.i18n();
                 match result {
-                    Ok((freed, removed, remaining)) => {
-                        store.cleanup_history.prune_missing_trash();
-                        let _ = store.cleanup_history.save();
+                    Ok(summary) => {
+                        let locator = clv_platform::trash_volumes();
+                        // Reload + prune + save in one step: entries whose files
+                        // just vanished must leave the file, or the next load
+                        // revives them and the recovery card offers a restore for
+                        // something that is already gone.
+                        store.update_history(|history| {
+                            history.prune_missing_trash(locator.as_ref())
+                        });
                         store.refresh_pending_trash(cx);
-                        let size = format_bytes(freed);
-                        store.status_message = Some(i18n.purge_done(&size, removed));
-                        store.pending_cleanup_notification =
-                            Some(i18n.purge_done_notification(&size, remaining));
+                        let size = format_bytes(summary.freed_bytes);
+                        store.pending_cleanup_outcome = OperationOutcome::Completed;
+                        if summary.unavailable.is_empty() {
+                            store.status_message = Some(i18n.purge_done(&size, summary.removed));
+                            store.pending_cleanup_notification =
+                                Some(i18n.purge_done_notification(&size, summary.remaining));
+                        } else {
+                            let labels = summary.unavailable.join(", ");
+                            store.status_message =
+                                Some(i18n.purge_done_unavailable(&size, summary.removed, &labels));
+                            store.pending_cleanup_notification =
+                                Some(i18n.purge_done_unavailable_notification(
+                                    &size,
+                                    summary.remaining,
+                                    &labels,
+                                ));
+                        }
+                        // Emptying the recovery area is an operation too: it is
+                        // the step that actually returns space to the OS, so the
+                        // dashboard trend and the History page must both show it.
+                        // Recorded after the status line so a failed write appends
+                        // its warning instead of hiding the purge result.
+                        if summary.removed > 0 {
+                            store.record_operation(
+                                OperationRecord::purge(summary.freed_bytes, summary.removed),
+                                cx,
+                            );
+                        }
                         store.refresh_disk_usage_async(cx);
                     }
                     Err(e) => {
@@ -690,7 +923,13 @@ impl AppStore {
 
     /// Where the recycle area lives, for the "open folder" affordance.
     pub fn trash_location(&self) -> Option<PathBuf> {
-        trash_dir()
+        // Prefer the first recovery area that is reachable right now, so the
+        // "open folder" button never points at an unplugged volume.
+        self.pending_trash_roots
+            .iter()
+            .find(|root| root.available)
+            .map(|root| root.path.clone())
+            .or_else(trash_dir)
     }
 
     pub fn attach_progress_hud(&mut self, hud: Entity<super::hud::ProgressHud>) {
@@ -798,6 +1037,35 @@ impl AppStore {
         .detach();
     }
 
+    /// Add excluded directories through the native picker. Each picked folder
+    /// starts with all three scopes on (the old, unscoped meaning); the user can
+    /// narrow it per row afterwards.
+    pub fn pick_exclude_folders(&mut self, cx: &mut Context<Self>) {
+        let title = self.i18n().pick_exclude_folders_title().to_string();
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_spawn(async move { pick_folders(&title) })
+                .await;
+            if picked.is_empty() {
+                return;
+            }
+            weak.update(cx, |store, cx| {
+                let mut entries = std::mem::take(&mut store.settings.exclude_paths);
+                for path in picked {
+                    if exclude_path_is_usable(&path) {
+                        entries.push(ExcludePath::all(path));
+                    }
+                }
+                store.settings.exclude_paths = normalize_excludes(entries);
+                let _ = save_settings(&store.settings);
+                store.status_message = Some(store.i18n().exclude_folders_added().into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn set_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
         if self.page == page {
             return;
@@ -807,6 +1075,19 @@ impl AppStore {
             // Entering the apps view refreshes a stale (≥24h) or missing
             // report; a fresh one is reused (PRD §5.2).
             self.ensure_app_scan(cx);
+        }
+        if page == AppPage::Settings {
+            // Exclusions saved before relative entries were rejected can still
+            // be in settings.json. They protect nothing (the scanner compares
+            // absolute walk paths), and the rows can be removed by hand, so at
+            // least name them when the page opens.
+            let stale = non_absolute_excludes(&self.settings.exclude_paths);
+            if !stale.is_empty() {
+                let notice = self
+                    .i18n()
+                    .settings_exclude_paths_rejected(&stale.join(", "));
+                self.status_message = Some(notice);
+            }
         }
         cx.notify();
     }
@@ -830,18 +1111,10 @@ impl AppStore {
     // items with one rule (ignoring search) and displayed them with another,
     // so sidebar numbers drifted away from the list as soon as a user typed.
 
-    /// Conditions shared by every scope: expert-mode visibility, the safe-only
-    /// toggle and the search query. Scope is applied separately so switching
-    /// scopes never changes the numbers next to them.
-    fn item_visible(&self, item: &ScanItem, query: &str) -> bool {
-        if !self.settings.expert_mode && item.risk == RiskLevel::Protected {
-            return false;
-        }
-        if self.safe_only && item.risk != RiskLevel::Safe {
-            return false;
-        }
-        query.is_empty() || item_matches_query(item, query)
-    }
+    /// Conditions shared by every scope — expert-mode visibility, the safe-only
+    /// toggle and the search query — live in [`compute_view_stats`]; scope is
+    /// applied there separately so switching scopes never changes the numbers
+    /// next to them.
 
     /// Single pass over the report for everything the page displays. Counts
     /// deliberately ignore the active scope, so switching scopes never makes
@@ -850,98 +1123,14 @@ impl AppStore {
         let Some(report) = &self.last_report else {
             return CleanupViewStats::default();
         };
-        let query = self.search_query.trim().to_lowercase();
-        let scope_bucket = self.cleanup_scope.bucket();
-
-        let mut scope_counts = [0usize; 8];
-        let mut protected_hidden_count = 0usize;
-        let mut safety_hidden_count = 0usize;
-        let mut safety_hidden_bytes = 0u64;
-        let mut caution_visible_count = 0usize;
-        let mut caution_visible_bytes = 0u64;
-        let mut indices = Vec::new();
-
-        for (index, item) in report.items.iter().enumerate() {
-            // Expert-mode visibility: what the list would show before the
-            // safety toggle and search query are applied.
-            if item.risk == RiskLevel::Protected && !self.settings.expert_mode {
-                protected_hidden_count += 1;
-                continue;
-            }
-            if item.risk == RiskLevel::Caution {
-                if self.safe_only {
-                    safety_hidden_count += 1;
-                    safety_hidden_bytes += item.size_bytes;
-                } else {
-                    caution_visible_count += 1;
-                    caution_visible_bytes += item.size_bytes;
-                }
-            }
-            // Sidebar counts follow the safety toggle and Expert Mode so the
-            // "All items" number matches the visible list. They deliberately
-            // ignore the search query (typing must not make counts jitter)
-            // and the active scope (each row counts its own bucket).
-            if self.safe_only && item.risk != RiskLevel::Safe {
-                continue;
-            }
-            let bucket = item_cleanup_bucket(item);
-            scope_counts[0] += 1;
-            if let Some(slot) = scope_count_index(bucket) {
-                scope_counts[slot] += 1;
-            }
-            if !self.item_visible(item, &query) {
-                continue;
-            }
-            if scope_bucket.is_none_or(|wanted| bucket == wanted) {
-                indices.push(index);
-            }
-        }
-
-        // Largest first: reclaiming space is the reason people open this page.
-        // Path is a stable tiebreaker so rerenders never shuffle equal sizes.
-        indices.sort_by(|&a, &b| {
-            let left = &report.items[a];
-            let right = &report.items[b];
-            right
-                .size_bytes
-                .cmp(&left.size_bytes)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-
-        // Only count selected items the executor would actually accept.
-        // Protected paths are excluded regardless of expert mode: the scan
-        // marks them as never-deletable, so counting them would overstate the
-        // dialog's promise.
-        let total_selected = report
-            .items
-            .iter()
-            .filter(|item| self.is_item_selected(&item.id) && item.risk != RiskLevel::Protected)
-            .count();
-        let mut selected_count = 0usize;
-        let mut selected_bytes = 0u64;
-        for &index in &indices {
-            let item = &report.items[index];
-            if item.risk == RiskLevel::Protected {
-                continue;
-            }
-            if self.is_item_selected(&item.id) {
-                selected_count += 1;
-                selected_bytes += item.size_bytes;
-            }
-        }
-
-        CleanupViewStats {
-            indices,
-            scope_counts,
-            selected_count,
-            selected_bytes,
-            hidden_selected_count: total_selected.saturating_sub(selected_count),
-            protected_hidden_count,
-            safety_hidden_count,
-            safety_hidden_bytes,
-            caution_visible_count,
-            caution_visible_bytes,
-        }
+        compute_view_stats(
+            &report.items,
+            &self.search_query,
+            self.cleanup_scope.bucket(),
+            self.safe_only,
+            self.settings.expert_mode,
+            &self.selected_item_ids,
+        )
     }
 
     pub fn cleanup_scope_counts(&self) -> [usize; 8] {
@@ -1514,12 +1703,29 @@ impl AppStore {
             })
     }
 
+    /// Distinct rule descriptions covered by the cleanup about to start, in
+    /// selection order. Used by the confirmation dialog to show impact notes.
+    pub fn cleanup_impact_descriptions(&self, all: bool) -> Vec<clv_core::RuleDescription> {
+        let items = if all {
+            self.selected_items()
+        } else {
+            self.visible_selected_items()
+        };
+        let mut out = Vec::new();
+        for item in items {
+            if !out.contains(&item.description) {
+                out.push(item.description);
+            }
+        }
+        out
+    }
+
     /// True when the latest cleanup left something behind only because this
     /// process is not elevated. Drives the post-failure guidance banner.
     pub fn last_cleanup_needs_elevation(&self) -> bool {
         !self.elevated
             && self
-                .cleanup_history
+                .operation_history
                 .records
                 .last()
                 .is_some_and(|record| record.elevation_required)
@@ -1579,39 +1785,33 @@ impl AppStore {
         if self.cleaning {
             return false;
         }
+        if self.purging_trash {
+            // The purge holds its own view of the history; a cleanup starting
+            // now would write a record the purge's save cannot see.
+            self.status_message = Some(self.i18n().busy_please_wait().into());
+            cx.notify();
+            return false;
+        }
         if self.scanning || self.app_scanning || self.app_uninstalling {
             self.status_message = Some(self.i18n().busy_please_wait().into());
             cx.notify();
             return false;
         }
 
-        // Soft delete moves entries into the recycle area. Entries on another
-        // volume are copied there first, so a cleanup can fill the system drive
-        // before anything is removed. Refuse up front instead of failing
-        // halfway through with a half-cleaned tree.
-        if self.settings.soft_delete
-            && let Some(trash) = trash_dir()
-        {
-            let mounts = MountTable::detect();
-            let cross = cross_volume_bytes(&selected, &trash, |path| mounts.key(path));
-            if cross > 0 {
-                let free = mounts.free_bytes(&trash).unwrap_or(0);
-                if cross > free {
-                    self.status_message = Some(
-                        self.i18n()
-                            .cross_volume_blocked(&format_bytes(cross), &format_bytes(free)),
-                    );
-                    cx.notify();
-                    return false;
-                }
-            }
-        }
-
+        // Soft delete now uses the recovery area on each item's own volume, so
+        // there is no cross-volume copy left to pre-check and no "skipped N
+        // items" case. The executor refuses an item whose volume cannot host an
+        // area, and the report names that volume.
         self.cleaning = true;
         self.cleanup_completed = 0;
         self.cleanup_total = selected.len();
         self.cleanup_freed_bytes = 0;
         self.cleanup_current_path = None;
+        // Latch what this run actually uses. `settings` is a snapshot taken
+        // below and may have been temporarily overridden by the caller (the
+        // analysis page forces the recovery area), so reading the preference
+        // again when the run finishes can describe the wrong outcome.
+        self.cleanup_soft_delete_effective = self.settings.soft_delete;
         self.status_message = Some(self.i18n().cleanup_in_progress().into());
         let cancel = Arc::new(AtomicBool::new(false));
         self.cleanup_cancel = Some(cancel.clone());
@@ -1636,7 +1836,7 @@ impl AppStore {
                         })
                         .ok();
                     }
-                    CleanupPoll::Done(result, removed_paths) => {
+                    CleanupPoll::Done(result, removed_paths, disk_free_delta) => {
                         weak.update(cx, |store, cx| {
                             store.cleaning = false;
                             store.cleanup_cancel = None;
@@ -1644,32 +1844,27 @@ impl AppStore {
                             store.cleanup_total = 0;
                             store.cleanup_freed_bytes = 0;
                             store.cleanup_current_path = None;
-                            if result.dry_run {
-                                store.status_message = Some(store.i18n().cleanup_dry_run_summary(
-                                    result.preview.len(),
-                                    result.freed_bytes,
-                                ));
-                                store.pending_cleanup_notification = None;
-                                // Preview only: the report, history, trash and
-                                // disk figures are all unchanged on purpose.
-                                cx.notify();
-                            } else {
-                                store.status_message = Some(
-                                    store
-                                        .i18n()
-                                        .cleanup_summary(&result, store.settings.soft_delete),
+                            {
+                                let summary = store.i18n().cleanup_summary(
+                                    &result,
+                                    store.cleanup_soft_delete_effective,
+                                    disk_free_delta,
                                 );
+                                store.status_message = Some(summary);
+                                store.pending_cleanup_outcome = cleanup_outcome(&result);
                                 store.pending_cleanup_notification =
                                     Some(store.i18n().cleanup_complete_notification(
                                         &result,
-                                        store.settings.soft_delete,
+                                        store.cleanup_soft_delete_effective,
+                                        disk_free_delta,
                                     ));
 
                                 // The worker thread persisted the history record
                                 // before emitting Done. Reload it instead of
                                 // appending again, so a closed window can never
                                 // cost the user their undo information.
-                                store.cleanup_history = CleanupHistory::load();
+                                store.operation_history = OperationHistory::load();
+                                store.report_history_recovery(cx);
                                 store.refresh_pending_trash(cx);
 
                                 if let Some(current) = &mut store.last_report {
@@ -1729,6 +1924,12 @@ impl AppStore {
                                     let _ = save_last_app_scan(app_report);
                                 }
 
+                                // Publish what really left the disk and bump the
+                                // completion counter so the space-analysis view can
+                                // prune the same paths from its measured tree.
+                                store.last_cleanup_removed_paths = removed_paths;
+                                store.cleanup_finished_seq =
+                                    store.cleanup_finished_seq.wrapping_add(1);
                                 store.refresh_disk_usage_async(cx);
                                 cx.notify();
                             }
@@ -1765,6 +1966,19 @@ impl AppStore {
     }
 
     pub fn restore_trashed_entry(&mut self, entry: TrashedEntry, cx: &mut Context<Self>) {
+        if self.busy_with_cleanup(cx) {
+            return;
+        }
+        if entry.kind == TrashedEntryKind::File
+            && !trashed_volume_present(&entry, clv_platform::trash_volumes().as_ref())
+        {
+            // The entry is not lost; its volume is unplugged. Say that instead
+            // of surfacing the generic "trash item is gone".
+            let label = clv_core::trashed_entry_volume_label(&entry);
+            self.status_message = Some(self.i18n().restore_volume_unavailable(&label));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |weak, cx| {
             let restore_result = cx
                 .background_spawn({
@@ -1773,7 +1987,7 @@ impl AppStore {
                         if entry.kind == TrashedEntryKind::RegistryKey {
                             clv_platform::restore_registry_backup(&entry)
                         } else {
-                            restore_trashed(&entry)
+                            restore_trashed(&entry, clv_platform::trash_volumes().as_ref())
                         }
                     }
                 })
@@ -1781,8 +1995,7 @@ impl AppStore {
             weak.update(cx, |store, cx| {
                 match restore_result {
                     Ok(()) => {
-                        store.cleanup_history.remove_trashed(&entry.trash_path);
-                        let _ = store.cleanup_history.save();
+                        store.update_history(|history| history.remove_trashed(&entry.trash_path));
                         store.refresh_pending_trash(cx);
                         // A restored tree takes space again; the dashboard
                         // figure would otherwise stay stale until the next scan.
@@ -1803,6 +2016,47 @@ impl AppStore {
     /// Delete only these items. Does not merge with Cleanup page selection.
     pub fn cleanup_paths(&mut self, items: Vec<ScanItem>, cx: &mut Context<Self>) -> bool {
         self.start_cleanup(items, cx)
+    }
+
+    /// Deletion of folders the user picked in the analysis page.
+    ///
+    /// Always recoverable, even when the global preference says permanent: the
+    /// analysis page shows every folder under the home directory, so a
+    /// mis-click is one row away, and these are not rule matches the app
+    /// vouched for. Only the cloned settings snapshot changes — the user's
+    /// stored preference is untouched, so cleanup from the Clean page keeps
+    /// behaving the way it was configured.
+    pub fn cleanup_paths_recoverable(
+        &mut self,
+        items: Vec<ScanItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let configured = self.settings.soft_delete;
+        self.settings.soft_delete = true;
+        let started = self.start_cleanup(items, cx);
+        self.settings.soft_delete = configured;
+        started
+    }
+
+    /// Publish the result of a privacy run: reload the audit trail the worker
+    /// wrote, refresh the toast pair, and leave one status line. Privacy does
+    /// not touch the scan report (traces are not scan items), so nothing else
+    /// needs to change here.
+    pub fn note_privacy_run(&mut self, report: &PrivacyReport, cx: &mut Context<Self>) {
+        let i18n = self.i18n();
+        self.status_message = Some(i18n.privacy_result_message(report));
+        self.pending_privacy_outcome = privacy_outcome(report);
+        self.pending_privacy_notification = Some(i18n.privacy_result_message(report));
+        self.operation_history = OperationHistory::load();
+        cx.notify();
+    }
+
+    /// Ask before a privacy delete starts. Both workers rewrite the whole
+    /// history file from their own thread, so an overlapping run would drop
+    /// one of the two records — and the privacy record is the only proof an
+    /// irreversible delete happened.
+    pub fn privacy_busy_with_cleanup(&mut self, cx: &mut Context<Self>) -> bool {
+        self.busy_with_cleanup(cx)
     }
 
     /// Residue the one-click uninstall flow auto-checks and cleans: every
@@ -1841,12 +2095,23 @@ impl AppStore {
         self.app_uninstalling = true;
         self.status_message = Some(self.i18n().app_uninstaller_running(&app.name));
         cx.notify();
+        let name = app.name.clone();
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_spawn(async move { clv_platform::run_uninstaller(&command) })
                 .await;
             weak.update(cx, |store, cx| {
                 store.app_uninstalling = false;
+                // Uninstalling an app is a change to the user's disk, so it
+                // belongs in the same audit list as a cleanup. The exit code is
+                // kept: an MSI returning 3010 did remove the app, and the
+                // History row must not read like a failure.
+                let record = match &result {
+                    Ok(code) => OperationRecord::uninstall(&name, Ok(*code)),
+                    Err(error) => {
+                        OperationRecord::uninstall(&name, Err(error.to_string().as_str()))
+                    }
+                };
                 match result {
                     Ok(code) => {
                         store.status_message = Some(store.i18n().app_uninstaller_finished(code));
@@ -1858,6 +2123,7 @@ impl AppStore {
                             Some(store.i18n().app_uninstaller_failed(&error.to_string()));
                     }
                 }
+                store.record_operation(record, cx);
                 cx.notify();
             })
             .ok();
@@ -1896,6 +2162,12 @@ impl AppStore {
                 .await;
             weak.update(cx, |store, cx| {
                 store.app_uninstalling = false;
+                let record = match &result {
+                    Ok(code) => OperationRecord::uninstall(&name, Ok(*code)),
+                    Err(error) => {
+                        OperationRecord::uninstall(&name, Err(error.to_string().as_str()))
+                    }
+                };
                 match result {
                     Ok(code) if uninstaller_succeeded(code) => {
                         if residue.is_empty() {
@@ -1918,6 +2190,7 @@ impl AppStore {
                             Some(store.i18n().app_uninstaller_failed(&error.to_string()));
                     }
                 }
+                store.record_operation(record, cx);
                 cx.notify();
             })
             .ok();
@@ -1941,14 +2214,6 @@ impl AppStore {
     }
 }
 
-/// Windows uninstaller exit codes that count as success: 0, plus the MSI
-/// reboot-required codes 1641 (`ERROR_SUCCESS_REBOOT_INITIATED`) and 3010
-/// (`ERROR_SUCCESS_REBOOT_REQUIRED`). Treating those as failure would skip the
-/// post-uninstall cleanup even though the app was removed.
-fn uninstaller_succeeded(code: i32) -> bool {
-    matches!(code, 0 | 1641 | 3010)
-}
-
 fn item_matches_query(item: &ScanItem, query: &str) -> bool {
     item.name.to_lowercase().contains(query)
         || item.path.to_string_lossy().to_lowercase().contains(query)
@@ -1967,6 +2232,123 @@ fn scope_count_index(bucket: CleanupBucket) -> Option<usize> {
         CleanupBucket::InstallerCache => Some(7),
         // App-residue entries live in the apps view's own report.
         CleanupBucket::AppResidue => None,
+        // Analysis deletions come from the analysis view, never from a scan
+        // report, so they have no Clean-page scope column.
+        CleanupBucket::Analysis => None,
+    }
+}
+
+/// Single pass over a scan report for everything the Clean page displays.
+///
+/// Split out of [`AppStore`] so the per-view totals (`view_count` / `view_bytes`)
+/// can be unit-tested without a live window: it depends only on the report, the
+/// filter state and the selection, never on UI handles.
+fn compute_view_stats(
+    items: &[ScanItem],
+    search_query: &str,
+    scope_bucket: Option<CleanupBucket>,
+    safe_only: bool,
+    expert_mode: bool,
+    selected: &HashSet<String>,
+) -> CleanupViewStats {
+    let query = search_query.trim().to_lowercase();
+
+    let mut scope_counts = [0usize; 8];
+    let mut protected_hidden_count = 0usize;
+    let mut safety_hidden_count = 0usize;
+    let mut safety_hidden_bytes = 0u64;
+    let mut caution_visible_count = 0usize;
+    let mut caution_visible_bytes = 0u64;
+    let mut indices = Vec::new();
+
+    for (index, item) in items.iter().enumerate() {
+        // Expert-mode visibility: what the list would show before the safety
+        // toggle and search query are applied.
+        if item.risk == RiskLevel::Protected && !expert_mode {
+            protected_hidden_count += 1;
+            continue;
+        }
+        if item.risk == RiskLevel::Caution {
+            if safe_only {
+                safety_hidden_count += 1;
+                safety_hidden_bytes += item.size_bytes;
+            } else {
+                caution_visible_count += 1;
+                caution_visible_bytes += item.size_bytes;
+            }
+        }
+        // Sidebar counts follow the safety toggle and Expert Mode so the
+        // "All items" number matches the visible list. They deliberately ignore
+        // the search query (typing must not make counts jitter) and the active
+        // scope (each row counts its own bucket).
+        if safe_only && item.risk != RiskLevel::Safe {
+            continue;
+        }
+        let bucket = item_cleanup_bucket(item);
+        scope_counts[0] += 1;
+        if let Some(slot) = scope_count_index(bucket) {
+            scope_counts[slot] += 1;
+        }
+        // The shared visibility rule, inlined so this stays a free function.
+        if !(query.is_empty() || item_matches_query(item, &query)) {
+            continue;
+        }
+        if scope_bucket.is_none_or(|wanted| bucket == wanted) {
+            indices.push(index);
+        }
+    }
+
+    // Largest first: reclaiming space is the reason people open this page.
+    // Path is a stable tiebreaker so rerenders never shuffle equal sizes.
+    indices.sort_by(|&a, &b| {
+        let left = &items[a];
+        let right = &items[b];
+        right
+            .size_bytes
+            .cmp(&left.size_bytes)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+
+    // Only count selected items the executor would actually accept. Protected
+    // paths are excluded regardless of expert mode: the scan marks them as
+    // never-deletable, so counting them would overstate the dialog's promise.
+    let total_selected = items
+        .iter()
+        .filter(|item| selected.contains(&item.id) && item.risk != RiskLevel::Protected)
+        .count();
+    let mut selected_count = 0usize;
+    let mut selected_bytes = 0u64;
+    let mut view_count = 0usize;
+    let mut view_bytes = 0u64;
+    for &index in &indices {
+        let item = &items[index];
+        // Protected rows are never cleanable, even when Expert Mode makes them
+        // visible; the current-view total must match what the CTA can actually
+        // delete, so they are excluded from both N and X.
+        if item.risk == RiskLevel::Protected {
+            continue;
+        }
+        view_count += 1;
+        view_bytes += item.size_bytes;
+        if selected.contains(&item.id) {
+            selected_count += 1;
+            selected_bytes += item.size_bytes;
+        }
+    }
+
+    CleanupViewStats {
+        indices,
+        scope_counts,
+        selected_count,
+        selected_bytes,
+        view_count,
+        view_bytes,
+        hidden_selected_count: total_selected.saturating_sub(selected_count),
+        protected_hidden_count,
+        safety_hidden_count,
+        safety_hidden_bytes,
+        caution_visible_count,
+        caution_visible_bytes,
     }
 }
 
@@ -1999,18 +2381,6 @@ mod tests {
             description: RuleDescription::R001,
             project_root: None,
             last_modified: None,
-        }
-    }
-
-    /// MSI uninstallers commonly return reboot-required codes even when the
-    /// uninstall itself succeeded; the one-click flow must still clean.
-    #[test]
-    fn uninstaller_success_includes_msi_reboot_codes() {
-        for code in [0, 1641, 3010] {
-            assert!(uninstaller_succeeded(code), "code {code} should succeed");
-        }
-        for code in [1, 2, 1602, 1603] {
-            assert!(!uninstaller_succeeded(code), "code {code} should fail");
         }
     }
 
@@ -2067,5 +2437,78 @@ mod tests {
         assert!(!item_needs_elevation(&hkcu));
         assert!(item_needs_elevation(&installer));
         assert!(!item_needs_elevation(&plain_cache));
+    }
+
+    /// The "current filter N · X" line must track the safety toggle, while the
+    /// "selected N · X" line (driven by `selected_count` / `selected_bytes`)
+    /// stays put: hiding a caution row shrinks what the view *offers* without
+    /// touching what the user already ticked.
+    #[test]
+    fn current_view_totals_track_safety_toggle_but_selection_does_not() {
+        let items = vec![
+            scan_item("safe-0", 100, RiskLevel::Safe),
+            scan_item("safe-1", 100, RiskLevel::Safe),
+            scan_item("caution-0", 100, RiskLevel::Caution),
+        ];
+        // Default selection is the two safe items only.
+        let selected: HashSet<String> = ["safe-0", "safe-1"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+
+        // Safety toggle off: all three are offered, two are selected.
+        let off = compute_view_stats(&items, "", None, false, false, &selected);
+        assert_eq!((off.view_count, off.view_bytes), (3, 300));
+        assert_eq!((off.selected_count, off.selected_bytes), (2, 200));
+
+        // Safety toggle on: the caution row drops out of the view; the
+        // selection is unchanged.
+        let on = compute_view_stats(&items, "", None, true, false, &selected);
+        assert_eq!((on.view_count, on.view_bytes), (2, 200));
+        assert_eq!((on.selected_count, on.selected_bytes), (2, 200));
+    }
+
+    /// Even when Expert Mode makes a Protected row visible, it is never
+    /// cleanable, so it must not inflate the current-view totals.
+    #[test]
+    fn protected_rows_never_count_toward_view_totals() {
+        let items = vec![
+            scan_item("safe-0", 100, RiskLevel::Safe),
+            scan_item("toolchains", 500, RiskLevel::Protected),
+        ];
+        let selected = HashSet::new();
+
+        // Expert Mode on: the Protected row is in `indices` but not in N or X.
+        let stats = compute_view_stats(&items, "", None, false, true, &selected);
+        assert_eq!((stats.view_count, stats.view_bytes), (1, 100));
+        assert!(stats.indices.len() >= 1);
+
+        // Expert Mode off: the Protected row is hidden entirely.
+        let stats = compute_view_stats(&items, "", None, false, false, &selected);
+        assert_eq!((stats.view_count, stats.view_bytes), (1, 100));
+        assert_eq!(stats.protected_hidden_count, 1);
+    }
+
+    /// Persisted sessions store an index, not a page name. The retired System
+    /// page used index 12; an old snapshot must land on the dashboard rather
+    /// than shifting another page into that slot.
+    #[test]
+    fn retired_page_indexes_fall_back_to_the_dashboard() {
+        assert_eq!(AppPage::from_index(10), AppPage::Dashboard);
+        assert_eq!(AppPage::from_index(12), AppPage::Dashboard);
+        for page in [
+            AppPage::Dashboard,
+            AppPage::Cleanup,
+            AppPage::Agent,
+            AppPage::Startup,
+            AppPage::Process,
+            AppPage::LargeFiles,
+            AppPage::Apps,
+            AppPage::Settings,
+            AppPage::Analysis,
+            AppPage::Privacy,
+        ] {
+            assert_eq!(AppPage::from_index(page.index()), page, "{page:?}");
+        }
     }
 }

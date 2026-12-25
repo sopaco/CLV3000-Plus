@@ -1,10 +1,12 @@
 use crate::app::state::{AppPage, AppStore};
 use crate::i18n::I18n;
 use crate::prelude::*;
-use crate::theme::{colors, corner};
-use clv_core::{CleanupHistory, format_bytes};
+use crate::theme::{colors, corner, space};
+use crate::views::large_files::large_file_threshold_label;
+use clv_core::{OperationHistory, TrashRootUsage, format_bytes, trashed_volume_present};
 use clv_platform::{DiskVolume, list_disk_volumes};
 use gpui_kit::Hsla;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 
 enum VolumesDialogState {
@@ -40,29 +42,29 @@ impl Render for DiskVolumesDialog {
         let i18n = self.i18n;
         v_flex()
             .min_h(px(140.))
-            .gap_4()
+            .gap(space::x4())
             .child(match &self.state {
                 VolumesDialogState::Loading => v_flex()
-                    .gap_3()
+                    .gap(space::x3())
                     .items_center()
                     .justify_center()
-                    .py_6()
+                    .py(space::x6())
                     .child(ui::loading_spinner(32., colors::accent_cyan()))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .text_color(colors::text_secondary())
                             .child(i18n.disk_volumes_loading()),
                     ),
                 VolumesDialogState::Ready(volumes) if volumes.is_empty() => div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_secondary())
                     .child(i18n.disk_volumes_empty()),
                 VolumesDialogState::Ready(volumes) => disk_volumes_list(volumes, &i18n),
             })
             .child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_muted())
                     .child(i18n.press_esc_to_close()),
             )
@@ -123,6 +125,12 @@ impl Render for DashboardView {
             .as_ref()
             .map(|r| format_bytes(r.agent_projects.iter().map(|p| p.total_bytes).sum::<u64>()));
         let large_file_count = store.last_report.as_ref().map(|r| r.large_files.len());
+        // The tile's count and its threshold must come from the same report;
+        // reading the setting here would label a 1 MB scan "> 100 MB".
+        let large_file_threshold = large_file_threshold_label(
+            store.last_report.as_ref(),
+            store.settings.large_file_threshold_mb,
+        );
 
         let disk_pct = store.disk_used_percent();
         let disk_ready = store.disk_total > 0;
@@ -154,12 +162,10 @@ impl Render for DashboardView {
             (true, None) => i18n.hero_protection_idle().to_string(),
             _ => i18n.hero_not_scanned().to_string(),
         };
-        let subtitle = if store.settings.dry_run {
-            i18n.hero_subtitle_dry_run()
-        } else if store.settings.soft_delete {
-            i18n.hero_subtitle_soft()
+        let subtitle = if scanning {
+            i18n.hero_scan_hint().to_string()
         } else {
-            i18n.hero_subtitle_permanent()
+            guard.clone()
         };
         let startup_value = if store.startup_loaded {
             store.startup_count.to_string()
@@ -186,7 +192,7 @@ impl Render for DashboardView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap(space::section())
                     .child(ui::hero_banner(
                         score,
                         status,
@@ -210,7 +216,7 @@ impl Render for DashboardView {
                                 });
                             }
                         },
-                        &guard,
+                        guard,
                         subtitle,
                         &i18n,
                         cx,
@@ -220,7 +226,7 @@ impl Render for DashboardView {
                     })
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap(space::x3())
                             .flex_wrap()
                             .child(ui::quick_tile(
                                 "tile-disk",
@@ -290,11 +296,7 @@ impl Render for DashboardView {
                                 large_file_count
                                     .map(|c| c.to_string())
                                     .unwrap_or_else(|| "—".into()),
-                                if has_report {
-                                    i18n.large_files_tile_hint().to_string()
-                                } else {
-                                    i18n.not_scanned_yet().to_string()
-                                },
+                                i18n.large_files_threshold_chip(&large_file_threshold),
                                 colors::warn_orange(),
                                 &tile_focus[3],
                                 {
@@ -313,7 +315,7 @@ impl Render for DashboardView {
                                         "tile-startup",
                                         i18n.startup_items(),
                                         startup_value.clone(),
-                                        i18n.manage_startup(),
+                                        i18n.startup_tile_hint(),
                                         colors::warn_orange(),
                                         &tile_focus[4],
                                         {
@@ -344,7 +346,7 @@ impl Render for DashboardView {
                         &i18n,
                     ))
                     .child(history_card(
-                        &store.cleanup_history,
+                        &store.operation_history,
                         store_entity.clone(),
                         &i18n,
                         self.recently_deleted_expanded,
@@ -353,6 +355,7 @@ impl Render for DashboardView {
                             count: store.pending_trash_count,
                             purging: store.purging_trash,
                             location: store.trash_location(),
+                            roots: store.pending_trash_roots.clone(),
                         },
                         {
                             let dashboard = dashboard.clone();
@@ -365,24 +368,11 @@ impl Render for DashboardView {
                             }
                         },
                         cx,
-                    ))
-                    .child(
-                        ui::glass_card()
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_primary())
-                                    .child(i18n.protection_features_title()),
-                            )
-                            .child(feature_line(i18n.feature_agent_detect()))
-                            .child(feature_line(i18n.feature_safe_cleanup()))
-                            .child(feature_line(i18n.feature_startup()))
-                            .child(feature_line(i18n.feature_process())),
-                    ),
+                    )),
+                // The 全方位守护 feature card that used to close this page is gone
+                // (F1a): every one of its four bullets restated a tile that already
+                // sits one scroll up, and a block of marketing lines was the
+                // heaviest thing on an otherwise factual dashboard.
             ))
     }
 }
@@ -397,7 +387,7 @@ fn scan_timestamp_label(at: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {
-    let mut list = v_flex().gap_4();
+    let mut list = v_flex().gap(space::x4());
     for volume in volumes {
         let label = volume.label.clone();
         let used = format_bytes(volume.used_bytes);
@@ -405,14 +395,14 @@ fn disk_volumes_list(volumes: &[DiskVolume], i18n: &I18n) -> Div {
         let free = format_bytes(volume.free_bytes());
         list = list.child(
             v_flex()
-                .gap_2()
+                .gap(space::x2())
                 .child(
                     h_flex()
                         .justify_between()
                         .child(div().text_color(colors::text_primary()).child(label))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_secondary())
                                 .child(format!("{used} / {total}")),
                         ),
@@ -448,17 +438,11 @@ fn system_status_card(
     };
 
     ui::glass_card()
-        .p_5()
+        .p(space::card())
         .flex()
         .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::text_primary())
-                .child(i18n.system_status()),
-        )
+        .gap(space::x4())
+        .child(ui::section_title(i18n.system_status()))
         .child(ui::metric_bar(
             i18n.disk_usage_metric(),
             disk_pct,
@@ -475,13 +459,13 @@ fn system_status_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(i18n.free_space(disk_free)),
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_muted())
                         .child(if expert_mode {
                             i18n.expert_mode_short()
@@ -497,10 +481,13 @@ struct PendingTrash {
     count: usize,
     purging: bool,
     location: Option<std::path::PathBuf>,
+    /// One row per recovery area, system area first. More than one row means
+    /// the user cleaned items on another volume.
+    roots: Vec<TrashRootUsage>,
 }
 
 fn history_card(
-    history: &CleanupHistory,
+    history: &OperationHistory,
     store: Entity<AppStore>,
     i18n: &I18n,
     recently_deleted_expanded: bool,
@@ -525,23 +512,24 @@ fn history_card(
             cleanups_7d,
         )
     } else {
-        i18n.no_cleanup_history().to_string()
+        i18n.no_activity_yet().to_string()
     };
 
     let mut card = ui::glass_card()
-        .p_5()
+        .p(space::card())
         .flex()
         .flex_col()
-        .gap_4()
+        .gap(space::x4())
         .child(
             div()
+                .text_size(crate::theme::font_title())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors::text_primary())
-                .child(i18n.cleanup_history_title()),
+                .child(i18n.history_card_title()),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(subtitle),
         );
@@ -549,7 +537,7 @@ fn history_card(
     if has_data {
         card = card.child(
             h_flex()
-                .gap_4()
+                .gap(space::x4())
                 .child(history_stat_block(
                     i18n.history_7d_freed(),
                     &format_bytes(freed_7d),
@@ -567,7 +555,7 @@ fn history_card(
         if success_7d > 0 || failed_7d > 0 {
             card = card.child(
                 div()
-                    .text_sm()
+                    .text_size(crate::theme::font_body())
                     .text_color(colors::text_muted())
                     .child(i18n.history_7d_detail(success_7d, failed_7d)),
             );
@@ -608,6 +596,7 @@ fn history_card(
                     .child(i18n.purge_confirm_body(&size, purge_count))
                     .button_props(
                         DialogButtonProps::default()
+                            .ok_variant(ButtonVariant::Danger)
                             .ok_text(i18n.dialog_ok())
                             .cancel_text(i18n.dialog_cancel())
                             .show_cancel(true),
@@ -622,64 +611,98 @@ fn history_card(
             });
         });
 
-        card =
-            card.child(
-                div()
-                    .p_3()
-                    .rounded(corner())
-                    .border_1()
-                    .border_color(colors::warn_orange().opacity(0.25))
-                    .bg(colors::warn_orange().opacity(0.08))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::text_primary())
-                                            .child(i18n.pending_release_title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors::text_secondary())
-                                            .child(i18n.pending_release_desc(&size, pending.count)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors::text_secondary())
-                                            .child(i18n.recycle_area_explainer()),
-                                    )
-                                    .when_some(pending.location.clone(), |this, path| {
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors::text_muted())
-                                                .truncate()
-                                                .child(i18n.pending_release_path(
-                                                    &path.display().to_string(),
-                                                )),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .child(open_button)
-                                    .child(purge_button),
-                            ),
-                    ),
-            );
+        card = card.child(
+            div()
+                .p(space::x3())
+                .rounded(corner())
+                .border_1()
+                .border_color(colors::warn_orange().opacity(0.25))
+                .bg(colors::warn_orange().opacity(0.08))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap(space::x3())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(space::x1())
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::font_body())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.pending_release_title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::font_meta())
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.pending_release_desc(&size, pending.count)),
+                                )
+                                // More than one row means items sit on more than
+                                // one volume. Each row can be opened directly; a
+                                // row whose volume is unplugged says so instead of
+                                // linking to a path that does not exist.
+                                .when(pending.roots.len() > 1, |this| {
+                                    this.child(v_flex().gap(space::x1()).children(
+                                        pending.roots.iter().map(|root| {
+                                            let path = root.path.clone();
+                                            let open = root.available.then(|| {
+                                                ui::ghost_pill(
+                                                    SharedString::from(format!(
+                                                        "open-trash-{}",
+                                                        root.label
+                                                    )),
+                                                    i18n.open_trash_folder(),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .on_click(move |_, _, _| {
+                                                    let _ = open::that(&path);
+                                                })
+                                            });
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap(space::x2())
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(crate::theme::font_meta())
+                                                        .text_color(colors::text_muted())
+                                                        .truncate()
+                                                        .child(i18n.trash_volume_row(
+                                                            &root.label,
+                                                            &format_bytes(root.bytes),
+                                                            root.count,
+                                                        )),
+                                                )
+                                                .when(!root.available, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(crate::theme::font_meta())
+                                                            .text_color(colors::warn_orange())
+                                                            .child(i18n.volume_unmounted_badge()),
+                                                    )
+                                                })
+                                                .children(open)
+                                        }),
+                                    ))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap(space::x2())
+                                .child(open_button)
+                                .child(purge_button),
+                        ),
+                ),
+        );
     }
 
     let restorable = history.restorable_entries();
@@ -694,7 +717,7 @@ fn history_card(
             h_flex()
                 .id("recently-deleted-toggle")
                 .items_center()
-                .gap_2()
+                .gap(space::x2())
                 .cursor_pointer()
                 .on_click(on_toggle)
                 .child(
@@ -704,40 +727,45 @@ fn history_card(
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors::text_primary())
                         .child(i18n.recently_trashed_summary(count)),
                 ),
         );
         if recently_deleted_expanded {
-            for (index, entry) in restorable.into_iter().take(8).enumerate() {
-                let name = entry.name.clone();
+            let locator = clv_platform::trash_volumes();
+            // Every restorable entry is listed here. There is no "view all"
+            // target any more, so capping the list would hide entries with no
+            // way to reach the rest from the dashboard.
+            for (index, entry) in restorable.into_iter().enumerate() {
+                let entry_for_click = entry.clone();
                 let store_btn = store.clone();
                 let id = SharedString::from(format!("restore-{index}"));
-                card = card.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(colors::text_secondary())
-                                .truncate()
-                                .child(name.clone()),
-                        )
-                        .child(ui::ghost_pill(id, i18n.restore(), false, cx).on_click({
+                // An entry on an unplugged volume is not lost; show why the
+                // button is unavailable instead of offering a restore that
+                // would fail, and tell which volume to reconnect.
+                let available = trashed_volume_present(&entry, locator.as_ref());
+                let action = if available {
+                    ui::ghost_pill(id, i18n.restore(), false, cx)
+                        .on_click({
                             let store = store_btn;
                             move |_, _, cx| {
                                 store.update(cx, |s, cx| {
-                                    s.restore_trashed_entry(entry.clone(), cx);
+                                    s.restore_trashed_entry(entry_for_click.clone(), cx);
                                 });
                             }
-                        })),
-                );
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(crate::theme::font_meta())
+                        .text_color(colors::text_muted())
+                        .child(i18n.volume_unmounted_badge())
+                        .into_any_element()
+                };
+                card = card.child(ui::trashed_entry_line(&entry, action));
             }
         }
     }
@@ -759,7 +787,7 @@ fn scan_reminder_banner(days: i64, store: Entity<AppStore>, i18n: &I18n, cx: &Ap
         });
 
     ui::glass_card()
-        .p_4()
+        .p(space::x4())
         .border_1()
         .border_color(colors::accent_cyan().opacity(0.3))
         .bg(colors::accent_cyan().opacity(0.08))
@@ -767,22 +795,22 @@ fn scan_reminder_banner(days: i64, store: Entity<AppStore>, i18n: &I18n, cx: &Ap
             h_flex()
                 .justify_between()
                 .items_center()
-                .gap_3()
+                .gap(space::x3())
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_1()
+                        .gap(space::x1())
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text_primary())
                                 .child(i18n.weekly_checkup_label()),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(crate::theme::font_meta())
                                 .text_color(colors::text_secondary())
                                 .child(i18n.weekly_checkup_reminder(days)),
                         ),
@@ -790,7 +818,7 @@ fn scan_reminder_banner(days: i64, store: Entity<AppStore>, i18n: &I18n, cx: &Ap
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .gap_2()
+                        .gap(space::x2())
                         .child(dismiss_button)
                         .child(scan_button),
                 ),
@@ -799,44 +827,24 @@ fn scan_reminder_banner(days: i64, store: Entity<AppStore>, i18n: &I18n, cx: &Ap
 
 fn history_stat_block(title: &str, value: &str, sub: String, color: Hsla) -> Div {
     v_flex()
-        .gap_1()
+        .gap(space::x1())
         .child(
             div()
-                .text_xs()
+                .text_size(crate::theme::font_meta())
                 .text_color(colors::text_muted())
                 .child(title.to_string()),
         )
         .child(
             div()
-                .text_xl()
+                .text_size(crate::theme::font_page_title())
                 .font_weight(FontWeight::BOLD)
                 .text_color(color)
                 .child(value.to_string()),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(crate::theme::font_meta())
                 .text_color(colors::text_secondary())
                 .child(sub),
-        )
-}
-
-fn feature_line(text: &str) -> Div {
-    // Dot bullet (same shape as the onboarding feature list) instead of the
-    // previous 3px accent bar — keeps the accent subtle and consistent.
-    h_flex()
-        .gap_3()
-        .items_center()
-        .child(
-            div()
-                .size(px(8.))
-                .rounded(corner())
-                .bg(colors::accent_cyan()),
-        )
-        .child(
-            div()
-                .text_base()
-                .text_color(colors::text_secondary())
-                .child(text.to_string()),
         )
 }

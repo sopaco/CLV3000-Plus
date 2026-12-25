@@ -3,6 +3,7 @@ pub mod disk;
 pub mod elevation;
 pub mod process;
 pub mod startup;
+pub mod trash;
 pub mod windows_apps;
 pub mod windows_installer;
 
@@ -17,6 +18,7 @@ pub use startup::{
     SELF_STARTUP_NAME, StartupImpact, StartupItem, StartupKind, list_startup_items,
     self_startup_enabled, set_self_startup, set_startup_enabled,
 };
+pub use trash::{TrashVolumes, trash_volumes};
 pub use windows_apps::{
     RegistryBackup, RegistryCleanReport, clean_registry_keys, collect_windows_scan_inputs,
     restore_registry_backup, run_uninstaller,

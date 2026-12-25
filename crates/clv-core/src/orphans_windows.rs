@@ -16,6 +16,11 @@
 //!   ProgramData residue roots whose normalised name matches a dead vendor.
 //!   Ordinary folder names are never reported — the same rule rind applies to
 //!   non-bundle-id names on macOS.
+//! * **What is offered:** a vendor folder can contain user profiles, saves and
+//!   databases, so it is never offered whole. Only its allowlisted cache/log
+//!   children (see [`crate::orphan_policy`]) are listed; unknown layouts fail
+//!   closed. The whole-directory policy from the macOS module has no Windows
+//!   equivalent because every residue root here is mixed.
 //!
 //! Deliberate boundaries:
 //! * Registry keys are **evidence only**. `CleanupExecutor` moves filesystem
@@ -41,6 +46,7 @@ use crate::apps::{WindowsScanInputs, normalized};
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, ScanItem, TechStack};
+use crate::orphan_policy::{is_disposable_child_name, is_within_root};
 use crate::scanner::{
     MIN_SCAN_ITEM_BYTES, dir_size, is_symlink_or_unreadable, latest_change_bounded,
 };
@@ -152,35 +158,64 @@ pub fn discover_windows_orphan_residue(
             if !path.is_dir()
                 || is_symlink_or_unreadable(&path)
                 || is_protected_system_path(&path)
+                // A junction under the residue root could point elsewhere;
+                // canonicalising proves this vendor really lives in the root.
+                || !is_within_root(&root.path, &path)
                 || !seen.insert(path.clone())
             {
                 continue;
             }
-            let Some(modified) = latest_change_bounded(&path, CHANGE_DEPTH, CHANGE_ENTRIES) else {
-                // Unknown age: rind lists it but never suggests it. We leave
-                // it out rather than guessing that "unknown" means "old".
+            // The vendor folder may hold user profiles, saves and databases, so
+            // the folder itself is never offered. Only allowlisted cache/log
+            // children are, and anything unrecognised is left in place.
+            let Ok(children) = std::fs::read_dir(&path) else {
                 continue;
             };
-            if now.signed_duration_since(modified).num_days() < WINDOWS_ORPHAN_STALE_DAYS {
-                continue;
-            }
-            let (size, _truncated) = dir_size(&path, cancel);
-            if size < WINDOWS_ORPHAN_MIN_BYTES {
-                continue;
-            }
+            for child in children.filter_map(|e| e.ok()).take(MAX_DIR_ENTRIES) {
+                if expired(cancel) {
+                    return items;
+                }
+                let child_name = child.file_name().to_string_lossy().to_string();
+                if !is_disposable_child_name(&child_name) {
+                    continue;
+                }
+                let child_path = child.path();
+                if !child_path.is_dir() || is_symlink_or_unreadable(&child_path) {
+                    continue;
+                }
+                // Canonicalise: a junctioned child must not move the delete
+                // target outside the candidate folder.
+                if !is_within_root(&path, &child_path) {
+                    continue;
+                }
+                let Some(modified) =
+                    latest_change_bounded(&child_path, CHANGE_DEPTH, CHANGE_ENTRIES)
+                else {
+                    // Unknown age: rind lists it but never suggests it. We leave
+                    // it out rather than guessing that "unknown" means "old".
+                    continue;
+                };
+                if now.signed_duration_since(modified).num_days() < WINDOWS_ORPHAN_STALE_DAYS {
+                    continue;
+                }
+                let (size, _truncated) = dir_size(&child_path, cancel);
+                if size < WINDOWS_ORPHAN_MIN_BYTES {
+                    continue;
+                }
 
-            items.push(ScanItem {
-                id: Uuid::new_v4().to_string(),
-                path,
-                name,
-                size_bytes: size,
-                stack: TechStack::Other,
-                risk: RiskLevel::Caution,
-                category: CleanupCategory::OrphanResidue,
-                description: RuleDescription::R159,
-                project_root: None,
-                last_modified: Some(modified),
-            });
+                items.push(ScanItem {
+                    id: Uuid::new_v4().to_string(),
+                    path: child_path,
+                    name: format!("{name} ({child_name})"),
+                    size_bytes: size,
+                    stack: TechStack::Other,
+                    risk: RiskLevel::Caution,
+                    category: CleanupCategory::OrphanResidue,
+                    description: RuleDescription::R219,
+                    project_root: None,
+                    last_modified: Some(modified),
+                });
+            }
         }
     }
 
@@ -356,6 +391,14 @@ mod tests {
         path
     }
 
+    /// A dead vendor folder holding one child directory of `bytes`.
+    fn vendor(base: &Path, name: &str, child: &str, bytes: u64) -> PathBuf {
+        let path = base.join(name);
+        fs::create_dir_all(&path).unwrap();
+        folder(&path, child, bytes);
+        path
+    }
+
     fn scan(inputs: &WindowsScanInputs) -> Vec<ScanItem> {
         // Files are written "now"; looking 200 days ahead makes them stale.
         discover_windows_orphan_residue(
@@ -382,7 +425,7 @@ mod tests {
     fn unclaimed_registry_vendor_is_reported() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "GoneVendor", BIG);
+        let vendor_dir = vendor(&appdata, "GoneVendor", "Cache", BIG);
         let live = temp.path().join("live");
         fs::create_dir_all(&live).unwrap();
         let value = inputs(
@@ -392,12 +435,13 @@ mod tests {
         );
 
         let items = scan(&value);
-        assert_eq!(items.len(), 1, "expected the unclaimed folder: {items:?}");
+        assert_eq!(items.len(), 1, "expected the cache child: {items:?}");
         let item = &items[0];
-        assert_eq!(item.name, "GoneVendor");
+        assert_eq!(item.path, vendor_dir.join("Cache"));
+        assert_eq!(item.name, "GoneVendor (Cache)");
         assert_eq!(item.category, CleanupCategory::OrphanResidue);
         assert_eq!(item.risk, RiskLevel::Caution);
-        assert_eq!(item.description, RuleDescription::R159);
+        assert_eq!(item.description, RuleDescription::R219);
         assert!(item.size_bytes >= BIG);
         assert!(item.last_modified.is_some());
     }
@@ -406,7 +450,7 @@ mod tests {
     fn vendor_with_any_live_app_is_never_reported() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "GoneVendor", BIG);
+        vendor(&appdata, "GoneVendor", "Cache", BIG);
         let value = inputs(
             vec![app("GoneVendor Studio", Some("GoneVendor"), None)],
             vec!["GoneVendor"],
@@ -422,7 +466,7 @@ mod tests {
     fn vanished_install_location_is_death_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "Acme", BIG);
+        vendor(&appdata, "Acme", "Cache", BIG);
         let missing = temp.path().join("uninstalled-program");
         let value = inputs(
             vec![
@@ -439,8 +483,8 @@ mod tests {
     fn ordinary_names_without_registry_evidence_are_ignored() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "SomeTool", BIG);
-        folder(&appdata, "Acme", BIG);
+        vendor(&appdata, "SomeTool", "Cache", BIG);
+        vendor(&appdata, "Acme", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec![],
@@ -456,8 +500,8 @@ mod tests {
     fn shared_system_names_are_never_reported() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "Microsoft", BIG);
-        folder(&appdata, "Packages", BIG);
+        vendor(&appdata, "Microsoft", "Cache", BIG);
+        vendor(&appdata, "Packages", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["Microsoft", "Packages"],
@@ -470,7 +514,7 @@ mod tests {
     fn programdata_root_is_skipped() {
         let temp = tempfile::tempdir().unwrap();
         let programdata = temp.path().join("ProgramData");
-        folder(&programdata, "GoneVendor", BIG);
+        vendor(&programdata, "GoneVendor", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["GoneVendor"],
@@ -483,35 +527,35 @@ mod tests {
     fn entries_below_the_size_floor_are_skipped() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "TinyVendor", 1024);
+        vendor(&appdata, "TinyVendor", "Cache", 1024);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["TinyVendor"],
             vec![root(&appdata)],
         );
         let items = scan(&value);
-        assert!(items.is_empty(), "1 KB folder: {items:?}");
+        assert!(items.is_empty(), "1 KB cache: {items:?}");
     }
 
     #[test]
     fn recently_written_entries_are_skipped() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "FreshVendor", BIG);
+        vendor(&appdata, "FreshVendor", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["FreshVendor"],
             vec![root(&appdata)],
         );
         let items = discover_windows_orphan_residue(&value, &AtomicBool::new(false), Utc::now());
-        assert!(items.is_empty(), "folder written seconds ago: {items:?}");
+        assert!(items.is_empty(), "cache written seconds ago: {items:?}");
     }
 
     #[test]
     fn matching_ignores_case_and_punctuation() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "Gone Vendor!", BIG);
+        vendor(&appdata, "Gone Vendor!", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["GoneVendor"],
@@ -524,7 +568,7 @@ mod tests {
     fn a_longer_candidate_name_can_inherit_a_vendor_key() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "Acme Editor Data", BIG);
+        vendor(&appdata, "Acme Editor Data", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["Acme"],
@@ -534,10 +578,61 @@ mod tests {
     }
 
     #[test]
+    fn user_data_children_are_not_offered() {
+        let temp = tempfile::tempdir().unwrap();
+        let appdata = temp.path().join("Roaming");
+        let vendor_dir = vendor(&appdata, "GoneVendor", "Cache", BIG);
+        folder(&vendor_dir, "saves", BIG);
+        let value = inputs(
+            vec![app("Keeper", Some("Other Co"), None)],
+            vec!["GoneVendor"],
+            vec![root(&appdata)],
+        );
+
+        let items = scan(&value);
+        assert_eq!(items.len(), 1, "only the cache child: {items:?}");
+        assert_eq!(items[0].path, vendor_dir.join("Cache"));
+    }
+
+    #[test]
+    fn vendor_without_disposable_children_is_not_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let appdata = temp.path().join("Roaming");
+        let vendor_dir = vendor(&appdata, "GoneVendor", "saves", BIG);
+        folder(&vendor_dir, "Documents", BIG);
+        let value = inputs(
+            vec![app("Keeper", Some("Other Co"), None)],
+            vec!["GoneVendor"],
+            vec![root(&appdata)],
+        );
+        assert!(
+            scan(&value).is_empty(),
+            "a vendor folder with no cache child must not be offered"
+        );
+    }
+
+    #[test]
+    fn nested_caches_are_not_offered_in_the_first_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let appdata = temp.path().join("Roaming");
+        let vendor_dir = vendor(&appdata, "GoneVendor", "App", 0);
+        folder(&vendor_dir.join("App"), "Cache", BIG);
+        let value = inputs(
+            vec![app("Keeper", Some("Other Co"), None)],
+            vec!["GoneVendor"],
+            vec![root(&appdata)],
+        );
+        assert!(
+            scan(&value).is_empty(),
+            "depth 2 is deliberately deferred: {value:?}"
+        );
+    }
+
+    #[test]
     fn empty_or_ownerless_inputs_produce_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "GoneVendor", BIG);
+        vendor(&appdata, "GoneVendor", "Cache", BIG);
         let roots = vec![root(&appdata)];
         assert!(scan(&WindowsScanInputs::default()).is_empty());
         assert!(scan(&inputs(vec![], vec!["GoneVendor"], roots.clone())).is_empty());
@@ -548,7 +643,7 @@ mod tests {
     fn cancelled_scan_returns_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let appdata = temp.path().join("Roaming");
-        folder(&appdata, "GoneVendor", BIG);
+        vendor(&appdata, "GoneVendor", "Cache", BIG);
         let value = inputs(
             vec![app("Keeper", Some("Other Co"), None)],
             vec!["GoneVendor"],

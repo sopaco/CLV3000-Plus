@@ -1,0 +1,422 @@
+{
+  "Rust 编译产物与增量缓存，可重新 cargo build 生成": {
+    "zh": "删除后源码保留；下次 cargo build 会重新编译，耗时取决于项目规模",
+    "en": "Source files stay; the next cargo build recompiles, taking time proportional to project size",
+    "ja": "ソースは残り、次回の cargo build で再コンパイルされます（所要時間はプロジェクト規模次第）"
+  },
+  "Node.js 依赖目录，可通过 npm/pnpm/yarn install 恢复": {
+    "zh": "删除后源码保留；需重新运行 npm/pnpm/yarn install，耗时取决于依赖数量与网络",
+    "en": "Source stays; rerun npm/pnpm/yarn install to restore, taking time based on dependency count and network",
+    "ja": "ソースは残り、npm/pnpm/yarn install の再実行で復元できます（依存数とネットワーク次第）"
+  },
+  "Next.js 构建缓存": {
+    "zh": "源码保留；下次构建或启动 dev server 时自动重新生成，首次构建会变慢",
+    "en": "Source stays; regenerated on the next build or dev server start, with a slower first build",
+    "ja": "ソースは残り、次回のビルドまたは dev サーバー起動時に再生成されます（初回は遅くなります）"
+  },
+  "Nuxt 构建缓存": {
+    "zh": "源码保留；下次构建或启动开发服务器时重新生成，首次启动会变慢",
+    "en": "Source stays; regenerated on the next build or dev server start, with a slower first start",
+    "ja": "ソースは残り、次回のビルドや開発サーバー起動時に再生成されます（初回は遅くなります）"
+  },
+  "Turborepo 缓存": {
+    "zh": "源码保留；下次运行构建任务时重新生成，缓存命中前构建耗时增加",
+    "en": "Source stays; regenerated on the next build run, and builds take longer until the cache refills",
+    "ja": "ソースは残り、次回のビルド実行時に再生成されます（キャッシュが戻るまで時間がかかります）"
+  },
+  "Vite 预构建与依赖缓存": {
+    "zh": "源码保留；下次启动 Vite 时自动重新预构建依赖，首次启动会变慢",
+    "en": "Source stays; Vite re-bundles dependencies on the next start, with a slower first launch",
+    "ja": "ソースは残り、次回の Vite 起動時に依存を再ビルドします（初回起動は遅くなります）"
+  },
+  "SvelteKit 构建缓存": {
+    "zh": "源码保留；下次构建或开发时自动重新生成，首次编译会变慢",
+    "en": "Source stays; regenerated on the next build or dev run, with slower first compilation",
+    "ja": "ソースは残り、次回のビルドや開発時に再生成されます（初回コンパイルは遅くなります）"
+  },
+  "Astro 构建缓存": {
+    "zh": "源码保留；下次构建或开发时重新生成，首次运行会变慢",
+    "en": "Source stays; regenerated on the next build or dev run, with a slower first run",
+    "ja": "ソースは残り、次回のビルドや開発時に再生成されます（初回は遅くなります）"
+  },
+  "Angular CLI 缓存": {
+    "zh": "源码保留；下次 ng build 或 ng serve 时重新生成，首次构建会变慢",
+    "en": "Source stays; regenerated on the next ng build or ng serve, with a slower first build",
+    "ja": "ソースは残り、次回の ng build や ng serve で再生成されます（初回ビルドは遅くなります）"
+  },
+  "Nuxt 3 / Nitro 输出目录": {
+    "zh": "源码保留；下次运行构建或部署命令时重新生成，需重新执行完整构建",
+    "en": "Source stays; regenerate by running the build or deploy command again, which performs a full build",
+    "ja": "ソースは残り、次回のビルドまたはデプロイコマンドで再生成されます（フルビルドが必要）"
+  },
+  "Vercel 本地构建缓存": {
+    "zh": "源码保留；下次运行 vercel 构建或开发命令时重新生成，首次会变慢",
+    "en": "Source stays; regenerated on the next vercel build or dev command, with a slower first run",
+    "ja": "ソースは残り、次回の vercel ビルドや開発コマンドで再生成されます（初回は遅くなります）"
+  },
+  "Python 虚拟环境，删除后需重新创建": {
+    "zh": "删除后该虚拟环境内的已安装包消失；需用原 Python 版本重新创建并安装依赖，耗时取决于依赖数量",
+    "en": "Installed packages inside the virtualenv are removed; recreate it with the same Python version and reinstall dependencies, taking time based on dependency count",
+    "ja": "仮想環境内のインストール済みパッケージは消えます。同じ Python バージョンで再作成し依存を再インストールしてください（所要時間は依存数次第）"
+  },
+  "Cargo 下载缓存（可重建）": {
+    "zh": "已下载的 crate 压缩包会被删除；下次 cargo 构建时重新下载，离线构建可能失败",
+    "en": "Downloaded crate archives are removed; the next cargo build re-downloads them and offline builds may fail",
+    "ja": "ダウンロード済みの crate アーカイブが消え、次回の cargo ビルドで再ダウンロードします（オフラインビルドは失敗する場合あり）"
+  },
+  "Cargo git 依赖 checkout（可重建）": {
+    "zh": "git 依赖的本地检出被删除；下次 cargo 构建时按 Cargo.lock 重新拉取，需要网络",
+    "en": "Local checkouts of git dependencies are removed; the next cargo build re-fetches them per Cargo.lock and needs network access",
+    "ja": "git 依存のローカルチェックアウトが消え、次回の cargo ビルド時に Cargo.lock に従って再取得します（ネットワークが必要）"
+  },
+  "Cargo registry 索引缓存（可重建）": {
+    "zh": "crate 索引缓存被删除；下次解析依赖时重新下载索引，首次 cargo 命令会变慢",
+    "en": "The crate registry index cache is removed; the next dependency resolution re-downloads it, slowing the first cargo command",
+    "ja": "crate レジストリのインデックスキャッシュが消え、次回の依存解決で再ダウンロードします（最初の cargo 実行は遅くなります）"
+  },
+  "Rust 工具链，删除后需 rustup 重新安装": {
+    "zh": "删除后对应 Rust 工具链不可用；需用 rustup 重新安装对应版本，耗时取决于网络，属于受保护项",
+    "en": "Removed Rust toolchains stop working; reinstall the needed toolchains with rustup, taking time based on network. This is a protected item",
+    "ja": "削除した Rust ツールチェーンは使えなくなります。rustup で必要なバージョンを再インストールしてください（ネットワーク次第）。保護対象項目です"
+  },
+  "pyenv 已安装 Python 版本，删除后需 pyenv install 恢复": {
+    "zh": "删除后对应 Python 版本不可用；需用 pyenv install 重新下载编译或安装，虚拟环境也需重建",
+    "en": "Removed Python versions become unavailable; reinstall them with pyenv install, and recreate virtualenvs that used them",
+    "ja": "削除した Python バージョンは使えなくなります。pyenv install で再インストールし、仮想環境も再作成が必要です"
+  },
+  "npm 全局缓存": {
+    "zh": "缓存的 npm 包会被删除；下次安装相同包时重新下载，离线安装可能失败",
+    "en": "Cached npm packages are removed; the next install re-downloads them and offline installs may fail",
+    "ja": "キャッシュされた npm パッケージが消え、次回のインストールで再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "Yarn 全局缓存": {
+    "zh": "缓存的 Yarn 包会被删除；下次安装时重新下载，离线安装可能失败",
+    "en": "Cached Yarn packages are removed; the next install re-downloads them and offline installs may fail",
+    "ja": "キャッシュされた Yarn パッケージが消え、次回のインストールで再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "Bun 用户目录安装缓存": {
+    "zh": "缓存的 Bun 包会被删除；下次 bun install 时重新下载，离线安装可能失败",
+    "en": "Cached Bun packages are removed; the next bun install re-downloads them and offline installs may fail",
+    "ja": "キャッシュされた Bun パッケージが消え、次回の bun install で再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "Gradle 全局缓存": {
+    "zh": "缓存的依赖与构建缓存被删除；下次 Gradle 构建时重新下载并重新计算，首次构建明显变慢",
+    "en": "Cached dependencies and build outputs are removed; the next Gradle build re-downloads and recalculates them, with a slower first build",
+    "ja": "依存関係とビルドキャッシュが消え、次回の Gradle ビルドで再ダウンロード・再計算します（初回ビルドは遅くなります）"
+  },
+  "Maven 本地仓库（删除后需重新下载依赖）": {
+    "zh": "本地 Maven 依赖仓库被删除；下次构建重新下载依赖，离线构建会失败",
+    "en": "Local Maven repository artifacts are removed; the next build re-downloads dependencies and offline builds fail",
+    "ja": "ローカル Maven リポジトリが消え、次回ビルドで依存を再ダウンロードします（オフラインビルドは失敗します）"
+  },
+  "uv 包管理器缓存": {
+    "zh": "缓存的 Python 包与索引会被删除；下次 uv 操作重新下载，离线安装可能失败",
+    "en": "Cached Python packages and indexes are removed; the next uv command re-downloads them and offline installs may fail",
+    "ja": "キャッシュされた Python パッケージとインデックスが消え、次回の uv 実行で再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "pip 全局缓存": {
+    "zh": "缓存的 wheel 与源码包会被删除；下次 pip install 重新下载，离线安装可能失败",
+    "en": "Cached wheels and source packages are removed; the next pip install re-downloads them and offline installs may fail",
+    "ja": "キャッシュされた wheel とソースパッケージが消え、次回の pip install で再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "NuGet 全局包缓存": {
+    "zh": "缓存的 NuGet 包会被删除；下次还原项目时重新下载，离线还原可能失败",
+    "en": "Cached NuGet packages are removed; the next restore re-downloads them and offline restore may fail",
+    "ja": "キャッシュされた NuGet パッケージが消え、次回の復元で再ダウンロードします（オフライン復元は失敗する場合あり）"
+  },
+  "Dart/Flutter pub 全局缓存": {
+    "zh": "缓存的 pub 包会被删除；下次 flutter pub get 时重新下载，离线构建可能失败",
+    "en": "Cached pub packages are removed; the next flutter pub get re-downloads them and offline builds may fail",
+    "ja": "キャッシュされた pub パッケージが消え、次回の flutter pub get で再ダウンロードします（オフラインビルドは失敗する場合あり）"
+  },
+  "VS Code Electron 缓存": {
+    "zh": "VS Code 渲染与资源缓存被删除；重启编辑器后自动重建，首次启动会稍慢",
+    "en": "VS Code renderer and resource caches are removed; rebuilt after restarting the editor, with a slightly slower first start",
+    "ja": "VS Code のレンダラーとリソースキャッシュが消え、エディタ再起動後に再構築されます（初回起動はやや遅くなります）"
+  },
+  "VS Code 版本缓存": {
+    "zh": "与当前版本对应的编译缓存被删除；重启 VS Code 后重新生成，首次启动会稍慢",
+    "en": "Compiled cache for the current version is removed; regenerated after restarting VS Code, with a slightly slower first start",
+    "ja": "現行バージョン向けのコンパイル済みキャッシュが消え、VS Code 再起動後に再生成されます（初回起動はやや遅くなります）"
+  },
+  "VS Code 扩展 VSIX 下载缓存": {
+    "zh": "扩展安装包的缓存副本被删除；已安装扩展不受影响，重装相同扩展时重新下载",
+    "en": "Cached VSIX copies are removed; installed extensions are unaffected, and reinstalling the same extension re-downloads it",
+    "ja": "拡張機能の VSIX キャッシュが消えますが、インストール済み拡張には影響せず、再インストール時に再ダウンロードします"
+  },
+  "Cursor 运行日志": {
+    "zh": "Cursor 运行日志被删除，不影响编辑器设置与项目；排障所需的历史日志无法找回",
+    "en": "Cursor runtime logs are removed; editor settings and projects are unaffected, but logs needed for troubleshooting are gone",
+    "ja": "Cursor の実行ログが消えます。エディタ設定やプロジェクトには影響しませんが、障害調査用の履歴ログは戻りません"
+  },
+  "Trae 运行日志": {
+    "zh": "Trae 运行日志被删除，不影响编辑器设置与项目；排障所需的历史日志无法找回",
+    "en": "Trae runtime logs are removed; editor settings and projects are unaffected, but historical troubleshooting logs are gone",
+    "ja": "Trae の実行ログが消えます。エディタ設定やプロジェクトには影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "Codex 活跃会话记录（JSONL），删除后无法恢复对话历史": {
+    "zh": "Codex 活跃会话记录被删除；对应对话历史无法在 Codex 中恢复，需重新建立会话",
+    "en": "Active Codex session JSONL files are removed; the matching conversation history cannot be restored in Codex and must be restarted",
+    "ja": "Codex のアクティブなセッション記録が消え、対応する会話履歴は Codex で復元できません（新しいセッションが必要）"
+  },
+  "Codex 归档会话记录，删除后无法恢复": {
+    "zh": "Codex 归档会话记录被删除；已归档的历史对话无法恢复，也无法再检索",
+    "en": "Archived Codex session records are removed; archived conversations cannot be restored or searched again",
+    "ja": "Codex のアーカイブ済みセッション記録が消え、過去の会話は復元も検索もできなくなります"
+  },
+  "Claude Code 项目会话目录（JSONL），删除后无法恢复对话历史": {
+    "zh": "Claude Code 项目会话记录被删除；claude --resume 无法恢复对应历史，需重新开始对话",
+    "en": "Claude Code project session JSONL files are removed; claude --resume cannot restore those conversations and they must start over",
+    "ja": "Claude Code のプロジェクトセッション記録が消え、claude --resume で履歴を復元できません（会話をやり直す必要があります）"
+  },
+  "Cursor Electron 缓存，可安全清理": {
+    "zh": "Cursor 的 Electron 渲染缓存被删除；重启后自动重建，不影响扩展与项目",
+    "en": "Cursor Electron renderer cache is removed; rebuilt after restart, without affecting extensions or projects",
+    "ja": "Cursor の Electron レンダラーキャッシュが消え、再起動後に再構築されます（拡張やプロジェクトには影響しません）"
+  },
+  "Cursor GPU 缓存，可安全清理": {
+    "zh": "Cursor 的 GPU 着色器缓存被删除；重启后自动重建，首次渲染稍慢",
+    "en": "Cursor GPU shader cache is removed; rebuilt after restart, with a slightly slower first render",
+    "ja": "Cursor の GPU シェーダーキャッシュが消え、再起動後に再構築されます（初回描画はやや遅くなります）"
+  },
+  "Cursor 代码缓存，可安全清理": {
+    "zh": "Cursor 的 V8 代码缓存被删除；重启后自动重建，首次启动稍慢",
+    "en": "Cursor V8 code cache is removed; rebuilt after restart, with a slightly slower first start",
+    "ja": "Cursor の V8 コードキャッシュが消え、再起動後に再構築されます（初回起動はやや遅くなります）"
+  },
+  "Cursor 扩展 VSIX 下载缓存": {
+    "zh": "Cursor 扩展安装包缓存被删除；已安装扩展不受影响，重装时重新下载",
+    "en": "Cached Cursor extension VSIX files are removed; installed extensions are unaffected and re-download on reinstall",
+    "ja": "Cursor の拡張 VSIX キャッシュが消えますが、インストール済み拡張には影響せず、再インストール時に再ダウンロードします"
+  },
+  "Windsurf Electron 缓存，可安全清理": {
+    "zh": "Windsurf 的 Electron 渲染缓存被删除；重启后自动重建，不影响项目与扩展",
+    "en": "Windsurf Electron renderer cache is removed; rebuilt after restart without affecting projects or extensions",
+    "ja": "Windsurf の Electron レンダラーキャッシュが消え、再起動後に再構築されます（プロジェクトや拡張には影響しません）"
+  },
+  "Windsurf GPU 缓存，可安全清理": {
+    "zh": "Windsurf 的 GPU 着色器缓存被删除；重启后自动重建，首次渲染稍慢",
+    "en": "Windsurf GPU shader cache is removed; rebuilt after restart, with a slightly slower first render",
+    "ja": "Windsurf の GPU シェーダーキャッシュが消え、再起動後に再構築されます（初回描画はやや遅くなります）"
+  },
+  "Windsurf 代码缓存，可安全清理": {
+    "zh": "Windsurf 的 V8 代码缓存被删除；重启后自动重建，首次启动稍慢",
+    "en": "Windsurf V8 code cache is removed; rebuilt after restart, with a slightly slower first start",
+    "ja": "Windsurf の V8 コードキャッシュが消え、再起動後に再構築されます（初回起動はやや遅くなります）"
+  },
+  "Windsurf 运行日志": {
+    "zh": "Windsurf 运行日志被删除，不影响项目与设置；排障所需的历史日志无法找回",
+    "en": "Windsurf runtime logs are removed; projects and settings are unaffected, but historical logs for troubleshooting are gone",
+    "ja": "Windsurf の実行ログが消えます。プロジェクトや設定には影響しませんが、障害調査用の履歴ログは戻りません"
+  },
+  "Cursor 项目聊天历史，删除后无法恢复": {
+    "zh": "Cursor 项目聊天历史被删除；对应项目的对话无法在 Cursor 中恢复，需重新开始",
+    "en": "Cursor project chat history is removed; conversations for those projects cannot be restored in Cursor and must restart",
+    "ja": "Cursor のプロジェクトチャット履歴が消え、該当プロジェクトの会話は Cursor で復元できません（やり直しが必要）"
+  },
+  "WorkBuddy / CodeBuddy 活跃会话数据": {
+    "zh": "WorkBuddy / CodeBuddy 活跃会话数据被删除；对应对话无法在应用中恢复，需新建会话",
+    "en": "Active WorkBuddy / CodeBuddy session data is removed; those conversations cannot be restored in the app and need new sessions",
+    "ja": "WorkBuddy / CodeBuddy のアクティブなセッションデータが消え、該当会話はアプリで復元できません（新規セッションが必要）"
+  },
+  "WorkBuddy / CodeBuddy 运行日志": {
+    "zh": "WorkBuddy / CodeBuddy 运行日志被删除，不影响会话数据；历史排障日志无法找回",
+    "en": "WorkBuddy / CodeBuddy runtime logs are removed; session data is unaffected, but historical troubleshooting logs are gone",
+    "ja": "WorkBuddy / CodeBuddy の実行ログが消えます。セッションデータには影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "WorkBuddy / CodeBuddy 执行追踪数据": {
+    "zh": "WorkBuddy / CodeBuddy 执行追踪记录被删除；不影响已保存会话，但历史执行详情无法查看",
+    "en": "WorkBuddy / CodeBuddy execution traces are removed; saved sessions stay, but historical execution details are no longer viewable",
+    "ja": "WorkBuddy / CodeBuddy の実行トレースが消えます。保存済みセッションは残りますが、過去の実行詳細は確認できなくなります"
+  },
+  "WorkBuddy / CodeBuddy 文件操作快照（/rewind 依赖）": {
+    "zh": "文件操作快照被删除；对应会话的 /rewind 回滚能力失效，无法撤销当时的文件改动",
+    "en": "File snapshots are removed; /rewind for those sessions stops working and earlier file changes can no longer be undone",
+    "ja": "ファイル操作スナップショットが消え、該当セッションの /rewind による巻き戻しができなくなります"
+  },
+  "WorkBuddy / CodeBuddy Bash 沙箱快照缓存": {
+    "zh": "Bash 沙箱快照缓存被删除；会话数据不受影响，后续需要时重新生成",
+    "en": "Bash sandbox snapshot cache is removed; session data is unaffected and snapshots regenerate when next needed",
+    "ja": "Bash サンドボックススナップショットのキャッシュが消えます。セッションデータには影響せず、必要時に再生成されます"
+  },
+  "Trae Electron 缓存，可安全清理": {
+    "zh": "Trae 的 Electron 渲染与资源缓存被删除；重启后自动重建，不影响项目与扩展",
+    "en": "Trae Electron renderer and resource caches are removed; rebuilt after restart without affecting projects or extensions",
+    "ja": "Trae の Electron レンダラーとリソースキャッシュが消え、再起動後に再構築されます（プロジェクトや拡張には影響しません）"
+  },
+  "Trae GPU 缓存，可安全清理": {
+    "zh": "Trae 的 GPU 着色器缓存被删除；重启后自动重建，首次渲染稍慢",
+    "en": "Trae GPU shader cache is removed; rebuilt after restart, with a slightly slower first render",
+    "ja": "Trae の GPU シェーダーキャッシュが消え、再起動後に再構築されます（初回描画はやや遅くなります）"
+  },
+  "Trae 代码缓存，可安全清理": {
+    "zh": "Trae 的 V8 代码缓存被删除；重启后自动重建，首次启动稍慢",
+    "en": "Trae V8 code cache is removed; rebuilt after restart, with a slightly slower first start",
+    "ja": "Trae の V8 コードキャッシュが消え、再起動後に再構築されます（初回起動はやや遅くなります）"
+  },
+  "Trae AI 对话快照，删除后无法回滚到对话前状态": {
+    "zh": "AI 对话快照被删除；无法再把对应会话的文件回滚到对话前状态",
+    "en": "AI conversation snapshots are removed; files can no longer be rolled back to their state before those conversations",
+    "ja": "AI 会話のスナップショットが消え、会話前の状態へファイルを巻き戻せなくなります"
+  },
+  "Trae 项目聊天历史，删除后无法恢复": {
+    "zh": "Trae 项目聊天历史被删除；对应项目的对话无法在 Trae 中恢复，需重新开始",
+    "en": "Trae project chat history is removed; conversations for those projects cannot be restored in Trae and must restart",
+    "ja": "Trae のプロジェクトチャット履歴が消え、該当プロジェクトの会話は Trae で復元できません（やり直しが必要）"
+  },
+  "Trae 全局聊天历史，删除后无法恢复": {
+    "zh": "Trae 全局聊天历史被删除；所有项目的对话记录无法在 Trae 中恢复",
+    "en": "Trae global chat history is removed; conversation records across all projects cannot be restored in Trae",
+    "ja": "Trae のグローバルチャット履歴が消え、全プロジェクトの会話記録は Trae で復元できません"
+  },
+  "TraeX CLI 活跃会话记录（JSONL），删除后无法恢复对话历史": {
+    "zh": "TraeX CLI 活跃会话记录被删除；对应命令行对话历史无法恢复，需重新开始",
+    "en": "Active TraeX CLI session JSONL files are removed; those command-line conversation histories cannot be restored",
+    "ja": "TraeX CLI のアクティブなセッション記録が消え、対応する会話履歴は復元できません（やり直しが必要）"
+  },
+  "TraeX CLI 归档会话记录，删除后无法恢复": {
+    "zh": "TraeX CLI 归档会话记录被删除；已归档的命令行对话无法恢复或检索",
+    "en": "Archived TraeX CLI session records are removed; archived command-line conversations cannot be restored or searched",
+    "ja": "TraeX CLI のアーカイブ済みセッション記録が消え、過去の会話は復元も検索もできなくなります"
+  },
+  "OpenCode 运行日志，可安全清理": {
+    "zh": "OpenCode 运行日志被删除，不影响会话与配置；排障所需的历史日志无法找回",
+    "en": "OpenCode runtime logs are removed; sessions and settings are unaffected, but historical troubleshooting logs are gone",
+    "ja": "OpenCode の実行ログが消えます。セッションや設定には影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "OpenCode 项目会话与消息数据，删除后无法恢复对话历史": {
+    "zh": "OpenCode 项目会话与消息被删除；对应项目对话历史无法在 OpenCode 中恢复",
+    "en": "OpenCode project sessions and messages are removed; conversation history for those projects cannot be restored in OpenCode",
+    "ja": "OpenCode のプロジェクトセッションとメッセージが消え、該当プロジェクトの会話履歴は OpenCode で復元できません"
+  },
+  "OpenCode 会话存储（JSON/SQLite），删除后无法恢复对话历史": {
+    "zh": "OpenCode 会话存储被删除；全部会话历史与元数据无法恢复，应用会重新初始化",
+    "en": "OpenCode session storage is removed; all conversation history and metadata cannot be restored, and the app reinitializes it",
+    "ja": "OpenCode のセッションストレージが消え、全会話履歴とメタデータは復元できません（アプリが再初期化します）"
+  },
+  "Docker 本地数据与容器存储，含命名卷等用户数据；仅作诊断，不提供删除，请改用 docker system prune 等官方命令": {
+    "zh": "本项仅作诊断，不提供删除；直接删除会丢失镜像、容器和命名卷数据，请用 docker system prune 等官方命令",
+    "en": "Diagnostic only, never deleted here; direct deletion destroys images, containers and named volume data. Use official commands such as docker system prune",
+    "ja": "診断専用でここからは削除しません。直接削除するとイメージ・コンテナ・名前付きボリュームのデータが失われるため、docker system prune などの公式コマンドを使ってください"
+  },
+  "Chrome 浏览器缓存，可安全清理": {
+    "zh": "Chrome 网页缓存被删除；书签、密码、Cookie 与历史保留，下次访问网站会重新下载资源",
+    "en": "Chrome page cache is removed; bookmarks, passwords, cookies and history stay, and sites re-download resources on the next visit",
+    "ja": "Chrome のページキャッシュが消えます。ブックマーク・パスワード・Cookie・履歴は残り、次回の閲覧時に再ダウンロードします"
+  },
+  "Edge 浏览器缓存，可安全清理": {
+    "zh": "Edge 网页缓存被删除；书签、密码、Cookie 与历史保留，下次访问网站会重新下载资源",
+    "en": "Edge page cache is removed; bookmarks, passwords, cookies and history stay, and sites re-download resources on the next visit",
+    "ja": "Edge のページキャッシュが消えます。ブックマーク・パスワード・Cookie・履歴は残り、次回の閲覧時に再ダウンロードします"
+  },
+  "GitHub Copilot CLI 会话记录": {
+    "zh": "GitHub Copilot CLI 会话记录被删除；对应对话历史无法在 Copilot CLI 中恢复，需重新开始",
+    "en": "GitHub Copilot CLI session records are removed; those conversation histories cannot be restored in Copilot CLI and must restart",
+    "ja": "GitHub Copilot CLI のセッション記録が消え、対応する会話履歴は復元できません（やり直しが必要）"
+  },
+  "GitHub Copilot CLI 日志缓存": {
+    "zh": "GitHub Copilot CLI 日志缓存被删除，不影响会话记录；历史排障日志无法找回",
+    "en": "GitHub Copilot CLI log cache is removed; session records are unaffected, but historical troubleshooting logs are gone",
+    "ja": "GitHub Copilot CLI のログキャッシュが消えます。セッション記録には影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "Claude Code 待办与会话任务记录（todos）": {
+    "zh": "Claude Code 待办与会话任务记录被删除；对应会话的任务列表与进度无法恢复",
+    "en": "Claude Code todo and session task records are removed; task lists and progress for those sessions cannot be restored",
+    "ja": "Claude Code の TODO とセッションタスク記録が消え、該当セッションのタスク一覧と進捗は復元できません"
+  },
+  "Claude Code shell 快照缓存": {
+    "zh": "Claude Code shell 快照缓存被删除；会话配置不受影响，需要时重新生成",
+    "en": "Claude Code shell snapshot cache is removed; session configuration is unaffected and snapshots regenerate when needed",
+    "ja": "Claude Code のシェルスナップショットキャッシュが消えます。セッション設定には影響せず、必要時に再生成されます"
+  },
+  "Claude Code 调试日志": {
+    "zh": "Claude Code 调试日志被删除，不影响会话与配置；历史排障日志无法找回",
+    "en": "Claude Code debug logs are removed; sessions and configuration are unaffected, but historical troubleshooting logs are gone",
+    "ja": "Claude Code のデバッグログが消えます。セッションや設定には影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "Gemini CLI 会话历史": {
+    "zh": "Gemini CLI 会话历史被删除；对应对话无法在 Gemini CLI 中恢复，需重新开始",
+    "en": "Gemini CLI session history is removed; those conversations cannot be restored in Gemini CLI and must restart",
+    "ja": "Gemini CLI のセッション履歴が消え、対応する会話は復元できません（やり直しが必要）"
+  },
+  "Gemini CLI 临时缓存": {
+    "zh": "Gemini CLI 临时缓存被删除；会话历史与配置不受影响，需要时重新生成",
+    "en": "Gemini CLI temporary cache is removed; session history and configuration are unaffected and regenerate when needed",
+    "ja": "Gemini CLI の一時キャッシュが消えます。セッション履歴や設定には影響せず、必要時に再生成されます"
+  },
+  "Cline 扩展会话与任务历史": {
+    "zh": "Cline 扩展会话与任务历史被删除；对应任务的对话与执行记录无法恢复",
+    "en": "Cline session and task history is removed; conversations and execution records for those tasks cannot be restored",
+    "ja": "Cline 拡張のセッションとタスク履歴が消え、該当タスクの会話や実行記録は復元できません"
+  },
+  "Roo Code 扩展会话与任务历史": {
+    "zh": "Roo Code 扩展会话与任务历史被删除；对应任务的对话与执行记录无法恢复",
+    "en": "Roo Code session and task history is removed; conversations and execution records for those tasks cannot be restored",
+    "ja": "Roo Code 拡張のセッションとタスク履歴が消え、該当タスクの会話や実行記録は復元できません"
+  },
+  "Amp 日志缓存": {
+    "zh": "Amp 日志缓存被删除；会话数据不受影响，历史排障日志无法找回",
+    "en": "Amp log cache is removed; session data is unaffected, but historical troubleshooting logs are gone",
+    "ja": "Amp のログキャッシュが消えます。セッションデータには影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "Augment 日志缓存": {
+    "zh": "Augment 日志缓存被删除；会话数据不受影响，历史排障日志无法找回",
+    "en": "Augment log cache is removed; session data is unaffected, but historical troubleshooting logs are gone",
+    "ja": "Augment のログキャッシュが消えます。セッションデータには影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "JetBrains AI Assistant 本地缓存": {
+    "zh": "JetBrains AI Assistant 本地缓存被删除；建议内容与本地上下文需重新生成，历史记录是否受影响未验证",
+    "en": "JetBrains AI Assistant local cache is removed; suggestions and local context must regenerate, and whether history is affected is not verified",
+    "ja": "JetBrains AI Assistant のローカルキャッシュが消え、提案やローカルコンテキストは再生成が必要です（履歴への影響は未検証）"
+  },
+  "Cursor 待办与任务记录（todos）": {
+    "zh": "Cursor 待办与任务记录被删除；对应会话的任务列表与进度无法恢复",
+    "en": "Cursor todo and task records are removed; task lists and progress for those sessions cannot be restored",
+    "ja": "Cursor の TODO とタスク記録が消え、該当セッションのタスク一覧と進捗は復元できません"
+  },
+  "Codex CLI 日志目录": {
+    "zh": "Codex CLI 日志目录被删除，不影响会话与配置；历史排障日志无法找回",
+    "en": "Codex CLI logs are removed; sessions and configuration are unaffected, but historical troubleshooting logs are gone",
+    "ja": "Codex CLI のログディレクトリが消えます。セッションや設定には影響しませんが、調査用の履歴ログは戻りません"
+  },
+  "Codex CLI 命令历史": {
+    "zh": "Codex CLI 命令历史被删除；无法再查看或调用此前记录的命令历史",
+    "en": "Codex CLI command history is removed; previously recorded commands can no longer be viewed or recalled",
+    "ja": "Codex CLI のコマンド履歴が消え、以前の履歴を確認・呼び出しできなくなります"
+  },
+  "Poetry 包缓存，删除后可从包仓库重新下载": {
+    "zh": "Poetry 缓存的包与元数据被删除；下次安装重新下载，离线安装可能失败",
+    "en": "Poetry cached packages and metadata are removed; the next install re-downloads them and offline installs may fail",
+    "ja": "Poetry のキャッシュ済みパッケージとメタデータが消え、次回インストール時に再ダウンロードします（オフラインインストールは失敗する場合あり）"
+  },
+  "Android NDK/JNI 编译缓存": {
+    "zh": "源码保留；下次 NDK/JNI 构建时重新编译生成，首次构建耗时增加",
+    "en": "Source stays; regenerated on the next NDK/JNI build, making the first build slower",
+    "ja": "ソースは残り、次回の NDK/JNI ビルドで再コンパイルされます（初回ビルドは遅くなります）"
+  },
+  "PHP 框架缓存目录，可重新生成": {
+    "zh": "框架缓存被删除；框架会在下次请求或运行时重新生成，首次访问可能稍慢",
+    "en": "Framework cache is removed; regenerated on the next request or run, with a slightly slower first access",
+    "ja": "フレームワークのキャッシュが消え、次回のリクエストや実行時に再生成されます（初回アクセスはやや遅くなります）"
+  },
+  "Python 项目构建输出目录": {
+    "zh": "源码保留；下次打包或构建时重新生成 dist/build，需重新执行完整构建",
+    "en": "Source stays; the next package or build regenerates dist/build with a full build",
+    "ja": "ソースは残り、次回のパッケージングやビルドで dist/build が再生成されます（フルビルドが必要）"
+  },
+  "前端历史依赖目录，可通过包管理器重新安装": {
+    "zh": "旧的 bower/jspm/web_modules 依赖目录被删除；需用对应包管理器重新安装，旧项目可能已无法拉取",
+    "en": "Legacy bower/jspm/web_modules dependencies are removed; reinstall with the matching package manager, and old projects may no longer resolve",
+    "ja": "旧式の bower/jspm/web_modules 依存ディレクトリが消えます。対応するパッケージマネージャーで再インストールが必要で、古いプロジェクトは取得できない場合があります"
+  },
+  "Safari 浏览器缓存（macOS），可安全清理": {
+    "zh": "Safari 网页缓存被删除；书签、密码、Cookie 与历史保留，下次访问网站会重新下载资源",
+    "en": "Safari page cache is removed; bookmarks, passwords, cookies and history stay, and sites re-download resources on the next visit",
+    "ja": "Safari のページキャッシュが消えます。ブックマーク・パスワード・Cookie・履歴は残り、次回の閲覧時に再ダウンロードします"
+  },
+  "Firefox 浏览器缓存，可安全清理": {
+    "zh": "Firefox 网页缓存被删除；书签、密码、Cookie 与历史保留，下次访问会重新下载资源",
+    "en": "Firefox page cache is removed; bookmarks, passwords, cookies and history stay, and sites re-download resources on the next visit",
+    "ja": "Firefox のページキャッシュが消えます。ブックマーク・パスワード・Cookie・履歴は残り、次回の閲覧時に再ダウンロードします"
+  }
+}

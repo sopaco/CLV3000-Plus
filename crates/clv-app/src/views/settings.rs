@@ -1,11 +1,12 @@
 use crate::app::state::AppStore;
 use crate::i18n::I18n;
 use crate::prelude::*;
-use crate::theme::{ThemePalette, appearance_is_dark, apply_theme, colors};
+use crate::theme::{ThemePalette, appearance_is_dark, apply_theme, colors, space};
 use clv_core::{
-    LanguagePreference, ThemePreference, diagnostics_dir, format_scan_paths, parse_custom_rules,
-    parse_scan_paths, resolve_theme, save_settings,
+    ExcludeScope, LanguagePreference, ThemePreference, diagnostics_dir, format_scan_paths,
+    normalize_excludes, parse_custom_rules, parse_scan_paths, resolve_theme, save_settings,
 };
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
@@ -48,7 +49,6 @@ pub struct SettingsView {
     active_tab: SettingsTab,
     scan_paths_input: Option<Entity<TextareaState>>,
     _scan_paths_subscription: Option<Subscription>,
-    exclude_paths_input: Option<Entity<TextareaState>>,
     custom_rules_input: Option<Entity<TextareaState>>,
     disabled_rules_input: Option<Entity<TextareaState>>,
     soft_delete_days_input: Option<Entity<InputState>>,
@@ -66,7 +66,6 @@ impl SettingsView {
             active_tab: SettingsTab::General,
             scan_paths_input: None,
             _scan_paths_subscription: None,
-            exclude_paths_input: None,
             custom_rules_input: None,
             disabled_rules_input: None,
             soft_delete_days_input: None,
@@ -108,7 +107,7 @@ impl SettingsView {
 /// Horizontal tab strip. Each tab carries a stable id so GPUI can reuse the
 /// element across renders without remounting the input entities below it.
 fn tab_strip(active: SettingsTab, i18n: &I18n, cx: &mut Context<SettingsView>) -> Div {
-    let mut row = h_flex().gap_1().flex_wrap();
+    let mut row = h_flex().gap(space::x1()).flex_wrap();
     for tab in SettingsTab::ALL {
         let selected = tab == active;
         let id = SharedString::from(format!("settings-tab-{tab:?}"));
@@ -181,24 +180,29 @@ fn ensure_number_input(
 
 /// Label + description + single-line numeric input in one compact row.
 fn number_setting_row(label: &'static str, desc: &'static str, input: &Entity<InputState>) -> Div {
-    div().w_full().flex().flex_col().gap_1().child(
+    div().w_full().flex().flex_col().gap(space::x1()).child(
         h_flex()
             .w_full()
             .justify_between()
             .items_center()
-            .gap_4()
+            .gap(space::x4())
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap(space::hairline())
                     .child(
                         div()
-                            .text_base()
+                            .text_size(crate::theme::font_body())
                             .text_color(colors::text_primary())
                             .child(label),
                     )
-                    .child(div().text_sm().text_color(colors::text_muted()).child(desc)),
+                    .child(
+                        div()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_muted())
+                            .child(desc),
+                    ),
             )
             .child(
                 div()
@@ -212,10 +216,10 @@ fn number_setting_row(label: &'static str, desc: &'static str, input: &Entity<In
 /// A card holding a translated title, description and a multi-line editor.
 fn textarea_card(title: &'static str, desc: &'static str, input: &Entity<TextareaState>) -> Div {
     ui::card()
-        .p_5()
+        .p(space::x5())
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(space::x3())
         .min_w_0()
         .child(
             div()
@@ -225,7 +229,7 @@ fn textarea_card(title: &'static str, desc: &'static str, input: &Entity<Textare
         )
         .child(
             div()
-                .text_base()
+                .text_size(crate::theme::font_body())
                 .text_color(colors::text_secondary())
                 .child(desc),
         )
@@ -246,7 +250,6 @@ impl Render for SettingsView {
         let paths_text = format_scan_paths(&settings.scan_paths);
         let scan_paths_input =
             self.ensure_scan_paths_input(window, cx, paths_text, i18n.scan_paths_placeholder());
-        let exclude_text = format_scan_paths(&settings.exclude_paths);
         let custom_rules_text = settings
             .custom_rules
             .iter()
@@ -256,14 +259,6 @@ impl Render for SettingsView {
         let disabled_rules_text = settings.disabled_rule_ids.join("\n");
         // Each call borrows disjoint fields of `self`, so the free helpers can
         // be chained without tripping the borrow checker.
-        let exclude_paths_input = ensure_textarea(
-            &mut self.exclude_paths_input,
-            &mut self._extra_subscriptions,
-            window,
-            cx,
-            exclude_text,
-            i18n.settings_exclude_paths_placeholder(),
-        );
         let custom_rules_input = ensure_textarea(
             &mut self.custom_rules_input,
             &mut self._extra_subscriptions,
@@ -324,13 +319,13 @@ impl Render for SettingsView {
             let store = store.clone();
             path_rows.push(
                 h_flex()
-                    .gap_2()
+                    .gap(space::x2())
                     .items_center()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(crate::theme::font_body())
                             .text_color(colors::text_secondary())
                             .truncate()
                             .child(path.display().to_string()),
@@ -361,6 +356,101 @@ impl Render for SettingsView {
             );
         }
 
+        // One flat row per excluded directory: the path, one toggle per scope,
+        // and a remove action. A scope chip that is off simply stops protecting
+        // that feature; with all three off `normalize_excludes` drops the row.
+        let scope_labels = [
+            (ExcludeScope::Cleanup, i18n.settings_exclude_scope_cleanup()),
+            (
+                ExcludeScope::LargeFiles,
+                i18n.settings_exclude_scope_large_files(),
+            ),
+            (
+                ExcludeScope::Analysis,
+                i18n.settings_exclude_scope_analysis(),
+            ),
+        ];
+        let mut exclude_rows: Vec<Div> = Vec::new();
+        for (index, entry) in settings.exclude_paths.iter().enumerate() {
+            let mut chips = h_flex().gap(space::x1()).flex_shrink_0();
+            for (scope, label) in scope_labels {
+                let store = store.clone();
+                let active = entry.covers(scope);
+                let pill = ui::ghost_pill(
+                    SharedString::from(format!("exclude-{index}-{scope:?}")),
+                    label,
+                    active,
+                    cx,
+                );
+                // An off chip would otherwise be bare text and read as a static
+                // label rather than a switch. Only this row adds the hairline;
+                // `ghost_pill` is shared and must keep its chrome-free look
+                // everywhere else.
+                let pill = if active {
+                    pill
+                } else {
+                    pill.border_1().border_color(colors::border())
+                };
+                chips = chips.child(pill.on_click(cx.listener({
+                    let store = store.clone();
+                    move |_view, _, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.update_settings(
+                                |settings| {
+                                    if let Some(entry) = settings.exclude_paths.get_mut(index) {
+                                        entry.toggle(scope);
+                                    }
+                                    settings.exclude_paths = normalize_excludes(std::mem::take(
+                                        &mut settings.exclude_paths,
+                                    ));
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                })));
+            }
+            let store_for_remove = store.clone();
+            exclude_rows.push(
+                h_flex()
+                    .py(space::x2())
+                    .gap(space::x3())
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(colors::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::theme::font_body())
+                            .text_color(colors::text_secondary())
+                            .child(entry.path.display().to_string()),
+                    )
+                    .child(chips)
+                    .child(
+                        ui::danger_row(
+                            SharedString::from(format!("exclude-remove-{index}")),
+                            i18n.settings_exclude_remove(),
+                        )
+                        .on_click(cx.listener(move |_view, _, _, cx| {
+                            store_for_remove.update(cx, |s, cx| {
+                                s.update_settings(
+                                    |settings| {
+                                        if index < settings.exclude_paths.len() {
+                                            settings.exclude_paths.remove(index);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            });
+                        })),
+                    ),
+            );
+        }
+
         div()
             .size_full()
             .flex()
@@ -368,14 +458,11 @@ impl Render for SettingsView {
             .min_h_0()
             .child(ui::scroll_y(
                 div()
-                    .p_6()
+                    .p(space::x6())
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .child(ui::page_header(
-                        i18n.settings_title(),
-                        i18n.settings_subtitle(),
-                    ))
+                    .gap(space::x5())
+                    .child(ui::page_header(i18n.settings_title(), None::<SharedString>))
                     .child(tab_strip(self.active_tab, &i18n, cx))
                     .when(self.active_tab == SettingsTab::General, |this| {
                         this.child(theme_selector(
@@ -495,10 +582,10 @@ impl Render for SettingsView {
                     .when(self.active_tab == SettingsTab::Scan, |this| {
                         this.child(
                             ui::card()
-                                .p_5()
+                                .p(space::x5())
                                 .flex()
                                 .flex_col()
-                                .gap_3()
+                                .gap(space::x3())
                                 .min_w_0()
                                 .child(
                                     div()
@@ -508,7 +595,7 @@ impl Render for SettingsView {
                                 )
                                 .child(
                                     div()
-                                        .text_base()
+                                        .text_size(crate::theme::font_body())
                                         .text_color(colors::text_secondary())
                                         .child(i18n.scan_paths_desc()),
                                 )
@@ -522,7 +609,7 @@ impl Render for SettingsView {
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .gap(space::x2())
                                         .flex_wrap()
                                         .child(ui::std_button(
                                             Button::new("save-scan-paths")
@@ -563,10 +650,9 @@ impl Render for SettingsView {
                                                 }),
                                         ))
                                         .child(
-                                            ui::std_button(
-                                                Button::new("clear-scan-paths")
-                                                    .label(i18n.settings_scan_paths_clear())
-                                                    .danger(),
+                                            ui::danger_button(
+                                                "clear-scan-paths",
+                                                i18n.settings_scan_paths_clear(),
                                             )
                                             .on_click(
                                                 cx.listener({
@@ -592,6 +678,9 @@ impl Render for SettingsView {
                                                                     .child(body)
                                                                     .button_props(
                                                                         DialogButtonProps::default(
+                                                                        )
+                                                                        .ok_variant(
+                                                                            ButtonVariant::Danger,
                                                                         )
                                                                         .ok_text(ok_text)
                                                                         .cancel_text(cancel_text)
@@ -630,7 +719,7 @@ impl Render for SettingsView {
                                         )
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_size(crate::theme::font_body())
                                                 .text_color(colors::text_muted())
                                                 .child(i18n.scan_paths_hint()),
                                         ),
@@ -643,7 +732,7 @@ impl Render for SettingsView {
                                 .when(settings.scan_paths.is_empty(), |card: Div| {
                                     card.child(
                                         div()
-                                            .text_sm()
+                                            .text_size(crate::theme::font_body())
                                             .text_color(colors::text_muted())
                                             .child(i18n.settings_scan_paths_empty_hint()),
                                     )
@@ -651,11 +740,49 @@ impl Render for SettingsView {
                         )
                     })
                     .when(self.active_tab == SettingsTab::Rules, |this| {
-                        this.child(textarea_card(
-                            i18n.settings_exclude_paths_title(),
-                            i18n.settings_exclude_paths_desc(),
-                            &exclude_paths_input,
-                        ))
+                        this.child(
+                            ui::card()
+                                .p(space::x5())
+                                .flex()
+                                .flex_col()
+                                .gap(space::x3())
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(i18n.settings_exclude_paths_title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::font_body())
+                                        .text_color(colors::text_secondary())
+                                        .child(i18n.settings_exclude_paths_desc()),
+                                )
+                                .children(exclude_rows)
+                                .when(settings.exclude_paths.is_empty(), |card: Div| {
+                                    card.child(
+                                        div()
+                                            .text_size(crate::theme::font_body())
+                                            .text_color(colors::text_muted())
+                                            .child(i18n.settings_exclude_empty_hint()),
+                                    )
+                                })
+                                .child(
+                                    h_flex().gap(space::x2()).flex_wrap().child(ui::std_button(
+                                        Button::new("settings-exclude-add")
+                                            .label(i18n.settings_exclude_add())
+                                            .on_click({
+                                                let store = store.clone();
+                                                move |_, _, cx| {
+                                                    store.update(cx, |s, cx| {
+                                                        s.pick_exclude_folders(cx);
+                                                    });
+                                                }
+                                            }),
+                                    )),
+                                ),
+                        )
                         .child(textarea_card(
                             i18n.settings_custom_rules_title(),
                             i18n.settings_custom_rules_desc(),
@@ -670,10 +797,10 @@ impl Render for SettingsView {
                     .when(self.active_tab == SettingsTab::Advanced, |this| {
                         this.child(
                             ui::card()
-                                .p_5()
+                                .p(space::x5())
                                 .flex()
                                 .flex_col()
-                                .gap_3()
+                                .gap(space::x3())
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -702,7 +829,7 @@ impl Render for SettingsView {
                                         }),
                                 ))
                                 // The Windows Installer cache does not exist on
-                                // other platforms.
+                                // other platforms, so the row is Windows-only.
                                 .when(cfg!(target_os = "windows"), |this| {
                                     this.child(ui::setting_row_inline(
                                         i18n.settings_installer_cache_label(),
@@ -726,24 +853,6 @@ impl Render for SettingsView {
                                             }),
                                     ))
                                 })
-                                .child(ui::setting_row_inline(
-                                    i18n.settings_dry_run_label(),
-                                    i18n.settings_dry_run_desc(),
-                                    Switch::new("dry-run")
-                                        .checked(settings.dry_run)
-                                        .cursor_pointer()
-                                        .on_click({
-                                            let store = store.clone();
-                                            move |checked, _, cx| {
-                                                store.update(cx, |s, cx| {
-                                                    s.update_settings(
-                                                        |settings| settings.dry_run = *checked,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        }),
-                                ))
                                 .child(number_setting_row(
                                     i18n.settings_soft_delete_days_label(),
                                     i18n.settings_soft_delete_days_desc(),
@@ -772,7 +881,7 @@ impl Render for SettingsView {
                         )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::x2())
                                 .flex_wrap()
                                 .child(
                                     ui::std_button(
@@ -782,7 +891,6 @@ impl Render for SettingsView {
                                     )
                                     .on_click({
                                         let store = store.clone();
-                                        let exclude = exclude_paths_input.clone();
                                         let custom = custom_rules_input.clone();
                                         let disabled = disabled_rules_input.clone();
                                         let days = soft_delete_days_input.clone();
@@ -791,7 +899,6 @@ impl Render for SettingsView {
                                         let large_threshold = large_file_threshold_input.clone();
                                         let large_count = large_file_max_count_input.clone();
                                         move |_, _, cx| {
-                                            let exclude_text = exclude.read(cx).value().to_string();
                                             let custom_text = custom.read(cx).value().to_string();
                                             let disabled_text =
                                                 disabled.read(cx).value().to_string();
@@ -803,7 +910,6 @@ impl Render for SettingsView {
                                             let large_count_text =
                                                 large_count.read(cx).value().to_string();
 
-                                            let exclude_paths = parse_scan_paths(&exclude_text);
                                             let custom_rules = parse_custom_rules(&custom_text);
                                             let disabled_rule_ids: Vec<String> = disabled_text
                                                 .lines()
@@ -852,7 +958,6 @@ impl Render for SettingsView {
                                             store.update(cx, |s, cx| {
                                                 s.update_settings(
                                                     |settings| {
-                                                        settings.exclude_paths = exclude_paths;
                                                         settings.custom_rules = custom_rules;
                                                         settings.disabled_rule_ids =
                                                             disabled_rule_ids;
@@ -924,31 +1029,7 @@ impl Render for SettingsView {
                         )
                     })
                     .when(self.active_tab == SettingsTab::About, |this| {
-                        this.child(
-                            ui::card()
-                                .p_5()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors::text_primary())
-                                        .child(i18n.supported_stacks_title()),
-                                )
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .text_color(colors::text_secondary())
-                                        .child(i18n.supported_stacks_list()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(colors::text_muted())
-                                .child(i18n.app_version()),
-                        )
+                        this.child(crate::views::about::about_page(&i18n, window, cx))
                     }),
             ))
     }
@@ -971,27 +1052,16 @@ fn theme_selector(
     ];
 
     ui::card()
-        .p_5()
+        .p(space::x5())
         .flex()
         .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::text_primary())
-                .child(i18n.theme_section_title()),
-        )
-        .child(
-            div()
-                .text_base()
-                .text_color(colors::text_secondary())
-                .child(i18n.theme_section_desc()),
-        )
+        .gap(space::x3())
+        .child(ui::section_title(i18n.theme_section_title()))
         .child(
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap(space::x2())
                 .children(THEMES.into_iter().map(|theme| {
                     // The focus handle has to be created here, where `cx` is still
                     // mutable; `theme_option` only needs the resolved handle.
@@ -1021,19 +1091,13 @@ fn theme_option(
     cx: &App,
 ) -> Stateful<Div> {
     let id = theme_id(theme);
-    // "跟随系统"卡片的色板与说明要反映当前解析到的皮肤，让用户预览实际效果。
+    // No taglines: a theme is a colour, not a marketing claim. The only state
+    // text is the resolved skin when following the system, plus the check mark.
     let system_dark = appearance_is_dark(cx.window_appearance());
     let swatch_skin = resolve_theme(theme, system_dark);
     let swatches = ThemePalette::for_preference(swatch_skin).preview_swatches();
-    let desc: String = if theme == ThemePreference::System {
-        format!(
-            "{} · {}",
-            i18n.theme_system_desc(),
-            i18n.theme_system_effective(i18n.theme_label(swatch_skin)),
-        )
-    } else {
-        i18n.theme_desc(theme).to_string()
-    };
+    let state: Option<String> = (theme == ThemePreference::System)
+        .then(|| i18n.theme_system_effective(i18n.theme_label(swatch_skin)));
     let border = if active {
         colors::accent_blue()
     } else {
@@ -1049,10 +1113,13 @@ fn theme_option(
 
     div()
         .id(id)
-        .flex_1()
-        .min_w(px(280.))
-        .p_3()
-        .rounded(px(6.))
+        // Fixed tile width: six themes fit on one row on a wide window
+        // (6×240 + gaps) and wrap 3+3 when narrow. `flex_1` made the sixth tile
+        // wrap alone, and a narrower tile truncated "当前：Fluent 蓝".
+        .w(px(240.))
+        .flex_shrink_0()
+        .p(space::x3())
+        .rounded(crate::theme::corner_control())
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -1072,38 +1139,46 @@ fn theme_option(
         })
         .child(
             h_flex()
-                .gap_3()
+                .gap(space::x2())
                 .items_center()
-                .child(h_flex().gap_1().children(swatches.into_iter().map(|hex| {
-                    div()
-                        .size(px(18.))
-                        .rounded(px(4.))
-                        .bg(colors::from_hex(hex))
-                })))
                 .child(
-                    div()
+                    h_flex()
+                        .gap(space::x1())
+                        .children(swatches.into_iter().map(|hex| {
+                            div()
+                                .size(px(16.))
+                                .rounded(crate::theme::corner_sm())
+                                .bg(colors::from_hex(hex))
+                        })),
+                )
+                .child(
+                    v_flex()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
                         .child(
                             div()
+                                .truncate()
+                                .text_size(crate::theme::font_body())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors::text_primary())
                                 .child(i18n.theme_label(theme)),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(colors::text_secondary())
-                                .child(desc),
-                        ),
+                        // "当前：Fluent 蓝" gets its own line: side by side with
+                        // the name it truncated to "当前：Fluent…".
+                        .when_some(state, |col, state| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_size(crate::theme::font_meta())
+                                    .text_color(colors::text_muted())
+                                    .child(state),
+                            )
+                        }),
                 )
                 .when(active, |this| {
                     this.child(
                         Icon::new(IconName::Check)
-                            .with_size(px(18.))
+                            .with_size(px(16.))
                             .text_color(colors::accent_blue()),
                     )
                 }),
@@ -1117,25 +1192,14 @@ fn language_selector(
     cx: &App,
 ) -> Div {
     ui::card()
-        .p_5()
+        .p(space::x5())
         .flex()
         .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::text_primary())
-                .child(i18n.language_section_title()),
-        )
-        .child(
-            div()
-                .text_base()
-                .text_color(colors::text_secondary())
-                .child(i18n.language_section_desc()),
-        )
+        .gap(space::x3())
+        .child(ui::section_title(i18n.language_section_title()))
         .child(
             h_flex()
-                .gap_2()
+                .gap(space::x2())
                 .flex_wrap()
                 .child(language_pill(
                     "lang-system",

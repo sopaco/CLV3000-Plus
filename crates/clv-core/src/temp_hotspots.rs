@@ -16,7 +16,9 @@
 use crate::category::CleanupCategory;
 use crate::messages::RuleDescription;
 use crate::models::{RiskLevel, ScanItem, TechStack};
-use crate::scanner::{MIN_SCAN_ITEM_BYTES, dir_size, is_symlink_or_unreadable, latest_change_bounded};
+use crate::scanner::{
+    MIN_SCAN_ITEM_BYTES, dir_size, is_symlink_or_unreadable, latest_change_bounded,
+};
 use chrono::{DateTime, Utc};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,8 +36,12 @@ const CHANGE_ENTRIES: usize = 2_000;
 /// `temp-*` folder must not be re-labelled as test output.
 fn is_archive_test_residue(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let archive_word = ["archive", "extract", "unzip", "zip"].iter().any(|w| lower.contains(w));
-    let test_word = ["test", "progress", "fixture"].iter().any(|w| lower.contains(w));
+    let archive_word = ["archive", "extract", "unzip", "zip"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let test_word = ["test", "progress", "fixture"]
+        .iter()
+        .any(|w| lower.contains(w));
     archive_word && test_word
 }
 

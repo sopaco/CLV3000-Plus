@@ -67,6 +67,11 @@ pub enum CleanupCategory {
     /// deleted: `CleanupExecutor::validate_item` refuses this category even
     /// in Expert Mode, and `ScanReport` excludes them from reclaimable totals.
     SystemAdvisor,
+    /// Space-analysis page: a folder the user picked from the drill-down list.
+    /// Deleted through the same `CleanupExecutor` + per-volume recovery area as
+    /// every other cleanup, so "restorable" still holds. Never part of the
+    /// rule-driven scan report.
+    AnalysisItem,
 }
 
 impl CleanupCategory {
@@ -74,12 +79,16 @@ impl CleanupCategory {
         match self {
             Self::AgentCache | Self::AgentSession => CleanupBucket::AiGenerated,
             Self::GlobalCache | Self::SystemTemp => CleanupBucket::SharedToolCache,
-            Self::SystemAppCache | Self::BrowserCache | Self::ExpensiveCache | Self::SystemAdvisor => {
-                CleanupBucket::SystemCache
-            }
+            Self::SystemAppCache
+            | Self::BrowserCache
+            | Self::ExpensiveCache
+            | Self::SystemAdvisor => CleanupBucket::SystemCache,
             // Orphan residue is a first-class Clean-page bucket; the apps
             // view keeps its own AppEntry report untouched.
             Self::OrphanResidue => CleanupBucket::OrphanResidue,
+            // Space-analysis deletions are audited under their own bucket so
+            // the history never files a user-picked folder under "build cache".
+            Self::AnalysisItem => CleanupBucket::Analysis,
             // Windows Installer cache: its own bucket because the evidence
             // (product/patch records) and the review story differ from
             // ordinary system caches.

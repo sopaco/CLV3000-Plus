@@ -1,5 +1,5 @@
 use crate::category::CleanupCategory;
-use crate::installer_cache::InstallerCacheSummary;
+use crate::installer_cache::{InstallerCacheSkipReason, InstallerCacheSummary};
 use crate::messages::{AgentReasonPart, RuleDescription};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,9 @@ pub enum CleanupBucket {
     /// `.msi` / `.msp` 文件。独占一个过滤器，因为证据链（产品/补丁记录）与
     /// 普通系统缓存不同。
     InstallerCache,
+    /// 空间分析页删除的目录。独立分桶：这些目录不是规则识别的缓存，
+    /// 历史里必须如实标成「用户从空间分析中清理」。
+    Analysis,
 }
 
 pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
@@ -73,6 +76,7 @@ pub fn item_cleanup_bucket(item: &ScanItem) -> CleanupBucket {
             | CleanupCategory::OrphanResidue
             | CleanupCategory::InstallerCache
             | CleanupCategory::SystemAdvisor
+            | CleanupCategory::AnalysisItem
     ) {
         return item.category.cleanup_bucket();
     }
@@ -160,6 +164,11 @@ pub struct ScanError {
     pub raw_os_error: Option<i32>,
 }
 
+/// Upper bound on the recorded `ScanReport::errors` list. Past this the scan
+/// keeps going but stops recording, so every per-kind count derived from the
+/// list is a lower bound (`ScanCoverage::errors_capped`).
+pub const MAX_SCAN_ERRORS: usize = 200;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanReport {
     pub items: Vec<ScanItem>,
@@ -180,6 +189,17 @@ pub struct ScanReport {
     /// Skipped paths and the reason they were skipped (capped by the scanner).
     #[serde(default)]
     pub errors: Vec<ScanError>,
+    /// Paths skipped because they matched a user exclusion. Counted during the
+    /// scan (`ScanContext`) and persisted so a reloaded report can still say
+    /// "this is why the number looks small".
+    #[serde(default)]
+    pub excluded_hits: usize,
+    /// The large-file threshold (MB) that actually produced `large_files`.
+    /// Stored rather than read back from the settings: the user can change the
+    /// threshold after a scan, and the page must not then label a 5 MB list with
+    /// "> 100 MB". `None` on reports written before this field existed.
+    #[serde(default)]
+    pub large_file_threshold_mb: Option<u64>,
     /// Windows Installer cache outcome: how much was offered, how much was
     /// deliberately left alone, and why the source was skipped when it was.
     #[serde(default)]
@@ -187,6 +207,37 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
+    /// What this scan did **not** look at, aggregated from the recorded error
+    /// reasons and the completion flags.
+    ///
+    /// Derived on purpose: every input already has a `#[serde(default)]`, so an
+    /// older `last_scan.json` gets an honest (if sparse) coverage summary
+    /// instead of failing to load. Per-kind counts are lower bounds once the
+    /// error list hits [`MAX_SCAN_ERRORS`] (`ScanCoverage::errors_capped`).
+    pub fn coverage(&self) -> ScanCoverage {
+        let mut coverage = ScanCoverage {
+            excluded: self.excluded_hits,
+            errors_capped: self.errors.len() >= MAX_SCAN_ERRORS,
+            installer_cache_skipped: self.installer_cache.skipped,
+            budget_exceeded: self.budget_exceeded,
+            sizes_truncated: self.sizes_truncated,
+            cancelled: self.cancelled,
+            ..Default::default()
+        };
+        for error in &self.errors {
+            match error.kind.as_str() {
+                // `inaccessible` is recorded before descending, so it is the
+                // only kind that reliably means "permission denied".
+                "inaccessible" => coverage.permission_denied += 1,
+                "walkdir" | "read_dir" | "read_dir_entry" | "file_type" | "metadata" => {
+                    coverage.read_errors += 1
+                }
+                _ => coverage.other_errors += 1,
+            }
+        }
+        coverage
+    }
+
     pub fn total_reclaimable(&self) -> u64 {
         self.items
             .iter()
@@ -230,6 +281,48 @@ impl ScanReport {
             .iter()
             .filter(|i| i.risk == RiskLevel::Caution)
             .count()
+    }
+}
+
+/// Aggregated "what the scan skipped" summary derived from [`ScanReport`].
+///
+/// Kept free of UI copy: the app layer turns these counters into one sentence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanCoverage {
+    /// Paths refused for permission reasons (`ScanError.kind == "inaccessible"`).
+    pub permission_denied: usize,
+    /// Walk errors: unreadable directories, entries and metadata.
+    pub read_errors: usize,
+    /// Error kinds this crate does not classify yet.
+    pub other_errors: usize,
+    /// True when the error list hit [`MAX_SCAN_ERRORS`]: all counts are lower
+    /// bounds and the UI must say "at least".
+    pub errors_capped: bool,
+    /// Paths the user excluded, skipped by the scanner.
+    pub excluded: usize,
+    /// Why the installer-cache source contributed nothing, when it didn't.
+    pub installer_cache_skipped: Option<InstallerCacheSkipReason>,
+    pub budget_exceeded: bool,
+    pub sizes_truncated: bool,
+    pub cancelled: bool,
+}
+
+impl ScanCoverage {
+    /// Recorded errors only (exclusions are a user decision, not a failure).
+    pub fn recorded_errors(&self) -> usize {
+        self.permission_denied + self.read_errors + self.other_errors
+    }
+
+    /// True when something actually went wrong or the report is deliberately
+    /// partial: recorded errors, a hit time budget, truncated sizes or a
+    /// cancelled scan.
+    ///
+    /// User-declared exclusions alone do not qualify — they are a choice, not a
+    /// gap — but they are still reported whenever this is true. A skipped
+    /// installer cache is likewise left to its own banner so the same news is
+    /// not printed twice.
+    pub fn has_omissions(&self) -> bool {
+        self.recorded_errors() > 0 || self.budget_exceeded || self.sizes_truncated || self.cancelled
     }
 }
 
@@ -282,6 +375,64 @@ mod tests {
         let report: ScanReport = serde_json::from_str(json).unwrap();
         assert!(!report.budget_exceeded);
         assert!(report.errors.is_empty());
+        assert_eq!(report.excluded_hits, 0);
+        assert!(!report.coverage().has_omissions());
+    }
+
+    #[test]
+    fn coverage_groups_errors_and_flags_the_cap() {
+        let error = |kind: &str| ScanError {
+            path: PathBuf::from("/tmp/x"),
+            kind: kind.to_string(),
+            raw_os_error: None,
+        };
+        let report = ScanReport {
+            errors: vec![
+                error("inaccessible"),
+                error("inaccessible"),
+                error("read_dir"),
+                error("walkdir"),
+                error("metadata"),
+                error("collector"),
+            ],
+            excluded_hits: 3,
+            sizes_truncated: true,
+            ..Default::default()
+        };
+        let coverage = report.coverage();
+        assert_eq!(coverage.permission_denied, 2);
+        assert_eq!(coverage.read_errors, 3);
+        assert_eq!(coverage.other_errors, 1);
+        assert_eq!(coverage.recorded_errors(), 6);
+        assert_eq!(coverage.excluded, 3);
+        assert!(coverage.sizes_truncated);
+        assert!(!coverage.errors_capped);
+        assert!(coverage.has_omissions());
+    }
+
+    #[test]
+    fn coverage_marks_counts_as_lower_bounds_at_the_error_cap() {
+        let report = ScanReport {
+            errors: (0..MAX_SCAN_ERRORS)
+                .map(|_| ScanError {
+                    path: PathBuf::from("/tmp/x"),
+                    kind: "inaccessible".to_string(),
+                    raw_os_error: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let coverage = report.coverage();
+        assert!(coverage.errors_capped);
+        assert_eq!(coverage.permission_denied, MAX_SCAN_ERRORS);
+    }
+
+    #[test]
+    fn empty_coverage_reports_nothing_to_explain() {
+        let coverage = ScanReport::default().coverage();
+        assert!(!coverage.has_omissions());
+        assert_eq!(coverage.recorded_errors(), 0);
+        assert_eq!(coverage.installer_cache_skipped, None);
     }
 
     #[test]

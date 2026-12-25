@@ -1,10 +1,11 @@
 use crate::app::state::{AppPage, AppStore};
 use crate::i18n::{self, I18n};
 use crate::prelude::*;
-use crate::theme::colors;
+use crate::theme::{colors, space};
 use crate::ui::SearchInput;
 use clv_core::format_bytes;
 use clv_platform::{ProcessEnumerator, ProcessInfo, ProcessSort};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{ScrollStrategy, Subscription, UniformListScrollHandle};
@@ -12,7 +13,12 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PROCESS_ROW_H: f32 = 52.;
+/// Process rows use the shared list-row height so a row is the same height on
+/// every page (the table used to be 52px, 4px shorter than the analysis list).
+fn process_row_height() -> gpui_kit::Pixels {
+    crate::theme::control::row_height()
+}
+
 const DEFAULT_MAX_PROCESSES: usize = 50;
 const SEARCH_MAX_PROCESSES: usize = 200;
 
@@ -274,7 +280,7 @@ impl ProcessView {
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(proc) = processes.get(ix) else {
-            return div().h(px(PROCESS_ROW_H));
+            return div().h(process_row_height());
         };
 
         let pid = proc.pid;
@@ -284,11 +290,18 @@ impl ProcessView {
         let cat = i18n::process_category_label(lang, &proc.category);
         let kill_id = eid(format!("kill-{pid}"));
 
-        ui::soft_card().h(px(PROCESS_ROW_H)).px_4().child(
+        // Flat table row, not a card: same baseline as the analysis / cleanup /
+        // large-file lists (hairline underneath, page showing through). A card
+        // per row turned a 12-row table into 12 stacked tiles.
+        let mut row = ui::list_row().h(process_row_height()).px(space::x4());
+        if self.selected.contains(&pid) {
+            row = ui::row_selected(row);
+        }
+        row.child(
             h_flex()
                 .size_full()
                 .items_center()
-                .gap_4()
+                .gap(space::x4())
                 .child(
                     div()
                         .w(px(28.))
@@ -316,45 +329,45 @@ impl ProcessView {
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_4()
+                        .gap(space::x4())
                         .items_center()
                         .child(cell(pid.to_string(), px(60.), colors::text_muted()))
                         .child(name_cell(name.clone(), colors::text_primary()))
-                        .child(cell(cpu, px(80.), colors::accent_blue()))
+                        .child(cell(cpu, px(80.), colors::text_primary()))
                         .child(cell(mem, px(100.), colors::text_secondary()))
                         .child(cell(cat.to_string(), px(80.), colors::text_muted())),
                 )
                 .child(
-                    ui::std_button(Button::new(kill_id).danger().label(i18n.kill_process()))
-                        .on_click(cx.listener({
+                    ui::danger_row(kill_id, i18n.kill_process()).on_click(cx.listener({
+                        let store = store.clone();
+                        let proc_name = name.clone();
+                        move |this, _, window, cx| {
+                            let i18n = this.store.read(cx).i18n();
                             let store = store.clone();
-                            let proc_name = name.clone();
-                            move |this, _, window, cx| {
-                                let i18n = this.store.read(cx).i18n();
-                                let store = store.clone();
-                                let proc_name = proc_name.clone();
-                                window.open_alert_dialog(cx, move |alert, _, _| {
-                                    alert
-                                        .title(i18n.confirm_kill_title())
-                                        .child(i18n.confirm_kill_body(&proc_name, pid))
-                                        .button_props(
-                                            DialogButtonProps::default()
-                                                .ok_text(i18n.dialog_ok())
-                                                .cancel_text(i18n.dialog_cancel())
-                                                .show_cancel(true),
-                                        )
-                                        .on_ok({
-                                            let store = store.clone();
-                                            move |_, _, cx| {
-                                                store.update(cx, |s, cx| {
-                                                    s.kill_process_pid(pid, cx);
-                                                });
-                                                true
-                                            }
-                                        })
-                                });
-                            }
-                        })),
+                            let proc_name = proc_name.clone();
+                            window.open_alert_dialog(cx, move |alert, _, _| {
+                                alert
+                                    .title(i18n.confirm_kill_title())
+                                    .child(i18n.confirm_kill_body(&proc_name, pid))
+                                    .button_props(
+                                        DialogButtonProps::default()
+                                            .ok_variant(ButtonVariant::Danger)
+                                            .ok_text(i18n.confirm_end_process_ok())
+                                            .cancel_text(i18n.dialog_cancel())
+                                            .show_cancel(true),
+                                    )
+                                    .on_ok({
+                                        let store = store.clone();
+                                        move |_, _, cx| {
+                                            store.update(cx, |s, cx| {
+                                                s.kill_process_pid(pid, cx);
+                                            });
+                                            true
+                                        }
+                                    })
+                            });
+                        }
+                    })),
                 ),
         )
     }
@@ -383,65 +396,70 @@ impl Render for ProcessView {
             .min_h_0()
             .overflow_hidden()
             .child(
-                div().flex_shrink_0().px_6().pt_6().pb_4().child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(ui::page_header(
-                            i18n.process_page_title(),
-                            if searching {
-                                i18n.process_search_found(count, total)
-                            } else {
-                                i18n.process_list_summary(DEFAULT_MAX_PROCESSES, total)
-                            },
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().w(px(240.)).child(ui::search_field(&search_input)))
-                                .child(sort_button(
-                                    "sort-mem",
-                                    i18n.sort_by_memory(),
-                                    ProcessSort::Memory,
-                                    sort,
-                                    cx,
-                                ))
-                                .child(sort_button(
-                                    "sort-cpu",
-                                    i18n.sort_by_cpu(),
-                                    ProcessSort::Cpu,
-                                    sort,
-                                    cx,
-                                ))
-                                .child(sort_button(
-                                    "sort-name",
-                                    i18n.sort_by_name(),
-                                    ProcessSort::Name,
-                                    sort,
-                                    cx,
-                                ))
-                                .child(
-                                    ui::action_button(
-                                        "proc-refresh",
-                                        i18n.refresh(),
-                                        None,
-                                        false,
+                div()
+                    .flex_shrink_0()
+                    .px(space::x6())
+                    .pt(space::x6())
+                    .pb(space::x4())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(ui::page_header(
+                                i18n.process_page_title(),
+                                Some(if searching {
+                                    i18n.process_search_found(count, total)
+                                } else {
+                                    i18n.process_list_summary(DEFAULT_MAX_PROCESSES, total)
+                                }),
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap(space::x2())
+                                    .child(div().w(px(240.)).child(ui::search_field(&search_input)))
+                                    .child(sort_button(
+                                        "sort-mem",
+                                        i18n.sort_by_memory(),
+                                        ProcessSort::Memory,
+                                        sort,
                                         cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.refresh_now(cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        ),
-                ),
+                                    ))
+                                    .child(sort_button(
+                                        "sort-cpu",
+                                        i18n.sort_by_cpu(),
+                                        ProcessSort::Cpu,
+                                        sort,
+                                        cx,
+                                    ))
+                                    .child(sort_button(
+                                        "sort-name",
+                                        i18n.sort_by_name(),
+                                        ProcessSort::Name,
+                                        sort,
+                                        cx,
+                                    ))
+                                    .child(
+                                        ui::action_button(
+                                            "proc-refresh",
+                                            i18n.refresh(),
+                                            None,
+                                            false,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_now(cx);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
             )
             .child(
-                div().flex_shrink_0().px_6().pb_3().child(
+                div().flex_shrink_0().px(space::x6()).pb(space::x3()).child(
                     h_flex()
-                        .gap_2()
+                        .gap(space::x2())
                         .items_center()
                         .child(
                             ui::ghost_pill("proc-select-all", i18n.process_select_all(), false, cx)
@@ -465,17 +483,16 @@ impl Render for ProcessView {
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_secondary())
                                 .child(i18n.process_selected_count(selected_count)),
                         )
                         .child(
-                            ui::std_button(
-                                Button::new("proc-batch-kill")
-                                    .label(i18n.process_kill_selected())
-                                    .danger(),
+                            ui::danger_cta(
+                                "proc-batch-kill",
+                                i18n.process_kill_selected(),
+                                selected_count > 0,
                             )
-                            .disabled(selected_count == 0)
                             .on_click(cx.listener({
                                 let store = store.clone();
                                 move |view, _, window, cx| {
@@ -486,7 +503,7 @@ impl Render for ProcessView {
                                     }
                                     let title = i18n.confirm_kill_selected_title();
                                     let body = i18n.confirm_kill_selected_body(count);
-                                    let ok_text = i18n.dialog_ok();
+                                    let ok_text = i18n.confirm_end_process_ok();
                                     let cancel_text = i18n.dialog_cancel();
                                     let view_entity = cx.entity();
                                     let store_ok = store.clone();
@@ -499,6 +516,7 @@ impl Render for ProcessView {
                                             .child(body.clone())
                                             .button_props(
                                                 DialogButtonProps::default()
+                                                    .ok_variant(ButtonVariant::Danger)
                                                     .ok_text(ok_text)
                                                     .cancel_text(cancel_text)
                                                     .show_cancel(true),
@@ -525,19 +543,28 @@ impl Render for ProcessView {
                 ),
             )
             .child(
-                div().flex_shrink_0().px_6().pb_2().child(
-                    ui::soft_card().px_4().py_2().child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .child(div().w(px(28.)).flex_shrink_0())
-                            .child(header_cell(i18n.col_pid(), px(60.)))
-                            .child(header_name_cell(i18n.col_name()))
-                            .child(header_cell(i18n.col_cpu(), px(80.)))
-                            .child(header_cell(i18n.col_memory(), px(100.)))
-                            .child(header_cell(i18n.col_category(), px(80.)))
-                            .child(div().w(px(96.))),
-                    ),
+                // Column header as a flat band over the first row, not a card:
+                // the rows under it are flat, so a rounded card header would
+                // float above the table it labels.
+                div().flex_shrink_0().px(space::x6()).child(
+                    div()
+                        .w_full()
+                        .px(space::x4())
+                        .py(space::x2())
+                        .border_b_1()
+                        .border_color(colors::border())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(space::x4())
+                                .child(div().w(px(28.)).flex_shrink_0())
+                                .child(header_cell(i18n.col_pid(), px(60.)))
+                                .child(header_name_cell(i18n.col_name()))
+                                .child(header_cell(i18n.col_cpu(), px(80.)))
+                                .child(header_cell(i18n.col_memory(), px(100.)))
+                                .child(header_cell(i18n.col_category(), px(80.)))
+                                .child(div().w(px(96.))),
+                        ),
                 ),
             )
             .child(ui::list_body(
@@ -546,8 +573,8 @@ impl Render for ProcessView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .px_6()
-                    .pb_6()
+                    .px(space::x6())
+                    .pb(space::x6())
                     .when(count == 0, |this| {
                         this.flex().items_center().justify_center().child({
                             let message: SharedString = if searching {
@@ -558,7 +585,7 @@ impl Render for ProcessView {
                                 i18n.no_processes_to_show().into()
                             };
                             div()
-                                .text_base()
+                                .text_size(crate::theme::font_body())
                                 .text_color(colors::text_muted())
                                 .child(message)
                         })
@@ -595,7 +622,7 @@ impl Render for ProcessView {
 fn header_cell(text: &str, width: gpui_kit::Pixels) -> Div {
     div()
         .w(width)
-        .text_sm()
+        .text_size(crate::theme::font_body())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_muted())
         .child(text.to_string())
@@ -605,7 +632,7 @@ fn header_name_cell(text: &str) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .text_sm()
+        .text_size(crate::theme::font_body())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_muted())
         .child(text.to_string())
@@ -615,7 +642,7 @@ fn name_cell(text: String, color: gpui_kit::Hsla) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .text_base()
+        .text_size(crate::theme::font_body())
         .text_color(color)
         .truncate()
         .child(text)
@@ -624,7 +651,7 @@ fn name_cell(text: String, color: gpui_kit::Hsla) -> Div {
 fn cell(text: String, width: gpui_kit::Pixels, color: gpui_kit::Hsla) -> Div {
     div()
         .w(width)
-        .text_base()
+        .text_size(crate::theme::font_body())
         .text_color(color)
         .truncate()
         .child(text)

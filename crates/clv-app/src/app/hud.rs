@@ -1,7 +1,7 @@
 use super::state::AppStore;
 use crate::i18n::I18n;
 use crate::prelude::*;
-use crate::theme::{colors, corner};
+use crate::theme::{colors, corner, space};
 use gpui_kit::component::progress::Progress;
 
 /// Isolated scan/cleanup progress chrome. Progress ticks notify this view
@@ -29,7 +29,7 @@ impl Render for ProgressHud {
         let cleanup_completed = store_ref.cleanup_completed;
         let cleanup_total = store_ref.cleanup_total;
         let cleanup_freed_bytes = store_ref.cleanup_freed_bytes;
-        let cleanup_pending = store_ref.settings.soft_delete;
+        let cleanup_pending = store_ref.cleanup_soft_delete_effective;
         let cleanup_current_path = store_ref.cleanup_current_path.clone();
         // App (AIM) scan has its own state so the user can cancel / see progress
         // without the sidebar scanning flag lighting up.
@@ -106,24 +106,24 @@ fn app_scan_progress_bar(
     let detail = i18n.app_scan_progress_detail(apps_found, current_path);
 
     ui::glass_card()
-        .mb_4()
-        .p_4()
+        .mb(space::x4())
+        .p(space::x4())
         .border_color(accent.opacity(0.35))
         .child(
             v_flex()
-                .gap_3()
+                .gap(space::x3())
                 .child(
                     h_flex()
                         .justify_between()
                         .items_center()
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap(space::x2())
                                 .items_center()
                                 .child(ui::loading_spinner(18., accent))
                                 .child(
                                     div()
-                                        .text_base()
+                                        .text_size(crate::theme::font_body())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors::text_primary())
                                         .child(i18n.app_scan_start_message()),
@@ -143,7 +143,7 @@ fn app_scan_progress_bar(
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(crate::theme::font_body())
                         .text_color(colors::text_secondary())
                         .child(detail),
                 ),

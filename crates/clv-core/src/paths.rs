@@ -7,6 +7,44 @@ pub fn user_home_dir() -> Option<PathBuf> {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
 }
 
+/// Root of the app's own config directory (`settings.json`, `last_scan.json`,
+/// `cleanup_history.json`, `ui_session.json`).
+///
+/// `CLV_CONFIG_DIR` overrides it so screenshots, manual QA and the ignored
+/// real-cleanup smoke test can run against a throwaway directory. This cannot
+/// be done by pointing `APPDATA` / `LOCALAPPDATA` at a temp dir: the
+/// `directories` crate resolves Windows known folders through
+/// `SHGetKnownFolderPath` and ignores those variables. Before this switch
+/// existed a fixture run wrote a fake row into the real
+/// `cleanup_history.json`, which then showed up in the dashboard trend.
+pub fn app_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("CLV_CONFIG_DIR") {
+        return Some(dir);
+    }
+    directories::ProjectDirs::from("com", "clv3000", "plus").map(|d| d.config_dir().to_path_buf())
+}
+
+/// Root of the app's own data directory (recovery area, diagnostics).
+///
+/// `CLV_DATA_DIR` wins; otherwise a `CLV_CONFIG_DIR` override keeps data inside
+/// `<override>/data` so a single variable isolates both halves of the app.
+pub fn app_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("CLV_DATA_DIR") {
+        return Some(dir);
+    }
+    if let Some(dir) = non_empty_env("CLV_CONFIG_DIR") {
+        return Some(dir.join("data"));
+    }
+    directories::ProjectDirs::from("com", "clv3000", "plus")
+        .map(|d| d.data_local_dir().to_path_buf())
+}
+
+fn non_empty_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn default_scan_paths() -> Vec<PathBuf> {
     let home = user_home_dir().unwrap_or_else(|| PathBuf::from("."));
 
@@ -114,9 +152,39 @@ fn dir_name_in(path: &Path, names: &[&str]) -> bool {
         .is_some_and(|name| names.contains(&name))
 }
 
+/// Name of the per-volume recovery area directory.
+///
+/// Kept as a constant so the recovery-area code, the scanners and the delete
+/// guard cannot drift on spelling.
+pub const TRASH_DIR_NAME: &str = ".clv-trash";
+
+/// Whether `name` is the recovery-area directory name. Case-insensitive:
+/// Windows paths are, and a case variant must not slip past a delete guard.
+pub fn is_trash_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TRASH_DIR_NAME)
+}
+
+/// Whether any component of `path` is a recovery-area directory.
+///
+/// This is the name-based half of the "never delete inside a recovery area"
+/// guard. It does not depend on volume enumeration, so an unmounted or
+/// unenumerable volume cannot make the check silently pass.
+pub fn path_has_trash_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(is_trash_dir_name)
+    })
+}
+
 /// VCS / index directories skipped while walking project trees during scan.
 pub fn is_scan_skip_dir(path: &Path) -> bool {
     dir_name_in(path, &[".git", ".svn", ".hg", ".terrain"])
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_trash_dir_name)
 }
 
 /// Broader skip list for large-file discovery (also ignore dependency/build trees).
@@ -124,7 +192,10 @@ pub fn is_large_file_skip_dir(path: &Path) -> bool {
     dir_name_in(
         path,
         &[".git", ".svn", ".hg", ".terrain", "node_modules", "target"],
-    )
+    ) || path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_trash_dir_name)
 }
 
 /// True when running inside a Flatpak sandbox.
@@ -150,18 +221,30 @@ pub fn env_temp_dir() -> Option<PathBuf> {
     {
         // Inside Flatpak `/tmp` is the sandbox's private tmpfs: listing it
         // would offer to "clean" a throwaway directory instead of the host's.
-        if in_flatpak_sandbox() {
-            return None;
-        }
-        // XDG / POSIX order: TMPDIR is the user override, then the legacy
-        // TEMP/TMP variables, then the always-present `/tmp`.
-        env::var("TMPDIR")
-            .or_else(|_| env::var("TEMP"))
-            .or_else(|_| env::var("TMP"))
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from("/tmp")))
+        temp_dir_from_env(
+            env::var("TMPDIR").ok().map(PathBuf::from),
+            env::var("TEMP").ok().map(PathBuf::from),
+            env::var("TMP").ok().map(PathBuf::from),
+            in_flatpak_sandbox(),
+        )
     }
+}
+
+/// Pure resolution order for [`env_temp_dir`] so the Linux/Flatpak branches can
+/// be tested without mutating the process environment.
+#[cfg(not(target_os = "windows"))]
+fn temp_dir_from_env(
+    tmpdir: Option<PathBuf>,
+    temp: Option<PathBuf>,
+    tmp: Option<PathBuf>,
+    flatpak: bool,
+) -> Option<PathBuf> {
+    if flatpak {
+        return None;
+    }
+    // XDG / POSIX order: TMPDIR is the user override, then the legacy
+    // TEMP/TMP variables, then the always-present `/tmp`.
+    tmpdir.or(temp).or(tmp).or_else(|| Some(PathBuf::from("/tmp")))
 }
 
 pub fn expand_scan_path(line: &str) -> PathBuf {
@@ -233,6 +316,62 @@ pub fn windows_installer_root() -> Option<PathBuf> {
             .map(|root| root.join("Installer"))
     })
     .clone()
+}
+
+/// True when `path` is `ancestor` itself or lives below it.
+///
+/// Components are compared one by one, so an exclusion of `/home/x/cache`
+/// never matches the sibling `/home/x/cache2`. Windows paths compare
+/// case-insensitively because that is how the filesystem resolves them;
+/// elsewhere the comparison stays exact so an exclusion cannot hide a
+/// case-different sibling. Shared by the scanner (walk pruning) and the
+/// executor (last-line-of-defence recheck) so the two can never disagree.
+pub fn is_under(path: &Path, ancestor: &Path) -> bool {
+    let mut path_parts = path.components();
+    let mut saw_ancestor_part = false;
+    for ancestor_part in ancestor.components() {
+        saw_ancestor_part = true;
+        let Some(path_part) = path_parts.next() else {
+            return false;
+        };
+        let same = if cfg!(windows) {
+            ancestor_part
+                .as_os_str()
+                .eq_ignore_ascii_case(path_part.as_os_str())
+        } else {
+            ancestor_part.as_os_str() == path_part.as_os_str()
+        };
+        if !same {
+            return false;
+        }
+    }
+    // An empty ancestor has no components and would otherwise match
+    // everything: a stray empty entry in the exclusion list must not refuse
+    // the whole cleanup.
+    saw_ancestor_part
+}
+
+/// True when one of `a` / `b` contains the other (or they are the same path).
+///
+/// Deleting a directory takes everything below it, so "is it inside" is only
+/// half of the danger: `AppData/Local` contains the recovery area and CLV's own
+/// config even though it is not inside either of them.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    is_under(a, b) || is_under(b, a)
+}
+
+/// CLV's own directories on this machine: config (settings, history) and data
+/// (recovery area, diagnostics).
+///
+/// Both the space-analysis walk and the executor consult this list, so a path
+/// cannot be counted as the user's disk usage in one place and deleted in the
+/// other. Environment overrides (`CLV_CONFIG_DIR` / `CLV_DATA_DIR`) mean the
+/// answer is per-process, not a constant.
+pub fn app_owned_roots() -> Vec<PathBuf> {
+    [app_config_dir(), app_data_dir()]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// True for a root-level `.msi` / `.msp` directly inside `installer_root`.
@@ -488,6 +627,74 @@ mod tests {
     }
 
     #[test]
+    fn is_under_matches_full_components_only() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\Users\\x\\cache")
+        } else {
+            Path::new("/home/x/cache")
+        };
+        let nested = root.join("inner").join("file.bin");
+        assert!(is_under(root, root));
+        assert!(is_under(&nested, root));
+
+        let sibling = if cfg!(windows) {
+            Path::new("C:\\Users\\x\\cache2\\file.bin")
+        } else {
+            Path::new("/home/x/cache2/file.bin")
+        };
+        assert!(!is_under(sibling, root));
+        assert!(!is_under(Path::new(""), root));
+    }
+
+    #[test]
+    fn empty_ancestor_never_matches() {
+        // A stray empty exclusion entry must not refuse every cleanup.
+        assert!(!is_under(Path::new("/a/b/c"), Path::new("")));
+        assert!(!is_under(Path::new("C:\\a\\b"), Path::new("")));
+    }
+
+    #[test]
+    fn trash_area_is_skipped_by_every_walk() {
+        let area = Path::new("/vol/.clv-trash");
+        assert!(is_scan_skip_dir(area), "scan must not descend into it");
+        assert!(
+            is_large_file_skip_dir(area),
+            "large-file discovery must not offer items from it"
+        );
+        // Case variants must be refused too: Windows paths are
+        // case-insensitive, and a name-based guard must not be bypassable.
+        assert!(is_trash_dir_name(".CLV-Trash"));
+        assert!(path_has_trash_component(Path::new(
+            "/vol/.CLV-TRASH/20260101-item"
+        )));
+        #[cfg(target_os = "windows")]
+        assert!(path_has_trash_component(Path::new(
+            "C:\\vol\\.clv-trash\\20260101-item"
+        )));
+        #[cfg(target_os = "windows")]
+        assert!(path_has_trash_component(Path::new(
+            "C:\\vol\\.CLV-TRASH\\20260101-item"
+        )));
+        assert!(!path_has_trash_component(Path::new("/vol/.clv-trashish/x")));
+        assert!(!path_has_trash_component(Path::new("/vol/normal/x")));
+    }
+
+    #[test]
+    fn is_under_ignores_case_on_windows_only() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\Users\\X\\Cache")
+        } else {
+            Path::new("/home/X/Cache")
+        };
+        let lower = if cfg!(windows) {
+            Path::new("c:\\users\\x\\cache\\a.tmp")
+        } else {
+            Path::new("/home/x/cache/a.tmp")
+        };
+        assert_eq!(is_under(lower, root), cfg!(windows));
+    }
+
+    #[test]
     fn resolve_global_path_supports_env_prefix() {
         let resolved = resolve_global_path("$LOCALAPPDATA/npm-cache/_cacache");
         if let Ok(local) = env::var("LOCALAPPDATA") {
@@ -572,8 +779,48 @@ mod tests {
 
     #[test]
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    fn linux_destructive_gate_keeps_home_and_tmp_deletable() {
-        assert!(is_destructive_system_path(Path::new("/usr/bin")));
+    fn temp_dir_prefers_tmpdir_then_legacy_vars_then_slash_tmp() {
+        let tmpdir = PathBuf::from("/var/tmp/user");
+        let temp = PathBuf::from("/legacy/temp");
+        let tmp = PathBuf::from("/legacy/tmp");
+        assert_eq!(
+            temp_dir_from_env(Some(tmpdir.clone()), Some(temp.clone()), Some(tmp.clone()), false),
+            Some(tmpdir)
+        );
+        assert_eq!(
+            temp_dir_from_env(None, Some(temp.clone()), Some(tmp.clone()), false),
+            Some(temp)
+        );
+        assert_eq!(
+            temp_dir_from_env(None, None, Some(tmp.clone()), false),
+            Some(tmp)
+        );
+        // No variable at all still resolves to the POSIX default.
+        assert_eq!(
+            temp_dir_from_env(None, None, None, false),
+            Some(PathBuf::from("/tmp"))
+        );
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    fn flatpak_sandbox_hides_the_sandbox_tmp() {
+        // The sandbox `/tmp` is private to the app, so offering it as a cleanup
+        // target would be a lie; every source is ignored when sandboxed.
+        assert_eq!(
+            temp_dir_from_env(
+                Some(PathBuf::from("/tmp")),
+                Some(PathBuf::from("/tmp")),
+                Some(PathBuf::from("/tmp")),
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    fn linux_destructive_gate_keeps_home_and_tmp_deletable() {        assert!(is_destructive_system_path(Path::new("/usr/bin")));
         assert!(is_destructive_system_path(Path::new("/etc/passwd")));
         assert!(is_destructive_system_path(Path::new("/var/log/syslog")));
         assert!(!is_destructive_system_path(Path::new(
